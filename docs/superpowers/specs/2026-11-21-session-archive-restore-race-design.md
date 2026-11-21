@@ -1,7 +1,7 @@
 # Session archive/restore race for sessions archived before the first assistant response
 
 Date: 2026-11-21
-Status: Revision 3 — resolves design review DR-1 … DR-9, DR2-1 … DR2-5
+Status: Revision 4 — resolves design review DR-1 … DR-9, DR2-1 … DR2-5, DR3-1 … DR3-5
 
 ## Revision history
 
@@ -10,6 +10,7 @@ Status: Revision 3 — resolves design review DR-1 … DR-9, DR2-1 … DR2-5
 | 1 | Initial approved design. |
 | 2 | Replaces the active-registry identity check with an explicit retirement lifecycle, serializes archive against in-flight metadata mutations, replaces orphan deletion with quarantine, adds no-overwrite restoration, preserves caller persistence-error contracts, and extends the test matrix. Each change answers a numbered review finding. |
 | 3 | Adds an in-flight archive marker that blocks new writers and re-opens during archive (DR2-1, DR2-2), binds quarantine to the inspected descriptor's identity with a defined cross-device protocol (DR2-3), makes restore retry-safe when the archive source cannot be unlinked after publication (DR2-4), and adds the Changeset deliverable (DR2-5). |
+| 4 | Mutation admission also consults the permanent retirement mark so a continuation that captured its runtime before the archive cannot resume afterwards (DR-4, DR2-1, DR3-1); quarantine becomes a single atomic rename with post-move inode verification and refuses cross-device removal (DR-3, DR2-3, DR3-2); restore never infers history from byte equality and orders exclusive create → record removal → source removal (DR3-3, DR3-4); marker-release tests added for all five archive entry points (DR3-5). |
 
 ## Background
 
@@ -144,9 +145,12 @@ Three existing entry points consult the marker:
   `Stop current session activity before archiving` so the caller sees the real cause.
 - `assertWritable()` refuses an archiving id as well as an archived record.
 - `beginSessionEntryMutation()` and the model-policy mutation entry refuse to start while
-  the id is marked archiving. This closes DR2-1: the archive precondition was only a
-  snapshot, so a writer could start after the check; now the marker prevents new writers
-  from starting at all.
+  the id is marked archiving **or while the session object itself is retired**. The
+  retirement clause is what closes DR3-1: a mutation that captured its runtime before the
+  archive began, suspended in validation, and resumes after `endArchive()` still holds a
+  retired object and is refused. This closes DR2-1: the archive precondition was only a
+  snapshot, so a writer could start after the check; now the marker and the retirement mark
+  prevent new writers from starting at all.
 
 A `WeakSet` keyed by the runtime's session object plus a per-id counter is used
 deliberately. The `WeakSet` permanently refuses every continuation that captured a closed
@@ -257,21 +261,29 @@ Quarantine satisfies both requirements: the active path no longer holds a header
 so restore can proceed and the backfill stops erroring, and a file that might belong to
 another session is preserved byte-for-byte rather than destroyed.
 
-**Descriptor-bound quarantine (DR2-3).** The bytes that were inspected are the bytes that
-are quarantined; the path is never re-read:
+**Descriptor-bound quarantine (DR2-3, DR3-2).** Quarantine uses exactly one destructive
+primitive — an atomic `rename` — and verifies afterwards that it moved the inspected
+inode. There is no check-then-unlink window anywhere.
 
 1. open the candidate `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, `fstat()` it, and require a
    regular file whose device/inode match the earlier `lstat()`;
 2. read the whole file from that descriptor and run the shape predicate on those bytes;
-3. same filesystem: `link(candidatePath, destination)` (never replaces), then require
-   `lstat(destination)` to name the inspected inode — if it does not, unlink the link just
-   created and abort, preserving the path — then `unlink(candidatePath)` only while its
-   `lstat()` still matches the inspected inode; a mismatch aborts with the path preserved;
-4. different filesystem (`EXDEV`): write the bytes already read from the verified
-   descriptor to an exclusive sibling temp in the orphans directory, `fsync` it,
-   `link()` it to the destination (no replace), then re-verify `candidatePath` still names
-   the inspected inode and only then `unlink(candidatePath)`; on any mismatch the temp and
-   the new link are removed and the path preserved.
+3. same filesystem: `rename(candidatePath, destination)`, where `destination` is a name in
+   a per-attempt subdirectory (`orphans/<sha256-of-bytes>/<basename>`), so the destination
+   cannot pre-exist and `rename` cannot overwrite anything by construction;
+4. immediately `lstat(destination)` and require it to name the inspected device/inode. If
+   it does not — a replacement won the race — `rename(destination, candidatePath)` puts it
+   back (best effort, reported if it also fails) and the operation aborts with the path
+   preserved;
+5. different filesystem (`EXDEV`): quarantine is **refused**. The bytes are preserved and
+   the caller gets the ordinary restore conflict plus a diagnostic naming the device
+   split. Removing a path on another filesystem cannot be made atomic, so the design
+   declines to guess; the deterministic retry (move the data dir, or restore by hand) is
+   left to the operator.
+
+A hardlink is deliberately not used: it would let an SDK append mutate the quarantined
+bytes in place. `rename` moves the inspected inode's only directory entry, and the
+verification step is what proves which inode moved.
 
 Any failure leaves the candidate in place and reports the reason, so quarantine can never
 remove a file other than the one whose bytes were inspected.
@@ -283,32 +295,35 @@ async restore(sessionId: string): Promise<void>
 async reclaimOrphans(): Promise<ArchiveOrphanReclaimResult>
 ```
 
-`restore()` is a retry-safe state machine:
+`restore()` is a short, ordered protocol whose every failure mode leaves recoverable
+state (DR2-4, DR3-3, DR3-4):
 
-1. **Interrupted restore.** If `originalPath` exists with bytes identical (same size and
-   SHA-256) to the archived file, the previous attempt published the destination but did
-   not remove the archive source. Skip publication, retry `unlink(archivePath)`, then drop
-   the record. This is not a conflict and cannot loop: it either completes or reports the
-   unlink failure.
-2. **Absent destination.** Link/copy the archived file to `originalPath` with no-replace
-   semantics, then `unlink(archivePath)`.
-3. **Predicate match.** Quarantine the candidate, then continue as step 2.
-4. **Anything else.** Throw the existing
-   `Cannot restore archived session because a session already exists at <path>` and change
-   nothing.
+1. **Conflict first.** If `originalPath` exists, it is never treated as a previous
+   restore. A byte-identical copy is still an existing session file for requirement 7, so
+   the only way past this step is the orphan predicate: quarantine the candidate, then
+   continue. Everything else throws the existing
+   `Cannot restore archived session because a session already exists at <path>` and
+   changes nothing.
+2. **Create the destination exclusively** from bytes read from the opened archive file:
+   `open(originalPath, "wx")` in the same directory, writing those exact bytes, so a
+   destination that appears concurrently causes `EEXIST` instead of being replaced. The
+   written length and SHA-256 are verified against the archive bytes before proceeding.
+   On any failure the partial destination is removed and the archive record is untouched.
+3. **Drop the archive record.**
+4. **Remove the archive source.** If this fails, the record is already gone and the
+   destination is valid, so the restore has succeeded; the leftover archive file is
+   unreferenced and is reported, never re-linked or deleted on a later call.
 
-**No-overwrite publication (DR-3).** Publication is
-`link(archivePath, originalPath)` — which fails with `EEXIST` instead of replacing —
-followed by `unlink(archivePath)`; on `EXDEV`,
-`copyFile(archivePath, originalPath, COPYFILE_EXCL)` then `unlink`, with the copied
-bytes' SHA-256 verified against the archive file before the source is removed.
+Ordering rule: the archive source is removed only after the record is gone, and the record
+is removed only after the destination is durable. A retry therefore never decides, from
+byte equality, that some other file was "its" earlier attempt — the ambiguous state that
+DR3-3 identified does not exist. A retry that finds no record reports the session as not
+archived, and a retry that finds the record with a valid destination reports the conflict
+from step 1 without destroying either copy.
 
-**Failure after publication (DR2-4).** If `unlink(archivePath)` fails, the destination is
-valid and already holds the session. The operation keeps the archive record, reports the
-unlink failure, and deliberately does **not** put the quarantined stub back — the
-quarantined file is preserved under its deterministic name and the active path now holds
-the restored session. A later restore call resumes at step 1 and completes idempotently.
-The archive record is dropped only after the source is gone.
+**No-overwrite publication (DR-3).** Step 2's exclusive create is the no-overwrite
+primitive: `O_CREAT | O_EXCL` fails with `EEXIST` rather than replacing, on every
+filesystem, with no separate check.
 
 `reclaimOrphans()` applies the same predicate across archive records. It never creates,
 overwrites, or repairs anything, and returns the quarantined paths plus preserved
@@ -374,9 +389,11 @@ sessiond start → migrate legacy archive → reclaimArchiveOrphans (quarantine 
 - Restore conflict: existing message byte-for-byte.
 - Quarantine failure, identity mismatch, or ambiguity: preserve the path, report the
   reason, keep the conflict.
-- Publication succeeded but the archive source could not be removed: keep the archive
-  record, leave the valid destination in place, report the unlink failure, and complete
-  on the next restore call.
+- Publication succeeded but the archive source could not be removed: the record is already
+  gone, so this is reported as a successful restore with a leftover-file warning; the file
+  is never re-linked or deleted on a later call.
+- Archive-record persistence failed after the destination is durable: the destination and
+  the record remain, nothing is deleted, and a retry reports the ordinary conflict.
 - Reclaim failure: warn and continue startup.
 
 ## Test strategy
@@ -392,12 +409,14 @@ filesystem behaviour, no sleeps.
   non-`session_info` type, archived header id mismatch, headerless archived file,
   `parentId` absent from the archived file, symlink, directory, FIFO, and a path that is
   replaced between `lstat` and `open`;
-- a path replaced **after** `fstat` and before quarantine is detected by the final identity
-  re-check: nothing is unlinked, the replacement is preserved, and the error names the
-  identity mismatch;
-- the cross-device quarantine branch quarantines the inspected bytes and never reads the
-  path a second time;
-- quarantine is no-overwrite and deterministic across repeated runs.
+- a path replaced **after** `fstat` and before quarantine is detected by the post-rename
+  inode verification: the replacement is renamed back, nothing is deleted, and the error
+  names the identity mismatch;
+- quarantine is an atomic rename into a per-attempt directory, so no destination can be
+  overwritten and no unlink follows an identity check;
+- a cross-device archive directory refuses quarantine and reports the device split while
+  preserving both files;
+- quarantine is deterministic across repeated runs.
 
 `sessionArchiveStore.test.ts`
 
@@ -407,12 +426,15 @@ filesystem behaviour, no sleeps.
 - refuses and preserves: a valid header for a different session, a valid header for the
   archived session, unrelated valid JSONL, malformed JSON, empty file, two-line file,
   unknown-key stub, non-matching `parentId`, symlink, directory, broken symlink;
-- a destination created after quarantine makes the move fail with `EEXIST`, the stub stays
-  quarantined, the archive record survives, and no file is overwritten;
-- an interrupted restore whose destination already holds the archived bytes resumes
-  idempotently, removes the archive source, and drops the record;
-- a failed `unlink(archivePath)` after publication keeps the record, leaves the valid
-  destination in place, and completes on retry;
+- a destination created after quarantine makes the exclusive create fail with `EEXIST`,
+  both files are preserved, and the archive record survives;
+- a byte-identical but independently created valid session at `originalPath` produces the
+  conflict error and preserves the archive record (requirement 7), because byte equality is
+  never read as a previous restore;
+- a failed archive-record write after the destination is durable leaves the destination and
+  the record in place with no source loss, and a retry reports the ordinary conflict;
+- a failed archive-source unlink after the record is dropped reports success with a
+  leftover-file warning and never deletes or re-links on later calls;
 - `reclaimOrphans()` quarantines only matching candidates and reports the rest.
 
 `piSessionService.*.test.ts`
@@ -426,6 +448,12 @@ filesystem behaviour, no sleeps.
 - archive is refused while an entry or model-policy mutation is active;
 - a metadata writer that starts **after** archive admission is refused because the id is
   marked archiving, and an open attempted during archive is refused for the same reason;
+- a mutation that captured its runtime **before** the archive began, then resumes after the
+  marker has cleared, is refused because mutation admission also checks the permanent
+  retirement mark (not only the id marker) and throws the existing
+  `Stop current session activity` error;
+- the archive marker is cleared after a post-admission failure in each of the five entry
+  points, so the session can be opened and mutated afterwards;
 - retirement precedes the pending-open await: an open that completes during
   `closeActive()` is retired and cannot write afterwards;
 - a re-opened archived runtime is never passed to a metadata writer;
@@ -466,9 +494,18 @@ file is quarantined instead of blocking recovery or reporting an invalid session
 - **Rejected: retirement alone** (revision 2). Object retirement cannot cover the interval
   between `closeActive()` detaching the object and the archive record being committed,
   during which a fresh open could register a new unretired object; the id-scoped archive
-  marker covers exactly that interval.
+  marker covers exactly that interval. Revision 4 therefore uses *both*: the marker for
+  admission during the operation, and retirement for continuations that outlive it.
 - **Rejected: re-reading the candidate path during quarantine.** A second read can observe
   a different file; the inspected descriptor's bytes and inode identity are authoritative.
+- **Rejected: hardlink-based quarantine.** A hardlink shares the inode, so an SDK append
+  would mutate the quarantined bytes; an atomic `rename` plus post-move inode verification
+  is the primitive that actually proves which file moved.
+- **Rejected: byte-equality as evidence of an interrupted restore** (revision 3). An
+  independently created valid session can be byte-identical while the archive record still
+  exists; treating that as recovery would delete the archive, violating requirement 7.
+  Revision 4 never infers history from content: the destination is created exclusively and
+  the record is dropped before the source, so no ambiguous state exists.
 - **Rejected: a lifecycle token keyed by session id.** Object identity already
   distinguishes the closed runtime from a later re-open; a per-id generation would add a
   second source of truth and a restore-time collision.
