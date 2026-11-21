@@ -1,7 +1,7 @@
 # Session archive/restore race for sessions archived before the first assistant response
 
 Date: 2026-11-21
-Status: Revision 9 — approved by design review; draft-specification questions OQ-1 … OQ-5 resolved
+Status: Revision 10 — approved by design review; specification-stage refinements recorded
 
 ## Revision history
 
@@ -15,6 +15,7 @@ Status: Revision 9 — approved by design review; draft-specification questions 
 | 6 | Corrects the internal inconsistencies round 5 found: publication is temp-plus-link everywhere (DR4-3, DR5-2), cross-device quarantine binds by bytes plus a re-checked source inode instead of inode equality (DR4-10, DR5-3), restore takes the archive marker (DR5-5), archive ends with a bounded post-archive sweep for the SDK's deferred drain (DR5-1), the index write gains a durability protocol (DR4-8, DR5-4), and the ownership invariant is restated to match the three legitimate cross-operation removals (DR5-6). |
 | 7 | Moves the prevention guarantee to the SDK append boundary with `guardSessionManagerWrites`, so a deferred drain cannot append after teardown (DR6-2), and quarantines by copying the verified bytes before touching the source pathname on every filesystem, so a replacement is never moved (DR6-1, DR3-2). The sweep is demoted to historical recovery. |
 | 8 | Names the real SDK append surface and guards the single `_appendEntry` choke point instead of a guessed method list (DR7-1), installs the decoration inside pi-webui's runtime factory so the SDK's internal fork/resume managers are covered too (DR7-2), and adds a contract test over the real SDK. |
+| 10 | Refines OQ-3's observation model during specification: commit status is decided by comparing each affected record with the intended value (`intended` / `previous` / `mixed` / `unknown`), because presence alone reverses meaning between archive (which adds) and restore (which removes) and cannot see an in-place update. The intent — never claim a committed state without an observation — is unchanged. |
 | 9 | Resolves the specification drafter's five open questions: the contract test discovers the append surface at runtime instead of hardcoding a version-specific list (OQ-1), the background no longer claims the SDK creates a directory (OQ-2), a post-rename index `fsync` failure reports the re-read record state instead of claiming the record is intact (OQ-3), the legacy shapes keep their behaviour and gain the three missing control tests (OQ-4), and the shared-manager in-memory replacement is stated as a scoped limitation rather than a universal guarantee (OQ-5). |
 
 ## Scope and deployment assumptions
@@ -355,9 +356,11 @@ written length and SHA-256 against the archive bytes *before* linking.
 4. **Durability (DR4-8, DR5-4, OQ-3).** `fsync` the destination and the containing directory
 before the record is touched. `write()` resolves only when both the index `rename` and the
 following directory `fsync` succeeded; when the directory `fsync` fails after the `rename`, the
-store re-reads the index and reports the observed record state (`present` | `absent`) with the
-error. Callers classify pre-commit and post-commit from that observed state, never from where
-the exception was thrown, and no rollback write is attempted. The archive store's own index `write()` gains the same
+store re-reads the index, compares each affected record with the value the write intended, and
+reports `intended` | `previous` | `mixed` | `unknown` with the error. Comparing content rather
+than presence is what makes the same rule correct for an added record, an in-place update that
+keeps its id, a removal, and a mixed batch. Callers classify commit status from that comparison,
+never from where the exception was thrown, and no rollback write is attempted. The archive store's own index `write()` gains the same
 protocol — write the temp, `fsync` it, `rename` it over the index, then `fsync` the
 containing directory — so a committed record is durable before any active file is removed.
 A crash can therefore only leave the record and the archive copy both present, which the

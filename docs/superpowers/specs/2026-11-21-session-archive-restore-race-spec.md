@@ -1417,7 +1417,7 @@ For each case that completes archive while a writer is pending, use the normal s
 | `guards a manager created by the real SDK fork path` | Use normal fork entry point, archive child, saved child's manager cannot recreate its path |
 | `reserves a tracked-child open before its header read is released` | Start archive first and assert it stays pending on the reservation; release the held header read while the marker is still set; assert refusal and no runtime; then await archive completion |
 | `reserves a parent-notification open before its session-list read is released` | Same order with the session-list read as the held barrier: archive pending, release read under the marker, refusal, then archive completes |
-| `reports the affected-record state for each index write operation` | Archive/restore/delete failures each report present, absent or unknown with the operation-specific message |
+| `reports the affected-record state for each index write operation` | Archive/restore/delete failures each report intended, previous, mixed or unknown with the operation-specific message, including an in-place update of an existing record and a mixed batch |
 | `preserves the candidate when the orphan root cannot be synchronized` | Root-directory fsync fault leaves the candidate at its original path and publishes no quarantine directory |
 | `follows the replacement owner when the SDK reuses one manager for an in-memory fork` | Assert both runtime objects share one manager instance; after the replacement owns it, a manager-level append is admitted (matching OQ-5's stated limitation), while the retired earlier object's service-level metadata helper is still suppressed |
 | `permits policy and creation-source appends before initial runtime binding` | Plus-root initialization writes both custom entries and durable commit before visibility |
@@ -1692,12 +1692,13 @@ response.
 ### OQ-3. Post-rename index synchronization failure
 
 `write()` resolves only when the index `rename` **and** the following directory `fsync`
-succeeded. If the directory `fsync` fails after the `rename`, the store re-reads the index
-and reports the observed record state as `present` or `absent` together with the error.
-Pre-commit and post-commit classification is derived from that observed state, never from
-where the exception was thrown. No rollback write is attempted, no success is inferred, and
-the active/restored file and archive copy are preserved in every case. A targeted fault test
-covers this exact boundary.
+succeeded. If the directory `fsync` fails after the `rename`, the store re-reads the index,
+compares each affected record with the value this write intended, and reports one of
+`intended`, `previous`, `mixed`, or `unknown` together with the error. Pre-commit and
+post-commit classification is derived from that comparison, never from where the exception
+was thrown and never from a hardcoded present/absent meaning. No rollback write is attempted,
+no success is inferred, and the active/restored file and archive copy are preserved in every
+case. A targeted fault test covers this exact boundary.
 
 ### OQ-4. Legacy-shape controls
 
