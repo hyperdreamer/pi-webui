@@ -131,6 +131,7 @@ export function evaluateBrowserNotificationTime(
 
 export class BrowserNotificationCandidates {
   private readonly machines = new Map<string, MachineCandidateState>();
+  private retainedMachineIds: ReadonlySet<string> | undefined;
 
   capability(machineId: string): SessionUnreadCapabilityState {
     return this.machines.get(machineId)?.capability ?? "unknown";
@@ -146,12 +147,14 @@ export class BrowserNotificationCandidates {
   }
 
   retainMachines(machineIds: ReadonlySet<string>): void {
+    this.retainedMachineIds = new Set(machineIds);
     for (const machineId of this.machines.keys()) {
       if (!machineIds.has(machineId)) this.machines.delete(machineId);
     }
   }
 
   acceptSnapshot(epoch: BrowserNotificationAlertEpoch): void {
+    if (this.retainedMachineIds !== undefined && !this.retainedMachineIds.has(epoch.machineId)) return;
     const state = this.machine(epoch.machineId);
     if (state.capability === "unsupported") return;
     state.epoch = { ...epoch };
@@ -168,6 +171,7 @@ export class BrowserNotificationCandidates {
     if (now >= candidate.expiresAt) return { kind: "discarded", reason: "expired" };
     if (matchesEpoch(state.epoch, candidate)) return { kind: "ready", candidate };
 
+    this.expire(now);
     const evicted = state.queue.length >= MAX_QUEUED_CANDIDATES_PER_MACHINE
       ? state.queue.shift() ?? null
       : null;
