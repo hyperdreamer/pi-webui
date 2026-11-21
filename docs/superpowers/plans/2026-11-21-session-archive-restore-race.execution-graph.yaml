@@ -1,0 +1,120 @@
+schema_version: 1
+source_plan:
+  path: docs/superpowers/plans/2026-11-21-session-archive-restore-race.md
+  sha256: 43003d5551a5ae577333aab4b033f185a0fbf02814af6c49e460181917bdba81
+  commit_oid: 193df6dbde28f558f9bcc4db2934bce3070637c4
+  task_numbers: [1, 2, 3, 4, 5, 6, 7, 8, 9]
+integration:
+  base_ref: main
+  worktree: self
+
+tasks:
+  - id: T-001
+    title: "Guard the installed SDK append boundary"
+    lane: core
+    sequence: 1
+    plan_task: 1
+    implementer_tier: advanced
+    depends_on: []
+    ownership: ["src/server/sessions/sessionWriteLifecycle.ts", "src/server/sessions/piSessionService.ts", "src/server/sessions/sessionWriteLifecycle.test.ts"]
+    resources: []
+    validation: ["npx", "vitest", "run", "--config", "vitest.config.ts", "src/server/sessions/sessionWriteLifecycle.test.ts"]
+  - id: T-002
+    title: "Add descriptor-bound snapshots and exclusive file publication"
+    lane: core
+    sequence: 2
+    plan_task: 2
+    implementer_tier: advanced
+    depends_on: [T-001]
+    ownership: ["src/server/sessions/sessionFileTransaction.ts", "src/server/sessions/sessionFileTransaction.test.ts"]
+    resources: []
+    validation: ["npx", "vitest", "run", "--config", "vitest.config.ts", "src/server/sessions/sessionFileTransaction.test.ts"]
+  - id: T-003
+    title: "Inspect and quarantine historical metadata orphans"
+    lane: core
+    sequence: 3
+    plan_task: 3
+    implementer_tier: capable
+    depends_on: [T-002]
+    ownership: ["src/server/sessions/sessionArchiveOrphan.ts", "src/server/sessions/sessionArchiveOrphan.test.ts"]
+    resources: []
+    validation: ["npx", "vitest", "run", "--config", "vitest.config.ts", "src/server/sessions/sessionArchiveOrphan.test.ts"]
+  - id: T-004
+    title: "Make archive and restore durable and conservative"
+    lane: core
+    sequence: 4
+    plan_task: 4
+    implementer_tier: capable
+    depends_on: [T-003]
+    ownership: ["src/server/sessions/sessionArchiveStore.ts", "src/server/sessions/sessionArchiveStore.test.ts"]
+    resources: []
+    validation: ["npx", "vitest", "run", "--config", "vitest.config.ts", "src/server/sessions/sessionArchiveStore.test.ts"]
+  - id: T-005
+    title: "Inject guarded command naming"
+    lane: core
+    sequence: 5
+    plan_task: 5
+    implementer_tier: standard
+    depends_on: [T-004]
+    ownership: ["src/server/sessions/sessionCommandService.ts", "src/server/sessions/piSessionService.ts", "src/server/sessions/sessionCommandService.test.ts"]
+    resources: []
+    validation: ["npx", "vitest", "run", "--config", "vitest.config.ts", "src/server/sessions/sessionCommandService.test.ts"]
+  - id: T-006
+    title: "Retire session objects and guard lifecycle writes"
+    lane: core
+    sequence: 6
+    plan_task: 6
+    implementer_tier: capable
+    depends_on: [T-005]
+    ownership: ["src/server/sessions/piSessionService.ts", "src/server/sessions/piSessionService.lifecycleWrites.test.ts"]
+    resources: []
+    validation: ["npx", "vitest", "run", "--config", "vitest.config.ts", "src/server/sessions/piSessionService.lifecycleWrites.test.ts"]
+  - id: T-007
+    title: "Serialize archive admission, pending opens and recovery sweeps"
+    lane: core
+    sequence: 7
+    plan_task: 7
+    implementer_tier: capable
+    depends_on: [T-006]
+    ownership: ["src/server/sessions/piSessionService.ts", "src/server/sessions/piSessionService.archiveAdmission.test.ts"]
+    resources: []
+    validation: ["npx", "vitest", "run", "--config", "vitest.config.ts", "src/server/sessions/piSessionService.archiveAdmission.test.ts"]
+  - id: T-008
+    title: "Reclaim orphans before runtime startup and verify listing"
+    lane: core
+    sequence: 8
+    plan_task: 8
+    implementer_tier: advanced
+    depends_on: [T-007]
+    ownership: ["src/server/sessiond/sessionDaemonStartup.ts", "src/server/sessions/piSessionManagerGateway.ts", "src/server/sessiond/sessionDaemonStartup.test.ts", "src/server/sessions/piSessionManagerGateway.test.ts"]
+    resources: []
+    validation: ["npx", "vitest", "run", "--config", "vitest.config.ts", "src/server/sessiond/sessionDaemonStartup.test.ts", "src/server/sessions/piSessionManagerGateway.test.ts"]
+  - id: T-009
+    title: "Add the patch Changeset and complete acceptance"
+    lane: core
+    sequence: 9
+    plan_task: 9
+    implementer_tier: fast
+    depends_on: [T-008]
+    ownership: [".changeset/fix-session-archive-restore-race.md"]
+    resources: []
+    validation: ["npm", "run", "typecheck"]
+
+lanes:
+  - id: core
+    title: "Session archive/restore lifecycle"
+    task_ids: [T-001, T-002, T-003, T-004, T-005, T-006, T-007, T-008, T-009]
+    ownership: ["src/server/sessions/**", "src/server/sessiond/**", ".changeset/**"]
+    resources: []
+
+validation_vectors:
+  - id: focused-gateway-startup
+    argv: ["npx", "vitest", "run", "--config", "vitest.config.ts", "src/server/sessiond/sessionDaemonStartup.test.ts", "src/server/sessions/piSessionManagerGateway.test.ts"]
+  - id: typecheck
+    argv: ["npm", "run", "typecheck"]
+  - id: lint
+    argv: ["npm", "run", "lint"]
+  - id: knip
+    argv: ["npm", "run", "knip"]
+  - id: full-suite
+    argv: ["npm", "run", "test:serial"]
