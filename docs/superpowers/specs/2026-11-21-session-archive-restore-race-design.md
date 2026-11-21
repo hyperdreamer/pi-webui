@@ -1,7 +1,14 @@
 # Session archive/restore race for sessions archived before the first assistant response
 
 Date: 2026-11-21
-Status: Approved design (pending frontier design review)
+Status: Revision 2 — resolves design review DR-1 … DR-9
+
+## Revision history
+
+| Revision | Change |
+| --- | --- |
+| 1 | Initial approved design. |
+| 2 | Replaces the active-registry identity check with an explicit retirement lifecycle, serializes archive against in-flight metadata mutations, replaces orphan deletion with quarantine, adds no-overwrite restoration, preserves caller persistence-error contracts, and extends the test matrix. Each change answers a numbered review finding. |
 
 ## Background
 
@@ -13,212 +20,247 @@ runtime and its file, the Pi SDK appends an entry to the removed path. The SDK c
 that path again as a headerless, single-line JSONL file containing one `session_info`
 record.
 
-The recreated file then breaks two things:
+The recreated file breaks two things:
 
-1. `restoreSessionFile()` refuses to move the archived file back whenever anything
-   exists at `originalPath`, so the affected session cannot be restored without
-   deleting a file by hand.
+1. `restoreSessionFile()` refuses to move the archived file back whenever anything exists
+   at `originalPath`, so the affected session cannot be restored without deleting a file
+   by hand.
 2. The `pi-hermes-memory` extension's startup backfill scans the session directory and
    reports a generic per-file parse error for every file whose first record is not a
-   `session` header. The recreated stub is exactly such a file.
+   `session` header.
 
 ### Verified failure mechanism
 
-Observed in the current integration tree at `56d7e7a`:
+Observed in this tree at `56d7e7a`:
 
-- `PiSessionService.archive()` calls `closeActive()`, whose body deletes the session
-  from the `active` registry **before** it aborts and disposes the runtime, and then
-  calls `archiveStoreArchive()`, which copies the file to the archive directory,
-  writes the archive record, and unlinks the active file.
-- `maybeGenerateSessionName()` starts title generation as a detached promise
-  (`void runWithUtilityModelFallback(...).then(...)`), so archiving does not cancel it.
-- `applyGeneratedSessionName()` already returns early when
-  `isCurrentActiveSession(session)` is false. That guard was added by `e3be3c3` and
-  `581076a` and its regression test
-  (`does not apply a late generated title to an archived session`) stays in place.
-- The SDK's append path writes
-  `{"type":"session_info","id":"…","parentId":"…","timestamp":"…","name":"…"}` and then
-  `flush`es with `mkdir -p` semantics for the parent directory, which recreates a
-  removed session file as a headerless one-line file.
-- `SessionArchiveStore.restoreSessionFile()` rejects any existing `originalPath` with
+- `PiSessionService.archive()` calls `closeActive()`, then `archiveStoreArchive()`,
+  which copies the file to the archive directory, writes the archive record, and
+  unlinks the active file.
+- `maybeGenerateSessionName()` starts title generation as a detached promise. Archiving
+  does not cancel it.
+- `applyGeneratedSessionName()` returns early when `isCurrentActiveSession(session)` is
+  false. That guard, its comment, and the regression test "does not apply a late
+  generated title to an archived session" stay.
+- The SDK's `appendSessionInfo()` writes
+  `{"type":"session_info","id":…,"parentId":<leafId>,"timestamp":…,"name":…}` and the
+  append path recreates a removed parent directory.
+- `restoreSessionFile()` rejects any existing `originalPath` with
   `Cannot restore archived session because a session already exists at <path>`.
+- `session_info` carries **no session id**. Entry ids are only collision-checked inside
+  one manager, so a file's bytes alone cannot prove which session produced it.
+- `appendSessionInfo()` uses `this.leafId`, which `branch()` and `resetLeaf()` can move
+  without touching the last on-disk record, so a genuine stub's `parentId` is not
+  necessarily the last record of the archived file.
+- `closeActive()` awaits pending session opens **before** it deletes the `active` entry,
+  and `getActive()` opens an archived session file and registers that runtime in
+  `active`. Registry membership therefore neither changes early enough to be the archive
+  boundary nor proves a session is writable.
+- The SDK appends on paths that pi-webui does not call directly:
+  `AgentSession.setModel()` appends `model_change` after an `await`
+  (`agent-session.js` 2026-2033), and `sendCustomMessage()` can append through
+  `_appendCustomMessage()` later (`agent-session.js` 1898, 1917).
+- `create()` runs `initializeCompleteSessionModelPolicy()` — which appends the model
+  policy and creation-source entries — **before** `bindRuntime(active)` registers the
+  session, so an "is it in `active`" write guard would suppress legitimate
+  initialization.
 - `readSessionListEntry()` returns `undefined` when the first parsed record is not a
-  `session` header, and Pi's own `SessionManager.list()` is likewise best-effort.
-
-### Why the title guard alone does not close the bug
-
-`isCurrentActiveSession()` is a correct identity check, but it is only applied to the
-generated-title path. The audit found other continuations that run after an `await` and
-can still reach a JSONL append:
-
-| Path | Post-`await` write | Current protection |
-| --- | --- | --- |
-| `maybeGenerateSessionName` → `applyGeneratedSessionName` | `session.setSessionName()` | active-identity check (present) |
-| `SessionCommandService.tryNameRelatedSession` / `nameSession` | `session.setSessionName()` | none at the write |
-| `persistSubsessionLink` | parent `appendCustomEntry` | parent looked up through the `active` registry |
-| `persistSubsessionChildMarker` | child `appendCustomEntry` | child looked up through the `active` registry |
-| `deliverSubsessionNotification` | parent `sendCustomMessage` | parent may be re-opened by `getOrOpenParentForSubsession` |
-| `appendSessionModelPolicy` | `appendCustomEntry` | inside a session-entry mutation, no active check |
-| `appendSessionCreationSource` | `appendCustomEntry` | creation-time only, no active check |
-| `navigateToTreeEntry` / `reloadSessionRuntime` | SDK tree/reload writes | tree-exclusive lock; browser publication re-checks identity |
-| `forkFromHere` / `/clone` / `/reload` | SDK fork/reload writes | tree-exclusive lock, then runtime rebind |
-
-Two of these matter for the reported bug: a related-session rename and a model-policy
-append are both reachable while a session is being archived, and neither consults the
-lifecycle before writing. The others are already serialized by the tree-exclusive lock
-or by construction, but they have no test that proves a late completion cannot append
-to an archived file.
+  `session` header, and Pi's own `SessionManager.list()` is best-effort. The
+  `(N file errors)` startup line comes from the external `pi-hermes-memory` backfill,
+  which parses the directory itself.
 
 ## Goals
 
 1. A session archived before its first assistant response stays restorable even when any
    asynchronous title or metadata operation completes after the archive.
-2. Sessions already damaged by the released bug can be restored without hand-editing
-   the filesystem, and their orphan file stops producing the generic startup/backfill
-   error.
-3. No existing file is ever overwritten or removed on a guess.
+2. Sessions already damaged by the released bug can be restored without hand-editing the
+   filesystem, and their orphan stub stops producing the generic startup/backfill error.
+3. No existing file is ever overwritten, and no file's bytes are ever destroyed.
 
 ## Non-goals
 
-- Changing the archive record format, archive directory layout, or migration behaviour.
-- Repairing headerless session transcripts that contain real messages. That is a
-  separate, already documented operation.
-- Cancelling the SDK's in-flight title request. The SDK exposes no cancellation, and the
-  lifecycle boundary is the correct place to decide whether a write may land.
-- Changing Pi's own best-effort session listing.
+- Changing the archive record format, archive layout, or migration behaviour.
+- Repairing headerless transcripts that contain real messages.
+- Cancelling the SDK's in-flight title request; the SDK exposes no cancellation.
+- Changing Pi's best-effort session listing.
 
 ## Architecture
 
-Three small pieces, each at an existing persistence or lifecycle boundary.
+### 1. Explicit retirement lifecycle (DR-5, DR-6, DR-7)
 
-### 1. Lifecycle write boundary in `PiSessionService`
-
-Add one private helper beside `isCurrentActiveSession()`:
+Registry membership is replaced as the write gate by an explicit, permanent retirement
+mark on the runtime object:
 
 ```ts
+/** Sessions whose lifecycle ended; a late continuation must never write. */
+private readonly retiredSessions = new WeakSet<PiAgentSession>();
+
+private retireSession(session: PiAgentSession): void {
+  this.retiredSessions.add(session);
+}
+
+private sessionMetadataWritable(session: PiAgentSession): boolean {
+  return !this.retiredSessions.has(session);
+}
+```
+
+Retirement is recorded:
+
+- **at the top of `closeActive()`, before its first `await`**, for the session currently
+  registered under that id (correcting revision 1, which wrongly claimed the deletion was
+  already synchronous);
+- **again after the pending-open `await`**, for every session then registered under that
+  id, so a pending open cannot resurrect an un-retired object;
+- in `dispose()`, `stop()`, `reloadSessionRuntime()`, `restore()` and the delete paths,
+  which all end a runtime's writable life.
+
+A `WeakSet` keyed by the runtime's session object is used deliberately: a re-opened
+archived session is a *different* object and is therefore not marked, while every
+continuation that captured the closed object is refused permanently, even after the id is
+restored later. No per-id generation is needed because the object identity is the
+generation.
+
+`assertWritable()` keeps refusing archived sessions at the service boundary, so a
+re-opened archived runtime is never passed to a metadata writer by this service.
+
+Initialization is authorized because a freshly created session is never retired: `create()`
+calls `initializeCompleteSessionModelPolicy()` before `bindRuntime(active)`, and that path
+is neither retired nor archived.
+
+### 2. One guarded metadata write boundary (DR-4, DR-8)
+
+Every pi-webui-owned metadata write goes through one helper with a discriminated result:
+
+```ts
+type MetadataWriteResult =
+  | { status: "written" }
+  | { status: "suppressed"; reason: "retired" };
+
 private writeSessionMetadata(
   session: PiAgentSession,
-  write: () => void,
-  description: string
-): boolean
+  description: string,
+  write: () => void
+): MetadataWriteResult
 ```
 
-It re-checks `this.active.get(session.sessionId)?.runtime.session === session`
-immediately before invoking `write`, logs and returns `false` when the identity no
-longer holds, and catches a synchronous SDK write failure so a late writer cannot
-surface as an unhandled rejection. It deliberately does **not** introduce a lifecycle
-token: `closeActive()` already removes the session from the `active` registry before
-teardown, so the registry entry *is* the lifecycle state, and a boolean identity check
-placed at the write site cannot be interleaved by a concurrent archive, because
-`closeActive()` deletes synchronously before its first `await`.
+- `suppressed` is returned only when `sessionMetadataWritable(session)` is false. It is
+  logged once at info level with the session id and description and is not an error: the
+  archive already owns the outcome.
+- A thrown SDK write failure is **rethrown unchanged**, never converted to `suppressed`
+  or to success, so existing rollback and error reporting keep working
+  (`initializeCompleteSessionModelPolicy` rollback, `applySessionModelPolicy` restore,
+  `SessionCommandService.nameSession` failure reporting).
 
-Every path in the table above that ends in `setSessionName()` or `appendCustomEntry()`
-routes its final write through this helper. `applyGeneratedSessionName()` keeps its
-existing early return so the published-name and tree-deferral behaviour is unchanged,
-and additionally routes the write itself through the helper.
+Callers that already have a caller-facing failure contract wrap the helper's
+`suppressed` result into that contract rather than inventing a new one.
 
-Paths that only publish browser state keep their existing identity checks. Paths
-already inside the tree-exclusive lock get the helper at the write so the guarantee no
-longer depends on the caller.
+### 3. Archive is serialized against in-flight metadata mutation (DR-4)
 
-Archive ordering is unchanged: `closeActive()` is still called before
-`archiveStoreArchive()`, and the session order queue still serializes archive, restore,
-cleanup, and reorder.
+`setModel()` and `sendCustomMessage()` append *inside* the SDK after an `await`, so no
+write-site guard can interrupt them. The race is closed at the other end instead: archive
+must not begin while a metadata mutation that can append is in flight.
 
-### 2. Conservative orphan predicate and recovery in `SessionArchiveStore`
+`archive()`, `archiveMany()`, `archiveTree()`, `cleanup()` and `forceCleanup()` extend
+their existing `hasActiveWork()` precondition with the two existing predicates
+`isSessionEntryMutationActive(session)` and `isModelPolicyMutationActive(session)`, and
+reject with the existing message `Stop current session activity before archiving`.
 
-Add `src/server/sessions/sessionArchiveOrphan.ts` exporting one predicate and one
-reclaimer:
+Ordering then becomes:
+
+1. the archive precondition observes no in-flight appending mutation;
+2. `closeActive()` retires the session object before its first `await`;
+3. any continuation that still resumes later is refused by the retirement mark;
+4. only then is the file copied, recorded, and unlinked.
+
+Existing archive ordering and the session-order queue are unchanged.
+
+### 4. Conservative quarantine, never deletion (DR-1, DR-2, DR-3)
+
+`sessionArchiveOrphan.ts` inspects a candidate at the archived record's `originalPath`.
+
+**Shape predicate** (all required):
+
+1. `lstat()` reports a regular file. A symlink — including a symlink to a regular file —
+   directory, FIFO, socket, or device is rejected by the `lstat` verdict itself, never
+   followed.
+2. The file is opened read-only with `O_NOFOLLOW | O_NONBLOCK`, the opened descriptor is
+   `fstat()`ed and must be a regular file, and the descriptor's device/inode must equal
+   the `lstat` result. A mismatch aborts the inspection: the path changed underneath us.
+3. The bytes are UTF-8 with no `\r`, no BOM, exactly one line terminator at end of file,
+   and exactly one JSON object before it. A second line, trailing bytes, a blank line, or
+   unparseable content is rejected.
+4. The object's `type` is exactly `"session_info"` and its keys are a subset of
+   `type`, `id`, `parentId`, `timestamp`, `name`. Unknown keys are rejected, so a future
+   SDK shape fails safe.
+5. `id` is a non-empty string, `timestamp` parses as an ISO-8601 instant, `name` trims to
+   non-empty, and `parentId` is `null` or a non-empty string.
+6. The archived file exists, its first record is a `session` header whose `id` equals the
+   archive record's `sessionId`, and the stub's `parentId` is `null` or equals the `id` of
+   **any** record in the archived file. Requiring any record rather than the last one is
+   what makes a genuine stub after `branch()` or `resetLeaf()` recoverable.
+7. The candidate's absolute path equals the archive record's recorded `originalPath`, and
+   the archive record has a non-empty `archivePath`.
+
+**No deletion.** Because `session_info` cannot prove provenance absolutely, a matching
+candidate is **quarantined**, not unlinked:
+
+- it is moved to `<archiveDir>/orphans/<basename>` with no-overwrite semantics;
+- if that name is taken, the destination becomes
+  `<archiveDir>/orphans/<basename>.<sha256-of-bytes-prefix>`; the suffix is deterministic,
+  so repeated runs converge instead of piling up files;
+- a destination that already exists with different bytes is never overwritten — a
+  further `.1`, `.2` suffix is appended deterministically;
+- the quarantined bytes are reported in the operation result and logged.
+
+Quarantine satisfies both requirements: the active path no longer holds a headerless file
+so restore can proceed and the backfill stops erroring, and a file that might belong to
+another session is preserved byte-for-byte rather than destroyed.
+
+`SessionArchiveStore` gains:
 
 ```ts
-export type ArchiveOrphanVerdict =
-  | { kind: "orphan"; sessionInfo: ArchiveOrphanSessionInfo }
-  | { kind: "not-orphan"; reason: string };
-
-export async function inspectArchiveOrphan(
-  candidatePath: string,
-  archivedSessionFile: string
-): Promise<ArchiveOrphanVerdict>;
-```
-
-The predicate is strict and fully enumerated. A candidate is an orphan only when all of
-the following hold.
-
-1. `lstat(candidatePath)` succeeds, `isFile()` is true, and the entry is a regular file.
-   A symlink (including a symlink to a regular file), directory, FIFO, socket, device,
-   or unreadable entry is never an orphan; `lstat` is used so a symlink is observed as a
-   symlink.
-2. The file is read with `O_NOFOLLOW`-equivalent semantics via `lstat` plus an
-   `open(..., "r")` that re-checks `fstat().isFile()` and inode identity, so a
-   replaced path cannot be read after inspection.
-3. The bytes are valid UTF-8 with no `\r` and exactly one line terminator, which may
-   only be at end of file. The content before it parses as exactly one JSON object;
-   trailing bytes, a second line, a blank line, or a BOM make the candidate
-   non-orphan.
-4. The object's `type` is exactly `"session_info"`.
-5. Every key is one of `type`, `id`, `parentId`, `timestamp`, `name`. Unknown keys make
-   the candidate non-orphan.
-6. `id` is a non-empty string, `timestamp` is a string that parses as an ISO-8601
-   instant, `name` is a string whose trimmed value is non-empty, and `parentId` is
-   either `null` or a non-empty string.
-7. The archived session file exists, its first parsed record is a `session` header, and
-   the orphan's `parentId` equals the `id` of the **last** record in the archived file,
-   or is `null` when that file has no records after the header.
-
-Rule 7 is the identity binding. The SDK writes `parentId: this.leafId`, which is the
-last entry of the runtime's session file, so a genuine post-archive `session_info`
-append for this session always names this session's archived leaf. A stub written for a
-different session, a truncated copy of another file, or a hand-made file fails the
-binding and is preserved. The archived record's `sessionId` is additionally used by
-callers to correlate the record with the archive file and is never inferred from the
-orphan, because the SDK does not write a session id into `session_info`.
-
-Two operations consume it.
-
-```ts
-// inside SessionArchiveStore
 async restore(sessionId: string): Promise<void>
 async reclaimOrphans(): Promise<ArchiveOrphanReclaimResult>
 ```
 
-`restore()` keeps its current ordering but changes the pre-move check:
+`restore()`:
 
-- When `originalPath` does not exist: unchanged behaviour.
-- When `originalPath` exists and `inspectArchiveOrphan()` returns `orphan`: unlink the
-  orphan with a descriptor-relative, no-follow re-check, then move the archived file.
-- Otherwise: throw the existing `Cannot restore archived session because a session
-  already exists at …` error, leaving both the active path and the archive record
-  untouched.
+1. If `originalPath` is absent, move as today.
+2. If present and the predicate matches, quarantine it, then move the archived file.
+3. If present and the predicate does not match, throw the existing
+   `Cannot restore archived session because a session already exists at <path>` and change
+   nothing.
 
-The archive record is removed only after a successful move, as today.
+**No-overwrite move (DR-3).** The destination move becomes:
 
-`reclaimOrphans()` iterates archive records that have both `originalPath` and
-`archivePath`, applies the same predicate, and unlinks only exact orphans. It returns a
-result naming the reclaimed paths and the preserved candidates with their reason, so
-the caller can log both. It never creates, overwrites, or repairs anything.
+- `link(archivePath, originalPath)` — fails with `EEXIST` instead of replacing — then
+  `unlink(archivePath)`;
+- on `EXDEV`, `copyFile(archivePath, originalPath, COPYFILE_EXCL)` then `unlink`;
+- on any failure after the candidate was quarantined, move the quarantined stub back to
+  `originalPath` (best effort, no-overwrite) and keep the archive record, so a failed
+  restore leaves the system as it was rather than losing the active path.
 
-### 3. Startup reclaim before any runtime starts
+`reclaimOrphans()` applies the same predicate across archive records. It never creates,
+overwrites, or repairs anything, and returns the quarantined paths plus preserved
+candidates with reasons.
+
+### 5. Startup reclaim (DR-9)
 
 `runSessionDaemonStartup()` gains one optional step, `reclaimArchiveOrphans`, executed
-after the existing archive migration and before `createRuntime()`:
+after the existing archive migration and before `createRuntime()`.
 
-```ts
-const reclamation = await (steps.reclaimArchiveOrphans ?? reclaimArchiveOrphans)();
-reportReclamationResult(reclamation, steps.logger);
-```
+This is the narrowest correct integration point: the reported `(N file errors)` line is
+produced by the external backfill, which parses the session directory itself, and Pi's
+`SessionManager.list()` plus pi-webui's `readSessionListEntry()` already skip headerless
+files silently — so no read-path filter inside pi-webui can suppress that message. Only
+removing the stub from the sessions directory before the extension scans can.
 
-This is the narrowest correct integration point. The reported
-`(N file errors)` line is produced by the `pi-hermes-memory` backfill, which lives
-outside this package and scans the session directory itself. Pi's `SessionManager.list()`
-and pi-webui's `readSessionListEntry()` already skip headerless files silently, so **no
-read-path filter inside pi-webui can suppress that message**; only removing the stub
-before the extension scans can. Session runtime creation — and therefore the extension
-backfill — happens after `createRuntime()`, so a reclaim placed there runs first.
+Documented limit: this orders reclaim before every runtime this daemon creates. An
+independently started Pi process that runs the same extension before sessiond starts is
+not ordered by it; the restore path still recovers the session in that case.
 
-A reclaim failure is logged as a warning with the affected path and does not stop
-startup: it is opportunistic recovery of a historical defect, and refusing to start the
-daemon because one stub could not be removed would be a worse failure. Unrelated
-malformed session files are never touched, so their existing handling is unchanged.
+A reclaim failure is logged as a warning naming the path and does not stop startup:
+refusing to start because one stub could not be quarantined would be worse. Unrelated
+malformed files are never touched.
 
 ## Data flow
 
@@ -226,106 +268,123 @@ Future race:
 
 ```
 prompt → maybeGenerateSessionName (detached)
-       → archive → closeActive (active.delete) → archiveStore.archive (copy, record, unlink)
+       → archive: precondition sees no in-flight appending mutation
+       → closeActive: retire object (before any await) → teardown → active.delete
+       → archiveStore: copy → record → unlink
        → title resolves → applyGeneratedSessionName → writeSessionMetadata
-       → identity check fails → no write → no file recreated
+       → suppressed (retired) → no write → no file recreated
 ```
 
-Historical orphan:
+Historical stub:
 
 ```
-archived record (originalPath, archivePath)
-  + headerless one-line session_info at originalPath
+archived record (originalPath, archivePath) + headerless one-line session_info
   → restore → inspectArchiveOrphan
-      → orphan  → unlink stub → move archive file back → drop archive record
-      → anything else → existing conflict error, both sides preserved
+      → match   → quarantine stub → link/unlink move → drop archive record
+      → no match→ existing conflict error, everything preserved
 ```
 
 Startup:
 
 ```
-sessiond start → migrate legacy archive → reclaimArchiveOrphans (exact predicate)
-              → createRuntime → extension backfill sees no stub
+sessiond start → migrate legacy archive → reclaimArchiveOrphans (quarantine only)
+              → createRuntime → backfill sees no headerless stub
 ```
 
 ## Error handling
 
-- A late metadata write after archive is a no-op and is logged once at info level with
-  the session id and a description of the suppressed write. It is not an error: the
-  archive already owns the outcome.
-- A restore conflict keeps the existing error message byte-for-byte, so current callers
-  and tests are unaffected.
-- A preserved candidate in `reclaimOrphans()` is reported with its reason; nothing is
-  deleted. A read error during inspection is a preserve-with-reason, never a delete.
-- The restore path never treats "orphan removed" as success for the restore itself: the
-  move must still succeed, and a move failure leaves the archive record in place.
+- Suppressed late write: `{status:"suppressed"}`, logged once, no error surfaced.
+- Genuine persistence failure: rethrown unchanged, preserving rollback and reporting.
+- Restore conflict: existing message byte-for-byte.
+- Quarantine failure or ambiguity: preserve, report the reason, keep the conflict.
+- Restore failure after quarantine: put the stub back, keep the record, report the move
+  error.
+- Reclaim failure: warn and continue startup.
 
 ## Test strategy
 
-All new tests are deterministic: deferred promises for asynchronous continuations, real
-temporary directories for filesystem behaviour, and no sleeps.
+Deterministic: deferred promises for continuations, real temporary directories for
+filesystem behaviour, no sleeps.
+
+`sessionArchiveOrphan.test.ts` (new)
+
+- accepts the exact SDK shape and each accepted `parentId` case: last record, an earlier
+  branch record, and `null` for an empty branch;
+- rejects: two lines, empty file, non-JSON, unknown key, non-ISO timestamp, empty name,
+  non-`session_info` type, archived header id mismatch, headerless archived file,
+  `parentId` absent from the archived file, symlink, directory, FIFO, and a path that is
+  replaced between `lstat` and `open`;
+- quarantine is no-overwrite and deterministic across repeated runs.
 
 `sessionArchiveStore.test.ts`
 
-- restores when the original path is absent (existing test, unchanged);
-- removes an exact orphan at `originalPath`, restores the archived file, drops the
-  record, and leaves no invalid file behind;
-- refuses and preserves each safety control: a valid session header for a different
-  session, a valid session header for the archived session, unrelated valid JSONL,
-  malformed JSON, an empty file, a two-line file, an unknown-key `session_info`, a
-  `session_info` whose `parentId` does not match the archived leaf, a symlink to a
-  regular file, a directory, and a broken symlink;
-- `reclaimOrphans()` removes only exact orphans and reports preserved candidates.
+- restores when the original path is absent;
+- quarantines the exact stub, restores the archived file, drops the record, and leaves no
+  headerless file in the sessions directory;
+- refuses and preserves: a valid header for a different session, a valid header for the
+  archived session, unrelated valid JSONL, malformed JSON, empty file, two-line file,
+  unknown-key stub, non-matching `parentId`, symlink, directory, broken symlink;
+- a destination created after quarantine makes the move fail with `EEXIST`, the stub is
+  restored to `originalPath`, the archive record survives, and no file is overwritten;
+- `reclaimOrphans()` quarantines only matching candidates and reports the rest.
 
 `piSessionService.*.test.ts`
 
-- future race: valid session file, deferred title operation, archive while pending,
-  complete the operation, then assert the original path is absent, no headerless file
-  exists, the archive record remains, restore succeeds, the restored file starts with a
-  `session` header, and the gateway lists it;
-- the same shape for a deferred related-session rename, a deferred model-policy append,
-  and a deferred subsession notification.
-- the existing `does not apply a late generated title to an archived session` test stays.
+- future race end-to-end: valid session file, deferred title, archive while pending,
+  complete the title, then assert the original path is absent, no headerless file exists,
+  the archive record remains, restore succeeds, the restored file starts with a `session`
+  header, and the gateway lists it;
+- same shape for a deferred related-session rename, a deferred model-policy append, a
+  deferred SDK `setModel` append, and a deferred `sendCustomMessage` delivery;
+- archive is refused while an entry or model-policy mutation is active;
+- retirement precedes the pending-open await: an open that completes during
+  `closeActive()` is retired and cannot write afterwards;
+- a re-opened archived runtime is never passed to a metadata writer;
+- initialization still appends policy and creation-source entries before `bindRuntime()`;
+- a genuine persistence failure still throws through `writeSessionMetadata` and still
+  triggers the existing rollback;
+- the existing late-generated-title regression test stays unchanged.
 
 `piSessionManagerGateway.test.ts`
 
-- an exact orphan in the sessions directory is not listed;
-- an unrelated invalid file is still skipped as today and is still present afterwards.
+- the exact stub is absent from the listing and is still absent after a second listing;
+- an unrelated invalid file is skipped as today and still exists afterwards.
 
 `sessionDaemonStartup.test.ts`
 
-- a reclaim callback runs before `createRuntime`;
-- a reclaim failure logs a warning and startup continues;
-- the orphan is gone before the runtime factory is invoked.
+- reclaim runs before `createRuntime`;
+- a reclaim failure warns and startup continues;
+- a backfill-shaped scan of the session directory reports zero parse failures for the
+  orphan case and still reports the unrelated invalid file, proving the reported symptom
+  is gone while unrelated handling is unchanged.
 
 `package.json` verification: `npm test -- --run <file>`, `npm run typecheck`,
-`npm run lint`, `npm run knip`, `npm run test:serial` for the full suite.
+`npm run lint`, `npm run knip`, `npm run test:serial`.
 
 ## Decisions and rejected alternatives
 
-- **Rejected: make the SDK title request cancellable.** The SDK exposes no abort for the
-  utility stream, and cancellation would still leave the model-policy and
-  subsession-notification writers racy.
-- **Rejected: a lifecycle token per session.** `closeActive()` already removes the
-  registry entry synchronously before teardown. A token would duplicate that state and
-  add a second source of truth. The design keeps the identity check and adds one test
-  that proves the ordering; if that test ever fails, a token becomes justified.
-- **Rejected: filter the orphan in the session list.** Pi's list is best-effort and the
-  reported error comes from an external backfill that scans the directory directly, so
-  filtering in pi-webui cannot remove the symptom.
-- **Rejected: treat any headerless file as recoverable.** That would delete real
-  transcripts whose header was lost. Only a single-record `session_info` stub bound to
-  the archived leaf qualifies.
-- **Rejected: repair the archive format to record the last leaf id.** Not required: the
-  archived file itself carries the leaf id in its final record, and changing the format
-  would need a migration.
+- **Rejected: registry membership as the write gate** (revision 1). `closeActive()`
+  awaits pending opens first, and archived sessions are re-opened into `active`, so
+  membership is neither early enough nor a writability proof.
+- **Rejected: a lifecycle token keyed by session id.** Object identity already
+  distinguishes the closed runtime from a later re-open; a per-id generation would add a
+  second source of truth and a restore-time collision.
+- **Rejected: deleting the stub.** The bytes cannot prove provenance absolutely, and
+  deletion destroys a file that may belong to another session. Quarantine unblocks
+  restore and backfill while preserving bytes.
+- **Rejected: guarding SDK-internal appends.** They are not reachable from this codebase.
+  Archive is serialized against the mutations that reach them instead.
+- **Rejected: filtering the stub in the session list.** The reported error comes from an
+  external backfill that scans the directory directly.
+- **Rejected: a nullable `leafId` recorded in the archive.** That would change the archive
+  format to fix a predicate that the "any record" rule already handles.
 
 ## Risks
 
-- The reclaim runs at startup and deletes files. The mitigation is the enumerated
-  predicate, the archived-leaf binding, `lstat`-based type checking, preserve-on-any-
-  doubt behaviour, and a test per safety control.
-- The predicate depends on the SDK's `session_info` shape. A future SDK that adds a
-  field would make the predicate stricter (unknown key → preserve), which fails safe:
-  restore still reports a conflict rather than deleting the wrong file. The design
-  documents this so the predicate is revisited deliberately.
+- The predicate depends on the SDK's `session_info` shape; added fields make it stricter
+  (preserve), which fails safe.
+- Quarantine leaves bytes under `<dataDir>/archived-sessions/orphans/`; they are reported
+  and never auto-deleted.
+- Retirement is object-scoped. A future code path that copies a session object or writes
+  through a fresh manager for an archived file would bypass it; `assertWritable()` remains
+  the service-level backstop and is exercised by tests.
