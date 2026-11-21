@@ -155,6 +155,7 @@ export class BrowserNotificationController implements BrowserNotificationControl
   private viewerChannel: BrowserNotificationViewerChannel | undefined;
   private expiryTimer: number | undefined;
   private readonly queued = new Map<string, BrowserCompletionCandidate>();
+  private readonly coordinationPending = new Map<string, BrowserCompletionCandidate>();
   private readonly work = new Map<string, DeliveryWork>();
   private readonly ownedHandles = new Set<OwnedHandle>();
   private readonly claimOperations = new Set<Promise<void>>();
@@ -258,7 +259,9 @@ export class BrowserNotificationController implements BrowserNotificationControl
     if (!this.readPreferenceGate()) return;
     this.readBrowserAvailability();
     this.expireQueues();
-    if (!this.deliveryAvailabilityReady() || !this.machineCanReceive(machineId)) return;
+    if (!this.browserDeliveryAvailabilityReady()
+      || this.coordination.state === "unavailable"
+      || !this.machineCanReceive(machineId)) return;
 
     let candidate: BrowserNotificationCandidate;
     try {
@@ -269,7 +272,9 @@ export class BrowserNotificationController implements BrowserNotificationControl
     if (candidate.kind === "removal") return;
 
     const identity = browserCompletionIdentity(candidate);
-    if (this.queued.has(identity) || this.work.has(identity)) return;
+    if (this.queued.has(identity)
+      || this.coordinationPending.has(identity)
+      || this.work.has(identity)) return;
 
     const admission = this.options.candidates.admit(candidate, this.options.clock.now());
     if (admission.kind === "discarded") return;
@@ -283,6 +288,12 @@ export class BrowserNotificationController implements BrowserNotificationControl
       return;
     }
 
+    if (this.coordination.state === "checking") {
+      this.coordinationPending.set(identity, candidate);
+      this.scheduleExpiry();
+      return;
+    }
+    if (!this.deliveryAvailabilityReady()) return;
     this.startWork(candidate);
   }
 
@@ -317,6 +328,9 @@ export class BrowserNotificationController implements BrowserNotificationControl
       if (!this.retainedMachineIds.has(machineId)) this.invalidateMachine(machineId, true);
     }
     for (const candidate of this.queued.values()) {
+      if (!this.retainedMachineIds.has(candidate.machineId)) this.invalidateMachine(candidate.machineId, true);
+    }
+    for (const candidate of this.coordinationPending.values()) {
       if (!this.retainedMachineIds.has(candidate.machineId)) this.invalidateMachine(candidate.machineId, true);
     }
     for (const work of this.work.values()) {
@@ -415,9 +429,14 @@ export class BrowserNotificationController implements BrowserNotificationControl
       opened = { state: "unavailable", reason: "open-failed" };
     }
     if (this.generation !== refreshGeneration) return;
-    this.coordination = opened;
+    if (opened.state !== "available") {
+      this.coordination = opened;
+      this.emitChange();
+      return;
+    }
+
+    this.coordination = { state: "checking" };
     this.emitChange();
-    if (opened.state !== "available") return;
 
     let pruned: Awaited<ReturnType<BrowserNotificationClaimStore["prune"]>>;
     try {
@@ -638,12 +657,16 @@ export class BrowserNotificationController implements BrowserNotificationControl
     }
   }
 
-  private deliveryAvailabilityReady(): boolean {
+  private browserDeliveryAvailabilityReady(): boolean {
     return this.notificationApi === "supported"
       && this.secureContext
       && this.notificationPermission === "granted"
       && this.preferenceStorage.state === "available"
-      && this.preferenceReadable
+      && this.preferenceReadable;
+  }
+
+  private deliveryAvailabilityReady(): boolean {
+    return this.browserDeliveryAvailabilityReady()
       && this.coordination.state === "available";
   }
 
@@ -666,6 +689,7 @@ export class BrowserNotificationController implements BrowserNotificationControl
 
   private drainReady(machineId: string): void {
     this.expireQueues();
+    if (!this.deliveryAvailabilityReady()) return;
     const ready = this.options.candidates.takeReady(machineId, this.options.clock.now());
     for (const candidate of ready) {
       const identity = browserCompletionIdentity(candidate);
@@ -676,9 +700,24 @@ export class BrowserNotificationController implements BrowserNotificationControl
   }
 
   private drainAllReady(): void {
+    if (!this.deliveryAvailabilityReady()) return;
     const machineIds = new Set<string>();
     for (const candidate of this.queued.values()) machineIds.add(candidate.machineId);
     for (const machineId of machineIds) this.drainReady(machineId);
+    this.drainCoordinationPending();
+  }
+
+  private drainCoordinationPending(): void {
+    const now = this.options.clock.now();
+    for (const [identity, candidate] of this.coordinationPending) {
+      if (now >= candidate.expiresAt) {
+        this.coordinationPending.delete(identity);
+        continue;
+      }
+      this.coordinationPending.delete(identity);
+      if (!this.work.has(identity)) this.startWork(candidate);
+    }
+    this.scheduleExpiry();
   }
 
   private startWork(candidate: BrowserCompletionCandidate): void {
@@ -917,6 +956,9 @@ export class BrowserNotificationController implements BrowserNotificationControl
       for (const [identity, candidate] of this.queued) {
         if (candidate.machineId === machineId) this.queued.delete(identity);
       }
+      for (const [identity, candidate] of this.coordinationPending) {
+        if (candidate.machineId === machineId) this.coordinationPending.delete(identity);
+      }
     }
     this.scheduleExpiry();
   }
@@ -946,6 +988,7 @@ export class BrowserNotificationController implements BrowserNotificationControl
 
   private clearQueued(): void {
     this.queued.clear();
+    this.coordinationPending.clear();
     this.clearExpiryTimer();
   }
 
@@ -955,6 +998,9 @@ export class BrowserNotificationController implements BrowserNotificationControl
     for (const [identity, candidate] of this.queued) {
       if (now >= candidate.expiresAt) this.queued.delete(identity);
     }
+    for (const [identity, candidate] of this.coordinationPending) {
+      if (now >= candidate.expiresAt) this.coordinationPending.delete(identity);
+    }
     this.scheduleExpiry();
   }
 
@@ -962,6 +1008,9 @@ export class BrowserNotificationController implements BrowserNotificationControl
     this.clearExpiryTimer();
     let earliest: number | undefined;
     for (const candidate of this.queued.values()) {
+      earliest = earliest === undefined ? candidate.expiresAt : Math.min(earliest, candidate.expiresAt);
+    }
+    for (const candidate of this.coordinationPending.values()) {
       earliest = earliest === undefined ? candidate.expiresAt : Math.min(earliest, candidate.expiresAt);
     }
     if (earliest === undefined || this.disposed) return;

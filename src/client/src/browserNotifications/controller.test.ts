@@ -17,6 +17,7 @@ import {
   type BrowserNotificationPageEvents,
 } from "./controller";
 import type { BrowserNotificationClock } from "./viewerQueryChannel";
+import { CLAIM_RETENTION_MS } from "./claimStore";
 import type {
   BrowserNotificationClaimGateResult,
   BrowserNotificationClaimResult,
@@ -142,11 +143,23 @@ class TestClaims implements BrowserNotificationClaimStore {
     resolve: (result: BrowserNotificationClaimResult) => void;
   } | undefined;
   pruneResult: BrowserNotificationPruneResult = { ok: true, removed: 0 };
+  deferOpen = false;
+  deferPrune = false;
+  private pendingOpenResolve: ((state: BrowserNotificationCoordinationState) => void) | undefined;
+  private pendingPruneResolve: ((result: BrowserNotificationPruneResult) => void) | undefined;
   now = () => NOW;
   blockedCalls: { identity: string; claimedAt: number }[] = [];
 
   open(): Promise<typeof this.coordination> {
-    return Promise.resolve(this.coordination);
+    if (!this.deferOpen) return Promise.resolve(this.coordination);
+    return new Promise((resolve) => { this.pendingOpenResolve = resolve; });
+  }
+
+  releaseOpen(state: BrowserNotificationCoordinationState = this.coordination): void {
+    this.deferOpen = false;
+    const resolve = this.pendingOpenResolve;
+    this.pendingOpenResolve = undefined;
+    resolve?.(state);
   }
 
   tryClaim(
@@ -185,10 +198,6 @@ class TestClaims implements BrowserNotificationClaimStore {
     pending.resolve(this.commit(pending.candidate, pending.disposition, pending.gate));
   }
 
-  remove(identity: string): void {
-    this.records.delete(identity);
-  }
-
   markBlocked(identity: string, claimedAt: number): Promise<BrowserNotificationBlockedResult> {
     this.blockedCalls.push({ identity, claimedAt });
     const record = this.records.get(identity);
@@ -198,10 +207,32 @@ class TestClaims implements BrowserNotificationClaimStore {
   }
 
   prune(): Promise<BrowserNotificationPruneResult> {
-    return Promise.resolve(this.pruneResult);
+    if (this.deferPrune) {
+      return new Promise((resolve) => { this.pendingPruneResolve = resolve; });
+    }
+    return Promise.resolve(this.pruneStoredRecords());
+  }
+
+  releasePrune(result: BrowserNotificationPruneResult = this.pruneStoredRecords()): void {
+    this.deferPrune = false;
+    const resolve = this.pendingPruneResolve;
+    this.pendingPruneResolve = undefined;
+    resolve?.(result);
   }
 
   close(): void { return undefined; }
+
+  private pruneStoredRecords(): BrowserNotificationPruneResult {
+    if (!this.pruneResult.ok) return this.pruneResult;
+    const cutoff = this.now() - CLAIM_RETENTION_MS;
+    let removed = 0;
+    for (const [identity, record] of this.records) {
+      if (record.claimedAt >= cutoff) continue;
+      this.records.delete(identity);
+      removed += 1;
+    }
+    return { ok: true, removed };
+  }
 
   private commit(
     candidate: BrowserCompletionCandidate,
@@ -443,6 +474,53 @@ describe("BrowserNotificationController", () => {
     await prepare(harness);
     harness.controller.acceptSnapshot(EPOCH);
     await harness.controller.refreshAvailability();
+    expect(harness.claims.tryClaimCalls).toHaveLength(0);
+    expect(harness.created).toHaveLength(0);
+  });
+
+  it("live_completion_waits_for_coordination_and_resumes_after_pruning", async () => {
+    const harness = createController();
+    harness.claims.deferOpen = true;
+    harness.claims.deferPrune = true;
+    harness.controller.connect();
+    harness.controller.setCapability("local", "supported");
+    harness.controller.acceptSnapshot(EPOCH);
+    harness.controller.receiveSocketEvent("local", unreadEvent());
+    await flush();
+
+    expect(harness.claims.tryClaimCalls).toHaveLength(0);
+    expect(harness.created).toHaveLength(0);
+
+    harness.claims.releaseOpen();
+    await flush();
+    expect(harness.claims.tryClaimCalls).toHaveLength(0);
+    expect(harness.created).toHaveLength(0);
+
+    harness.claims.releasePrune({ ok: true, removed: 0 });
+    await flush();
+    expect(harness.claims.tryClaimCalls).toHaveLength(1);
+    expect(harness.created).toHaveLength(1);
+  });
+
+  it("pending_prune_failure_suppresses_delivery", async () => {
+    const harness = createController();
+    harness.claims.deferOpen = true;
+    harness.claims.deferPrune = true;
+    harness.controller.connect();
+    harness.controller.setCapability("local", "supported");
+    harness.controller.acceptSnapshot(EPOCH);
+    harness.claims.releaseOpen();
+    await flush();
+    expect(harness.controller.snapshot.availability.coordination).toEqual({ state: "checking" });
+
+    harness.controller.receiveSocketEvent("local", unreadEvent());
+    await flush();
+    expect(harness.claims.tryClaimCalls).toHaveLength(0);
+    expect(harness.created).toHaveLength(0);
+
+    harness.claims.releasePrune({ ok: false, reason: "write-failed" });
+    await flush();
+    expect(harness.controller.snapshot.availability.coordination).toEqual({ state: "unavailable", reason: "write-failed" });
     expect(harness.claims.tryClaimCalls).toHaveLength(0);
     expect(harness.created).toHaveLength(0);
   });
@@ -1010,8 +1088,9 @@ describe("BrowserNotificationController", () => {
       machineId: "local",
       completionOrder: 1,
     });
-    harness.clock.advance(ALERT_DELIVERY_HORIZON_MS + 1);
-    harness.claims.remove(identity);
+    harness.clock.advance(CLAIM_RETENTION_MS + 1);
+    expect(await harness.claims.prune()).toEqual({ ok: true, removed: 1 });
+    expect(harness.claims.records.has(identity)).toBe(false);
     harness.claims.releaseClaim();
     await flush();
     expect(harness.created).toHaveLength(0);

@@ -19,8 +19,12 @@ export function formatBrowserNotificationPayload(
   identity: BrowserCompletionIdentity,
   names: BrowserNotificationNames,
 ): BrowserNotificationPayload {
-  const sessionName = displayName(names.sessionName) ?? `Session ${shortSessionId(identity.sessionId)}`;
-  const projectName = displayName(names.projectName) ?? workspaceProjectName(identity.workspacePath);
+  const sessionName = displayName(names.sessionName)
+    ?? displayName(`Session ${shortSessionId(identity.sessionId)}`)
+    ?? "Session";
+  const projectName = displayName(names.projectName)
+    ?? displayName(workspaceProjectName(identity.workspacePath))
+    ?? "Project";
   return {
     title: `${sessionName} — ${projectName}`,
     body: "Session is idle",

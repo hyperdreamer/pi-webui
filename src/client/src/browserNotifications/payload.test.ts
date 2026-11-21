@@ -67,6 +67,10 @@ describe("browser notification payload", () => {
       sessionName: undefined,
       projectName: undefined,
     }).title).toBe("Session s — repo");
+    expect(formatBrowserNotificationPayload({ ...IDENTITY, sessionId: "bad\r\n\tid", workspacePath: "C:\\projects\\bad\r\n\tname\\" }, {
+      sessionName: undefined,
+      projectName: undefined,
+    }).title).toBe("Session bad id — bad name");
     expect(JSON.stringify(formatBrowserNotificationPayload(IDENTITY, {
       sessionName: undefined,
       projectName: undefined,
