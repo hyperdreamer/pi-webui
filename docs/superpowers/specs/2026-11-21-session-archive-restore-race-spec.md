@@ -850,10 +850,11 @@ Inside an archive operation that already owns `runTreeExclusiveOperation`, reche
 8. `bindRuntime` rejects a retired object or marked ID immediately before `active.set`. A previously admitted open cannot register a writable runtime after close.
 9. Tracked-child and parent-notification open helpers
    (`getOrOpenTrackedSubsession`, `getOrOpenParentForSubsession`) acquire the same early
-   reservation as `getActive` **before their first await** — the header read and the
-   session-list lookup — using the key
+   reservation as `getActive` **before their first await**, using the key
    `JSON.stringify(["lookup", scopedCwdOrNull, requestedId])` for the requested parent or
-   child ID. The reservation body performs header validation, re-checks the marker with the
+   child ID. The first await in both helpers is `readSessionHeaderSummary` on the relevant
+   file followed by a session-list lookup; the reservation covers both, and the regression
+   for each helper holds the header read. The reservation body performs header validation, re-checks the marker with the
    resolved full ID, and then calls `openExistingSession`. Without that reservation the
    helper can read a header, suspend while an archive completes and clears its marker, then
    pass the post-await check and open the removed original path, where the SDK would
@@ -1412,7 +1413,7 @@ For each case that completes archive while a writer is pending, use the normal s
 | `guards initial and SDK-created replacement managers before their first append` | Actual reused runtime factory covers initial/fork/resume manager and pre-construction append |
 | `guards a manager created by the real SDK fork path` | Use normal fork entry point, archive child, saved child's manager cannot recreate its path |
 | `reserves a tracked-child open before its header read is released` | Start archive first and assert it stays pending on the reservation; release the held header read while the marker is still set; assert refusal and no runtime; then await archive completion |
-| `reserves a parent-notification open before its session-list read is released` | Same order with the session-list read as the held barrier: archive pending, release read under the marker, refusal, then archive completes |
+| `reserves a parent-notification open before its header read is released` | Same order with the parent-header read as the held barrier: archive pending, release read under the marker, refusal, then archive completes |
 | `reports the affected-record state for each index write operation` | Archive/restore/delete failures each report intended, previous, mixed or unknown with the operation-specific message, including an in-place update of an existing record and a mixed batch |
 | `preserves the candidate when the orphan root cannot be synchronized` | Root-directory fsync fault leaves the candidate at its original path and publishes no quarantine directory |
 | `follows the replacement owner when the SDK reuses one manager for an in-memory fork` | Assert both runtime objects share one manager instance; after the replacement owns it, a manager-level append is admitted (matching OQ-5's stated limitation), while the retired earlier object's service-level metadata helper is still suppressed |
