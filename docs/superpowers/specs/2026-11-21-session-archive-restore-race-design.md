@@ -1,7 +1,7 @@
 # Session archive/restore race for sessions archived before the first assistant response
 
 Date: 2026-11-21
-Status: Revision 2 — resolves design review DR-1 … DR-9
+Status: Revision 3 — resolves design review DR-1 … DR-9, DR2-1 … DR2-5
 
 ## Revision history
 
@@ -9,6 +9,7 @@ Status: Revision 2 — resolves design review DR-1 … DR-9
 | --- | --- |
 | 1 | Initial approved design. |
 | 2 | Replaces the active-registry identity check with an explicit retirement lifecycle, serializes archive against in-flight metadata mutations, replaces orphan deletion with quarantine, adds no-overwrite restoration, preserves caller persistence-error contracts, and extends the test matrix. Each change answers a numbered review finding. |
+| 3 | Adds an in-flight archive marker that blocks new writers and re-opens during archive (DR2-1, DR2-2), binds quarantine to the inspected descriptor's identity with a defined cross-device protocol (DR2-3), makes restore retry-safe when the archive source cannot be unlinked after publication (DR2-4), and adds the Changeset deliverable (DR2-5). |
 
 ## Background
 
@@ -85,21 +86,38 @@ Observed in this tree at `56d7e7a`:
 
 ## Architecture
 
-### 1. Explicit retirement lifecycle (DR-5, DR-6, DR-7)
+### 1. Explicit retirement lifecycle (DR-5, DR-6, DR-7, DR2-1, DR2-2)
 
-Registry membership is replaced as the write gate by an explicit, permanent retirement
-mark on the runtime object:
+Registry membership is replaced as the write gate by two complementary lifecycle facts:
+
+- an **object-scoped retirement mark**, which stops every continuation that already holds
+  a closed runtime object;
+- a **session-id-scoped archive marker**, which stops a *new* runtime from being opened
+  for a session id while its archive is in flight.
 
 ```ts
 /** Sessions whose lifecycle ended; a late continuation must never write. */
 private readonly retiredSessions = new WeakSet<PiAgentSession>();
+/** Session ids whose archive/restore has begun and not yet committed or aborted. */
+private readonly archivingSessionIds = new Map<string, number>();
 
 private retireSession(session: PiAgentSession): void {
   this.retiredSessions.add(session);
 }
 
+private beginArchive(sessionId: string): void {
+  this.archivingSessionIds.set(sessionId, (this.archivingSessionIds.get(sessionId) ?? 0) + 1);
+}
+
+private endArchive(sessionId: string): void {
+  const remaining = (this.archivingSessionIds.get(sessionId) ?? 1) - 1;
+  if (remaining <= 0) this.archivingSessionIds.delete(sessionId);
+  else this.archivingSessionIds.set(sessionId, remaining);
+}
+
 private sessionMetadataWritable(session: PiAgentSession): boolean {
-  return !this.retiredSessions.has(session);
+  return !this.retiredSessions.has(session) &&
+    !this.archivingSessionIds.has(session.sessionId);
 }
 ```
 
@@ -113,18 +131,32 @@ Retirement is recorded:
 - in `dispose()`, `stop()`, `reloadSessionRuntime()`, `restore()` and the delete paths,
   which all end a runtime's writable life.
 
-A `WeakSet` keyed by the runtime's session object is used deliberately: a re-opened
-archived session is a *different* object and is therefore not marked, while every
-continuation that captured the closed object is refused permanently, even after the id is
-restored later. No per-id generation is needed because the object identity is the
-generation.
+`beginArchive()`/`endArchive()` bracket the whole archive mutation, from immediately after
+its precondition check until either the archive store has committed the record (so
+`assertWritable()` starts refusing) or the operation has failed and left the session
+writable. `restore()` brackets the same way so a concurrent open cannot interleave with
+the move.
 
-`assertWritable()` keeps refusing archived sessions at the service boundary, so a
-re-opened archived runtime is never passed to a metadata writer by this service.
+Three existing entry points consult the marker:
 
-Initialization is authorized because a freshly created session is never retired: `create()`
-calls `initializeCompleteSessionModelPolicy()` before `bindRuntime(active)`, and that path
-is neither retired nor archived.
+- `getActive()` and `create()` refuse to open a session whose id is marked archiving,
+  throwing the existing `Session not found` wording is **not** used; they throw
+  `Stop current session activity before archiving` so the caller sees the real cause.
+- `assertWritable()` refuses an archiving id as well as an archived record.
+- `beginSessionEntryMutation()` and the model-policy mutation entry refuse to start while
+  the id is marked archiving. This closes DR2-1: the archive precondition was only a
+  snapshot, so a writer could start after the check; now the marker prevents new writers
+  from starting at all.
+
+A `WeakSet` keyed by the runtime's session object plus a per-id counter is used
+deliberately. The `WeakSet` permanently refuses every continuation that captured a closed
+object, even after the same id is restored later. The id counter covers the interval in
+which no object is registered at all (between `closeActive()` and the archive-record
+commit), which object identity cannot express. Neither substitutes for the other.
+
+Initialization is authorized because a freshly created session is neither retired nor
+archiving: `create()` calls `initializeCompleteSessionModelPolicy()` before
+`bindRuntime(active)`, and that path is unaffected by the marker.
 
 ### 2. One guarded metadata write boundary (DR-4, DR-8)
 
@@ -133,7 +165,7 @@ Every pi-webui-owned metadata write goes through one helper with a discriminated
 ```ts
 type MetadataWriteResult =
   | { status: "written" }
-  | { status: "suppressed"; reason: "retired" };
+  | { status: "suppressed"; reason: "retired" | "archiving" };
 
 private writeSessionMetadata(
   session: PiAgentSession,
@@ -143,8 +175,8 @@ private writeSessionMetadata(
 ```
 
 - `suppressed` is returned only when `sessionMetadataWritable(session)` is false. It is
-  logged once at info level with the session id and description and is not an error: the
-  archive already owns the outcome.
+  logged once at info level with the session id, reason, and description, and is not an
+  error: the archive already owns the outcome.
 - A thrown SDK write failure is **rethrown unchanged**, never converted to `suppressed`
   or to success, so existing rollback and error reporting keep working
   (`initializeCompleteSessionModelPolicy` rollback, `applySessionModelPolicy` restore,
@@ -153,23 +185,33 @@ private writeSessionMetadata(
 Callers that already have a caller-facing failure contract wrap the helper's
 `suppressed` result into that contract rather than inventing a new one.
 
-### 3. Archive is serialized against in-flight metadata mutation (DR-4)
+### 3. Archive is serialized against in-flight metadata mutation (DR-4, DR2-1)
 
 `setModel()` and `sendCustomMessage()` append *inside* the SDK after an `await`, so no
-write-site guard can interrupt them. The race is closed at the other end instead: archive
-must not begin while a metadata mutation that can append is in flight.
+write-site guard can interrupt them. The race is closed at both ends instead.
 
-`archive()`, `archiveMany()`, `archiveTree()`, `cleanup()` and `forceCleanup()` extend
-their existing `hasActiveWork()` precondition with the two existing predicates
+**Writer admission.** `archive()`, `archiveMany()`, `archiveTree()`, `cleanup()` and
+`forceCleanup()` mark the affected ids with `beginArchive()` before they close anything,
+and clear the mark in a `finally`. From that moment `beginSessionEntryMutation()` and the
+model-policy mutation entry refuse to start, and `getActive()`/`create()` refuse to open
+the id, so no *new* appending mutation can begin after archive admission (DR2-1).
+
+**In-flight mutation.** The existing `hasActiveWork()` precondition is extended with
 `isSessionEntryMutationActive(session)` and `isModelPolicyMutationActive(session)`, and
-reject with the existing message `Stop current session activity before archiving`.
+archive rejects with the existing message
+`Stop current session activity before archiving`. A mutation that already holds a counter
+finishes first; its SDK append lands while the file still exists.
 
 Ordering then becomes:
 
 1. the archive precondition observes no in-flight appending mutation;
-2. `closeActive()` retires the session object before its first `await`;
-3. any continuation that still resumes later is refused by the retirement mark;
-4. only then is the file copied, recorded, and unlinked.
+2. `beginArchive()` marks the id, so no new writer or open can start;
+3. `closeActive()` retires the session object before its first `await`;
+4. any continuation that still resumes later is refused by the retirement mark or the id
+   marker;
+5. only then is the file copied, recorded, and unlinked;
+6. `endArchive()` runs in the `finally` after the record is committed, at which point
+   `assertWritable()` refuses the archived session.
 
 Existing archive ordering and the session-order queue are unchanged.
 
@@ -215,6 +257,25 @@ Quarantine satisfies both requirements: the active path no longer holds a header
 so restore can proceed and the backfill stops erroring, and a file that might belong to
 another session is preserved byte-for-byte rather than destroyed.
 
+**Descriptor-bound quarantine (DR2-3).** The bytes that were inspected are the bytes that
+are quarantined; the path is never re-read:
+
+1. open the candidate `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, `fstat()` it, and require a
+   regular file whose device/inode match the earlier `lstat()`;
+2. read the whole file from that descriptor and run the shape predicate on those bytes;
+3. same filesystem: `link(candidatePath, destination)` (never replaces), then require
+   `lstat(destination)` to name the inspected inode — if it does not, unlink the link just
+   created and abort, preserving the path — then `unlink(candidatePath)` only while its
+   `lstat()` still matches the inspected inode; a mismatch aborts with the path preserved;
+4. different filesystem (`EXDEV`): write the bytes already read from the verified
+   descriptor to an exclusive sibling temp in the orphans directory, `fsync` it,
+   `link()` it to the destination (no replace), then re-verify `candidatePath` still names
+   the inspected inode and only then `unlink(candidatePath)`; on any mismatch the temp and
+   the new link are removed and the path preserved.
+
+Any failure leaves the candidate in place and reports the reason, so quarantine can never
+remove a file other than the one whose bytes were inspected.
+
 `SessionArchiveStore` gains:
 
 ```ts
@@ -222,22 +283,32 @@ async restore(sessionId: string): Promise<void>
 async reclaimOrphans(): Promise<ArchiveOrphanReclaimResult>
 ```
 
-`restore()`:
+`restore()` is a retry-safe state machine:
 
-1. If `originalPath` is absent, move as today.
-2. If present and the predicate matches, quarantine it, then move the archived file.
-3. If present and the predicate does not match, throw the existing
+1. **Interrupted restore.** If `originalPath` exists with bytes identical (same size and
+   SHA-256) to the archived file, the previous attempt published the destination but did
+   not remove the archive source. Skip publication, retry `unlink(archivePath)`, then drop
+   the record. This is not a conflict and cannot loop: it either completes or reports the
+   unlink failure.
+2. **Absent destination.** Link/copy the archived file to `originalPath` with no-replace
+   semantics, then `unlink(archivePath)`.
+3. **Predicate match.** Quarantine the candidate, then continue as step 2.
+4. **Anything else.** Throw the existing
    `Cannot restore archived session because a session already exists at <path>` and change
    nothing.
 
-**No-overwrite move (DR-3).** The destination move becomes:
+**No-overwrite publication (DR-3).** Publication is
+`link(archivePath, originalPath)` — which fails with `EEXIST` instead of replacing —
+followed by `unlink(archivePath)`; on `EXDEV`,
+`copyFile(archivePath, originalPath, COPYFILE_EXCL)` then `unlink`, with the copied
+bytes' SHA-256 verified against the archive file before the source is removed.
 
-- `link(archivePath, originalPath)` — fails with `EEXIST` instead of replacing — then
-  `unlink(archivePath)`;
-- on `EXDEV`, `copyFile(archivePath, originalPath, COPYFILE_EXCL)` then `unlink`;
-- on any failure after the candidate was quarantined, move the quarantined stub back to
-  `originalPath` (best effort, no-overwrite) and keep the archive record, so a failed
-  restore leaves the system as it was rather than losing the active path.
+**Failure after publication (DR2-4).** If `unlink(archivePath)` fails, the destination is
+valid and already holds the session. The operation keeps the archive record, reports the
+unlink failure, and deliberately does **not** put the quarantined stub back — the
+quarantined file is preserved under its deterministic name and the active path now holds
+the restored session. A later restore call resumes at step 1 and completes idempotently.
+The archive record is dropped only after the source is gone.
 
 `reclaimOrphans()` applies the same predicate across archive records. It never creates,
 overwrites, or repairs anything, and returns the quarantined paths plus preserved
@@ -269,19 +340,24 @@ Future race:
 ```
 prompt → maybeGenerateSessionName (detached)
        → archive: precondition sees no in-flight appending mutation
+       → beginArchive(id): no new writer or open can start for this id
        → closeActive: retire object (before any await) → teardown → active.delete
        → archiveStore: copy → record → unlink
+       → endArchive(id): assertWritable now refuses the archived record
        → title resolves → applyGeneratedSessionName → writeSessionMetadata
-       → suppressed (retired) → no write → no file recreated
+       → suppressed (retired/archiving) → no write → no file recreated
 ```
 
 Historical stub:
 
 ```
 archived record (originalPath, archivePath) + headerless one-line session_info
-  → restore → inspectArchiveOrphan
-      → match   → quarantine stub → link/unlink move → drop archive record
-      → no match→ existing conflict error, everything preserved
+  → restore
+      → interrupted (destination already equals archive bytes) → retry source unlink
+      → destination absent            → link/copy + unlink source
+      → predicate match               → quarantine stub → link/copy + unlink source
+      → no match                      → existing conflict error, everything preserved
+      → published but source unlink failed → keep record, retry later
 ```
 
 Startup:
@@ -296,9 +372,11 @@ sessiond start → migrate legacy archive → reclaimArchiveOrphans (quarantine 
 - Suppressed late write: `{status:"suppressed"}`, logged once, no error surfaced.
 - Genuine persistence failure: rethrown unchanged, preserving rollback and reporting.
 - Restore conflict: existing message byte-for-byte.
-- Quarantine failure or ambiguity: preserve, report the reason, keep the conflict.
-- Restore failure after quarantine: put the stub back, keep the record, report the move
-  error.
+- Quarantine failure, identity mismatch, or ambiguity: preserve the path, report the
+  reason, keep the conflict.
+- Publication succeeded but the archive source could not be removed: keep the archive
+  record, leave the valid destination in place, report the unlink failure, and complete
+  on the next restore call.
 - Reclaim failure: warn and continue startup.
 
 ## Test strategy
@@ -314,6 +392,11 @@ filesystem behaviour, no sleeps.
   non-`session_info` type, archived header id mismatch, headerless archived file,
   `parentId` absent from the archived file, symlink, directory, FIFO, and a path that is
   replaced between `lstat` and `open`;
+- a path replaced **after** `fstat` and before quarantine is detected by the final identity
+  re-check: nothing is unlinked, the replacement is preserved, and the error names the
+  identity mismatch;
+- the cross-device quarantine branch quarantines the inspected bytes and never reads the
+  path a second time;
 - quarantine is no-overwrite and deterministic across repeated runs.
 
 `sessionArchiveStore.test.ts`
@@ -324,8 +407,12 @@ filesystem behaviour, no sleeps.
 - refuses and preserves: a valid header for a different session, a valid header for the
   archived session, unrelated valid JSONL, malformed JSON, empty file, two-line file,
   unknown-key stub, non-matching `parentId`, symlink, directory, broken symlink;
-- a destination created after quarantine makes the move fail with `EEXIST`, the stub is
-  restored to `originalPath`, the archive record survives, and no file is overwritten;
+- a destination created after quarantine makes the move fail with `EEXIST`, the stub stays
+  quarantined, the archive record survives, and no file is overwritten;
+- an interrupted restore whose destination already holds the archived bytes resumes
+  idempotently, removes the archive source, and drops the record;
+- a failed `unlink(archivePath)` after publication keeps the record, leaves the valid
+  destination in place, and completes on retry;
 - `reclaimOrphans()` quarantines only matching candidates and reports the rest.
 
 `piSessionService.*.test.ts`
@@ -337,6 +424,8 @@ filesystem behaviour, no sleeps.
 - same shape for a deferred related-session rename, a deferred model-policy append, a
   deferred SDK `setModel` append, and a deferred `sendCustomMessage` delivery;
 - archive is refused while an entry or model-policy mutation is active;
+- a metadata writer that starts **after** archive admission is refused because the id is
+  marked archiving, and an open attempted during archive is refused for the same reason;
 - retirement precedes the pending-open await: an open that completes during
   `closeActive()` is retired and cannot write afterwards;
 - a re-opened archived runtime is never passed to a metadata writer;
@@ -361,11 +450,25 @@ filesystem behaviour, no sleeps.
 `package.json` verification: `npm test -- --run <file>`, `npm run typecheck`,
 `npm run lint`, `npm run knip`, `npm run test:serial`.
 
+## Changeset deliverable (DR2-5)
+
+Add one `.changeset/<kebab-name>.md` fragment with a `patch` bump for
+`@hyperdreamer/pi-webui`, written for users: it states that a session archived before its
+first assistant response can be restored again and that the leftover headerless metadata
+file is quarantined instead of blocking recovery or reporting an invalid session.
+`CHANGELOG.md` is not edited; `changeset version` generates it at release time.
+
 ## Decisions and rejected alternatives
 
 - **Rejected: registry membership as the write gate** (revision 1). `closeActive()`
   awaits pending opens first, and archived sessions are re-opened into `active`, so
   membership is neither early enough nor a writability proof.
+- **Rejected: retirement alone** (revision 2). Object retirement cannot cover the interval
+  between `closeActive()` detaching the object and the archive record being committed,
+  during which a fresh open could register a new unretired object; the id-scoped archive
+  marker covers exactly that interval.
+- **Rejected: re-reading the candidate path during quarantine.** A second read can observe
+  a different file; the inspected descriptor's bytes and inode identity are authoritative.
 - **Rejected: a lifecycle token keyed by session id.** Object identity already
   distinguishes the closed runtime from a later re-open; a per-id generation would add a
   second source of truth and a restore-time collision.
@@ -385,6 +488,8 @@ filesystem behaviour, no sleeps.
   (preserve), which fails safe.
 - Quarantine leaves bytes under `<dataDir>/archived-sessions/orphans/`; they are reported
   and never auto-deleted.
-- Retirement is object-scoped. A future code path that copies a session object or writes
-  through a fresh manager for an archived file would bypass it; `assertWritable()` remains
-  the service-level backstop and is exercised by tests.
+- Retirement is object-scoped and the archive marker is id-scoped; a future code path that
+  writes through a fresh manager for an archived file bypasses both. `assertWritable()`
+  remains the service-level backstop and is exercised by tests.
+- The archive marker is process-local. Another process writing the same session file
+  concurrently is outside this design's control and is not made worse by it.
