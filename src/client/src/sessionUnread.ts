@@ -18,6 +18,15 @@ export interface SessionUnreadControllerOptions {
   onBackgroundError?: ((operation: "snapshot" | "acknowledge", machineId: string, error: unknown) => void) | undefined;
 }
 
+export interface SessionUnreadSnapshotAccepted {
+  readonly machineId: string;
+  readonly catalogId: string;
+  readonly catalogRevision: number;
+}
+
+export type SessionUnreadSnapshotAcceptedListener =
+  (snapshot: SessionUnreadSnapshotAccepted) => void;
+
 export interface SessionUnreadProjectionView extends SessionUnreadCatalogSnapshot {
   status: SessionUnreadProjectionStatus;
 }
@@ -75,12 +84,23 @@ export class SessionUnreadController {
   private readonly api: SessionUnreadApi;
   private readonly onChange: (machineId: string) => void;
   private readonly onBackgroundError: (operation: "snapshot" | "acknowledge", machineId: string, error: unknown) => void;
+  private readonly snapshotAcceptedListeners = new Set<SessionUnreadSnapshotAcceptedListener>();
   private readonly machines = new Map<string, MachineUnreadState>();
 
   constructor(options: SessionUnreadControllerOptions = {}) {
     this.api = options.api ?? defaultApi;
     this.onChange = options.onChange ?? (() => undefined);
     this.onBackgroundError = options.onBackgroundError ?? (() => undefined);
+  }
+
+  onSnapshotAccepted(listener: SessionUnreadSnapshotAcceptedListener): () => void {
+    this.snapshotAcceptedListeners.add(listener);
+    let subscribed = true;
+    return () => {
+      if (!subscribed) return;
+      subscribed = false;
+      this.snapshotAcceptedListeners.delete(listener);
+    };
   }
 
   /** Remove projections and invalidate pending responses for deleted machines. */
@@ -315,7 +335,27 @@ export class SessionUnreadController {
       const changed = this.installProjection(state, candidate, candidateStatus);
       if (changed) this.onChange(state.machineId);
     }
+    this.emitSnapshotAccepted(state, snapshot);
     return requiresRefresh;
+  }
+
+  private emitSnapshotAccepted(state: MachineUnreadState, snapshot: SessionUnreadCatalogSnapshot): void {
+    const accepted: SessionUnreadSnapshotAccepted = {
+      machineId: state.machineId,
+      catalogId: snapshot.catalogId,
+      catalogRevision: snapshot.catalogRevision,
+    };
+    for (const listener of this.snapshotAcceptedListeners) {
+      try {
+        listener(accepted);
+      } catch (error: unknown) {
+        try {
+          console.warn("Session unread snapshot accepted listener failed", error);
+        } catch {
+          // A warning failure must not affect the accepted snapshot operation.
+        }
+      }
+    }
   }
 
   private beginNetworkObservation(
