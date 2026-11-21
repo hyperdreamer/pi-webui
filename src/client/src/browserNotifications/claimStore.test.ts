@@ -230,6 +230,54 @@ describe("browser notification claim store", () => {
     store.close();
   });
 
+  it("queued_prune_observes_the_prior_claim_commit", async () => {
+    let claimTime = NOW + 1_000;
+    const indexedDB = new FakeIndexedDB();
+    const claimant = createStore(indexedDB, () => claimTime);
+    const pruner = createStore(indexedDB, () => NOW + CLAIM_RETENTION_MS + 1);
+    await Promise.all([claimant.open(), pruner.open()]);
+
+    const younger = completion({ sessionId: "younger", completedAtMs: claimTime });
+    const youngerRecord: BrowserNotificationClaimRecord = {
+      disposition: "suppressed",
+      claimedAt: claimTime,
+      machineId: younger.machineId,
+      completionOrder: younger.completionOrder,
+    };
+    expect(await claimant.tryClaim(younger, "suppressed", allowClaim)).toEqual({
+      kind: "claimed",
+      record: youngerRecord,
+    });
+    const retainedRecords = new Map([[browserCompletionIdentity(younger), youngerRecord]]);
+
+    claimTime = NOW;
+    const older = completion({ sessionId: "older" });
+    const completionGate = indexedDB.holdNextCompletion();
+    const claimPromise = claimant.tryClaim(older, "displayed", allowClaim);
+    await completionGate.entered;
+    expect(indexedDB.rawRecords()).toEqual(retainedRecords);
+
+    const prunePromise = pruner.prune();
+    await Promise.resolve();
+    expect(indexedDB.state.transactionQueue).toHaveLength(1);
+    expect(indexedDB.rawRecords()).toEqual(retainedRecords);
+    completionGate.release();
+
+    expect(await claimPromise).toEqual({
+      kind: "claimed",
+      record: {
+        disposition: "displayed",
+        claimedAt: NOW,
+        machineId: older.machineId,
+        completionOrder: older.completionOrder,
+      },
+    });
+    expect(await prunePromise).toEqual({ ok: true, removed: 1 });
+    expect(indexedDB.rawRecords()).toEqual(retainedRecords);
+    claimant.close();
+    pruner.close();
+  });
+
   it("more_than_two_thousand_claims_remain_inside_horizon", async () => {
     let now = NOW;
     const indexedDB = new FakeIndexedDB();
@@ -292,6 +340,31 @@ describe("browser notification claim store", () => {
     expect(await openFailureStore.open()).toEqual({ state: "unavailable", reason: "open-failed" });
     expect(await openFailureStore.prune()).toEqual({ ok: false, reason: "open-failed" });
     openFailureStore.close();
+
+    const openQuotaDb = new FakeIndexedDB({ openError: domError("QuotaExceededError") });
+    const openQuotaStore = createStore(openQuotaDb);
+    expect.soft(await openQuotaStore.open()).toEqual({ state: "unavailable", reason: "quota-exceeded" });
+    expect.soft(await openQuotaStore.tryClaim(completion(), "displayed", allowClaim)).toEqual({
+      kind: "unavailable",
+      reason: "quota-exceeded",
+    });
+    expect(openQuotaDb.rawRecords().size).toBe(0);
+    openQuotaStore.close();
+
+    const synchronousQuotaStore = createBrowserNotificationClaimStore({
+      indexedDB: { open() { throw domError("QuotaExceededError"); } },
+      now: () => NOW,
+    });
+    expect.soft(await synchronousQuotaStore.open()).toEqual({ state: "unavailable", reason: "quota-exceeded" });
+    expect.soft(await synchronousQuotaStore.prune()).toEqual({ ok: false, reason: "quota-exceeded" });
+    synchronousQuotaStore.close();
+
+    const synchronousFailureStore = createBrowserNotificationClaimStore({
+      indexedDB: { open() { throw domError("UnknownError"); } },
+      now: () => NOW,
+    });
+    expect(await synchronousFailureStore.open()).toEqual({ state: "unavailable", reason: "open-failed" });
+    synchronousFailureStore.close();
 
     const blockedDb = new FakeIndexedDB({ blocked: true });
     const blockedStore = createStore(blockedDb);
@@ -690,6 +763,7 @@ type FakeOperation =
   | { readonly kind: "get"; readonly key: string; readonly request: FakeRequest<unknown> }
   | { readonly kind: "add"; readonly key: string; readonly value: unknown; readonly request: FakeRequest<IDBValidKey> }
   | { readonly kind: "put"; readonly key: string; readonly value: unknown; readonly request: FakeRequest<IDBValidKey> }
+  | { readonly kind: "cursor-open"; readonly request: FakeRequest<FakeCursor | null> }
   | { readonly kind: "cursor"; readonly keys: readonly string[]; readonly index: number; readonly request: FakeRequest<FakeCursor | null> }
   | { readonly kind: "cursor-delete"; readonly key: string; readonly request: FakeRequest<undefined> };
 
@@ -719,7 +793,7 @@ class FakeTransaction {
 
   objectStore(name: string): FakeObjectStore {
     if (name !== this.storeName) throw domError("NotFoundError");
-    return new FakeObjectStore(this, this.state);
+    return new FakeObjectStore(this);
   }
 
   queue(operation: FakeOperation): void {
@@ -846,6 +920,15 @@ class FakeTransaction {
         operation.request.succeed(operation.key);
         return;
       }
+      case "cursor-open": {
+        this.execute({
+          kind: "cursor",
+          keys: [...this.state.records.keys()],
+          index: 0,
+          request: operation.request,
+        });
+        return;
+      }
       case "cursor": {
         const key = operation.keys[operation.index];
         if (key === undefined) {
@@ -905,10 +988,7 @@ class FakeTransaction {
 }
 
 class FakeObjectStore {
-  constructor(
-    private readonly transaction: FakeTransaction,
-    private readonly state: FakeDatabaseState,
-  ) {}
+  constructor(private readonly transaction: FakeTransaction) {}
 
   get(key: IDBValidKey): FakeRequest<unknown> {
     const stringKey = requireStringKey(key);
@@ -933,8 +1013,7 @@ class FakeObjectStore {
 
   openCursor(): FakeRequest<FakeCursor | null> {
     const request = new FakeRequest<FakeCursor | null>();
-    const keys = [...this.state.records.keys()];
-    this.transaction.queue({ kind: "cursor", keys, index: 0, request });
+    this.transaction.queue({ kind: "cursor-open", request });
     return request;
   }
 

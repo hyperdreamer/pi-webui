@@ -115,8 +115,11 @@ export function createBrowserNotificationClaimStore(
     let request: IDBOpenDBRequest;
     try {
       request = options.indexedDB.open(BROWSER_NOTIFICATION_DB_NAME, BROWSER_NOTIFICATION_DB_VERSION);
-    } catch {
-      return Promise.resolve(unavailable("open-failed"));
+    } catch (error: unknown) {
+      const reason = typeof error === "object" && error !== null && "name" in error && error.name === "QuotaExceededError"
+        ? "quota-exceeded"
+        : "open-failed";
+      return Promise.resolve(unavailable(reason));
     }
 
     let resolveOpen: ((state: BrowserNotificationCoordinationState) => void) | undefined;
@@ -160,7 +163,8 @@ export function createBrowserNotificationClaimStore(
 
     request.onerror = () => {
       if (settled) return;
-      settle(unavailable("open-failed"));
+      const reason = request.error?.name === "QuotaExceededError" ? "quota-exceeded" : "open-failed";
+      settle(unavailable(reason));
     };
 
     request.onsuccess = () => {
