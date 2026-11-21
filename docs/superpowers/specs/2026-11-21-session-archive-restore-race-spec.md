@@ -394,7 +394,13 @@ export interface SessionArchiveStoreOptions {
  * `present` / `absent` come from re-reading the index after a failed replacement.
  * `unknown` means that re-read itself failed; callers must then make no commit claim.
  */
-export type SessionArchiveIndexState = "present" | "absent" | "unknown";
+/**
+ * Observed outcome of a failed index replacement, derived by re-reading the index and
+ * comparing each affected record with the value the write intended. This is
+ * operation-agnostic: it works for an added record, an updated record, a removed record,
+ * and a batch that mixes all three.
+ */
+export type SessionArchiveIndexState = "intended" | "previous" | "mixed" | "unknown";
 export type SessionArchiveIndexOperation = "archive" | "restore" | "delete";
 
 /**
@@ -410,10 +416,11 @@ export class SessionArchiveIndexWriteError extends Error {
   readonly originalPath: string | undefined;
   readonly archiveIndexPath: string;
   /**
-   * Whether the index re-read still contains the affected records:
-   *   present -> every affected record is still there (the operation did not commit)
-   *   absent  -> no affected record is there (the operation committed)
-   *   unknown -> the re-read failed; the caller makes no commit claim
+   *   intended -> every affected record already equals the intended value (committed)
+   *   previous  -> every affected record still equals its pre-write value (not committed,
+   *                including "still absent" for a record the write would have added)
+   *   mixed     -> a batch is partly applied; report it and take no automatic action
+   *   unknown   -> the re-read failed; no commit claim
    */
   readonly observedIndexState: SessionArchiveIndexState;
   constructor(
@@ -459,12 +466,13 @@ private reportDiagnostic(diagnostic: SessionArchiveDiagnostic): void;
 /**
  * Resolves only after the temp write, its fsync, the rename over the index, and the
  * following directory fsync. On any failure it re-reads the index and throws
- * SessionArchiveIndexWriteError whose `observedIndexState` reports whether the
- * `affectedSessionIds` are still present. That is operation-agnostic: archive commits by
- * ADDING records, restore by REMOVING one, delete by REMOVING several, so commit status is
- * always "are the affected records still there", never a hardcoded present/absent meaning.
- *   present  -> the affected records are still present: the operation did not commit
- *   absent   -> the affected records are gone: the operation committed
+ * SessionArchiveIndexWriteError whose `observedIndexState` compares the re-read index
+ * against the value this write intended, per affected session id. Comparison is on the
+ * canonical JSON of each record, so it distinguishes an add, an in-place update of an
+ * existing record (same id, different snapshot), a removal, and any batch mixture.
+ *   intended -> the write committed
+ *   previous -> the write did not commit
+ *   mixed    -> partly applied; report, preserve everything, take no automatic action
  *   unknown  -> the re-read failed; no commit claim, every file preserved, both errors reported
  * `originalPath` is omitted by record-only writes that move no session file.
  */
@@ -1050,7 +1058,7 @@ A successful destination publication followed by an index failure leaves a delib
 
 ### 6.5 Quarantine
 
-1. Work from `ArchiveOrphanCandidate.file.bytes` and its inspected identity. Create the configured `orphans` parent with `mkdir(orphanDirectory, { recursive: true })`. When that call created the root, immediately `syncSessionDirectory(dirname(orphanDirectory))` as well, so the new root's directory entry is durable before anything is removed; a sync failure aborts with the candidate preserved and no quarantine directory published.
+1. Work from `ArchiveOrphanCandidate.file.bytes` and its inspected identity. Create the configured `orphans` parent with `mkdir(orphanDirectory, { recursive: true })` and always `syncSessionDirectory(dirname(orphanDirectory))` **before any candidate removal**, not only on the call that created the root. A failed attempt can leave the root in place with an unsynchronised directory entry, so a retry or the next record must not assume a previous attempt established durability. A sync failure aborts with the candidate preserved.
 2. Starting with suffix `1` for this attempt, form `join(orphanDirectory, `${safeArchiveOrphanId(sessionId)}-${sha256}-${suffix}`)`. Call `mkdir(attemptDirectory)` without `recursive`. Increment the suffix only on `EEXIST` and retry. This produces a new directory for each successful quarantine, including identical bytes from the same session. Synchronize `orphanDirectory` after exclusive directory creation and before candidate removal, covering the new attempt directory's entry.
 3. The final quarantine filename is exactly `session-info.jsonl` inside that directory. Publish the previously inspected buffer with section 6.1. The exclusive temp is consequently `session-info.jsonl.pi-webui-<uuid>.tmp` in that same directory.
 4. Read and verify the quarantine destination's length and SHA-256 against the inspected candidate. A mismatch becomes `ArchiveOrphanIntegrityError` with `quarantine-bytes-mismatch`. Preserve the copied file and the source pathname.
@@ -1407,8 +1415,8 @@ For each case that completes archive while a writer is pending, use the normal s
 | `retires both existing and pending sessions during service disposal` | Both sets blocked before teardown completes, no revived file |
 | `guards initial and SDK-created replacement managers before their first append` | Actual reused runtime factory covers initial/fork/resume manager and pre-construction append |
 | `guards a manager created by the real SDK fork path` | Use normal fork entry point, archive child, saved child's manager cannot recreate its path |
-| `reserves a tracked-child open before its header read is released` | Header validation suspended past archive completion; no runtime is created for the removed path |
-| `reserves a parent-notification open before its session-list read is released` | Parent lookup suspended past archive completion; notification open refused, no file recreated |
+| `reserves a tracked-child open before its header read is released` | Start archive first and assert it stays pending on the reservation; release the held header read while the marker is still set; assert refusal and no runtime; then await archive completion |
+| `reserves a parent-notification open before its session-list read is released` | Same order with the session-list read as the held barrier: archive pending, release read under the marker, refusal, then archive completes |
 | `reports the affected-record state for each index write operation` | Archive/restore/delete failures each report present, absent or unknown with the operation-specific message |
 | `preserves the candidate when the orphan root cannot be synchronized` | Root-directory fsync fault leaves the candidate at its original path and publishes no quarantine directory |
 | `follows the replacement owner when the SDK reuses one manager for an in-memory fork` | Assert both runtime objects share one manager instance; after the replacement owns it, a manager-level append is admitted (matching OQ-5's stated limitation), while the retired earlier object's service-level metadata helper is still suppressed |
