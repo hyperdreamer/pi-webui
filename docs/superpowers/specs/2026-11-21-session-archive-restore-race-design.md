@@ -1,7 +1,7 @@
 # Session archive/restore race for sessions archived before the first assistant response
 
 Date: 2026-11-21
-Status: Revision 6 — resolves design review DR-1 … DR-9, DR2-1 … DR2-5, DR3-1 … DR3-5, DR4-1 … DR4-11, DR5-1 … DR5-6
+Status: Revision 7 — resolves design review DR-1 … DR-9, DR2-1 … DR2-5, DR3-1 … DR3-5, DR4-1 … DR4-11, DR5-1 … DR5-6, DR6-1 … DR6-2
 
 ## Revision history
 
@@ -13,6 +13,7 @@ Status: Revision 6 — resolves design review DR-1 … DR-9, DR2-1 … DR2-5, DR
 | 4 | Mutation admission also consults the permanent retirement mark; atomic-rename quarantine; restore never infers history from byte equality. |
 | 5 | States the single-writer ownership assumption the protocol depends on, replaces every destructive pathname step with one publication primitive (exclusive temp → `link` → verify → remove own temp) so no step can overwrite or remove a file this process did not create, removes every rollback rename, drops reload from the retirement set, adds an explicit durability protocol, restores the supported legacy record shapes, and rewrites the data-flow and test sections so they agree with the protocol. |
 | 6 | Corrects the internal inconsistencies round 5 found: publication is temp-plus-link everywhere (DR4-3, DR5-2), cross-device quarantine binds by bytes plus a re-checked source inode instead of inode equality (DR4-10, DR5-3), restore takes the archive marker (DR5-5), archive ends with a bounded post-archive sweep for the SDK's deferred drain (DR5-1), the index write gains a durability protocol (DR4-8, DR5-4), and the ownership invariant is restated to match the three legitimate cross-operation removals (DR5-6). |
+| 7 | Moves the prevention guarantee to the SDK append boundary with `guardSessionManagerWrites`, so a deferred drain cannot append after teardown (DR6-2), and quarantines by copying the verified bytes before touching the source pathname on every filesystem, so a replacement is never moved (DR6-1, DR3-2). The sweep is demoted to historical recovery. |
 
 ## Scope and deployment assumptions
 
@@ -185,7 +186,7 @@ sweep.
   already-archived records, so its failure class is post-commit by definition and its test
   asserts the session remains read-only rather than writable.
 
-### 2. One guarded metadata write boundary (DR-8)
+### 2. Guarded metadata writes, including the SDK's own append boundary (DR-8, DR6-2)
 
 ```ts
 private writeSessionMetadata(
@@ -204,6 +205,37 @@ private writeSessionMetadata(
 Every pi-webui-owned `setSessionName()` / `appendCustomEntry()` write routes its final call
 through this helper. Initialization is unaffected because a fresh session is neither
 retired nor archiving.
+
+**The SDK append boundary is guarded too (DR6-2).** Service-side counters cannot see the
+SDK's deferred drain: `sendCustomMessage()` can queue work, return, and later call
+`_appendCustomMessage()` after the counter is released and the runtime is torn down. The
+guard therefore moves to the object every SDK append goes through — the session manager
+pi-webui hands to the SDK:
+
+```ts
+function guardSessionManagerWrites(
+  manager: PiSessionManager,
+  identity: { sessionId: string; isRetired(): boolean; isArchiving(): boolean }
+): PiSessionManager
+```
+
+The wrapper is created in `create()` around the manager the SDK will use, and consults the
+same two lifecycle facts as `sessionWritable()`. Every appending method on the manager
+(`appendSessionInfo`, `appendCustomEntry`, `appendMessage`, `appendModelChange`,
+`appendCustomMessage` and any other `append*` the PiSessionManager contract exposes) is
+intercepted: when the identity is retired or archiving, the call is logged and returns a
+no-op result instead of writing, and every other method is forwarded unchanged. Because the
+guard sits at the manager rather than at a service call site, it covers generated titles,
+model changes, custom messages, deferred settled work, and any future SDK append path that
+uses the same object.
+
+The service-side `writeSessionMetadata()` helper and the mutation counters remain: they
+refuse work earlier, keep the error contracts intact, and avoid pointless SDK calls. They
+are an admission optimization, not the guarantee.
+
+The post-archive sweep remains as recovery coverage for a stub produced before this build
+was running (for example the historical orphan, or a file created by an older version), but
+it is no longer the prevention mechanism.
 
 ### 3. Conservative orphan recovery (DR-1, DR-2, DR2-3, DR3-2, DR4-1, DR4-2, DR4-10)
 
@@ -228,36 +260,33 @@ retired nor archiving.
 7. The candidate's absolute path equals the record's `originalPath`, and the record has a
    non-empty `archivePath`.
 
-**No deletion, no rename-back.** Because `session_info` cannot prove provenance, a matching
-candidate is **quarantined**, and every step is either applied to a name this process
-created or verified afterwards:
+**No deletion, no move of an unverified pathname (DR6-1).** Because `session_info` cannot
+prove provenance, a matching candidate is **quarantined**. The source pathname is never
+moved before its identity is confirmed, and the same protocol is used on every filesystem:
 
 1. Create the quarantine directory for this attempt with a single non-recursive `mkdir`
    using a name derived from the archive record id, the candidate's SHA-256, and a
    monotonically increasing attempt suffix; `EEXIST` advances the suffix. The directory is
    therefore unique to this attempt even for identical bytes (DR4-2).
-2. Same device: `rename(candidatePath, <quarantineDir>/<basename>)` — the destination
-   directory is fresh, so the destination name cannot pre-exist.
-   Different device: write the **bytes already read from the verified descriptor** into an
-exclusive temp inside the quarantine directory, `fsync` it, then `link` it to the final
-name (no replace) and remove the temp. The archive data directory is configurable, so this
-path is supported rather than refused (DR4-10, DR5-3).
-3. Bind the result to what was inspected, by the strongest identity each path can supply:
-   - same device: `lstat(destination)` must report the inspected device/inode, which proves
-     the exact inode moved;
-   - cross device: the copied bytes' SHA-256 and length must equal the inspected values,
-     and `candidatePath`'s `lstat()` must still report the inspected device/inode before it
-     is unlinked.
-   On a mismatch the operation **stops and reports**: the moved or copied file stays in
-   quarantine (preserved), restore fails with a distinct integrity diagnostic, and there is
-   no rename-back, because renaming back is precisely the step that could overwrite an
-   unrelated file (DR4-1).
-4. On the same-device path, remove `candidatePath` only after step 3's inode comparison
-   succeeded; on the cross-device path, remove it only after both the byte comparison and
-   the inode re-check succeeded.
-5. `fsync` the quarantine directory.
+2. Write the **bytes already read from the verified descriptor** into an exclusive temp
+   inside that directory (`wx`), `fsync` it, `link` it to the final quarantine name (no
+   replace), then remove the temp. The source pathname is untouched so far, so a
+   replacement that appeared after inspection is still sitting at `candidatePath` and has
+   not been moved anywhere.
+3. Verify the quarantined destination's length and SHA-256 equal the inspected values.
+4. Re-check `candidatePath` with `lstat()`: it must still report the inspected
+   device/inode. Only then remove it. A replacement is therefore left exactly where it is,
+   and the only path this operation ever unlinks is its own temp or a pathname whose
+   inspected identity was re-confirmed immediately before the unlink.
+5. On any mismatch, stop: the copied bytes stay in quarantine (preserved), the replacement
+   stays at `candidatePath`, and restore fails with a distinct integrity diagnostic. There
+   is no rollback rename, because renaming back is precisely the step that could overwrite
+   an unrelated file (DR4-1).
+6. `fsync` the quarantine directory.
 
-Nothing in this sequence deletes a path, and nothing renames onto a pre-existing path.
+Using one copy-based protocol on every filesystem means the same-device and cross-device
+cases share one code path and one test, and no step depends on two filesystems agreeing
+about an inode number (DR4-10, DR5-3).
 
 `SessionArchiveStore` gains:
 
@@ -347,8 +376,7 @@ prompt → maybeGenerateSessionName (detached)
        → archiveStore: copy → record → fsync index+dir → unlink active file
        → post-archive sweep: one orphan check at the old path, quarantine a match
        → endArchive(id): assertWritable now refuses the archived record
-       → any later SDK drain → writeSessionMetadata suppressed, or a stub the next
-         startup reclaim quarantines
+       → any later SDK drain → SDK append guard suppresses the write at the manager
 ```
 
 Historical stub, restored:
@@ -358,8 +386,9 @@ archived record (originalPath, archivePath) + headerless one-line session_info
   → restore: beginArchive(id)
       → record has no paths, or both equal → remove record, no file operation
       → originalPath absent                  → publish
-      → predicate match                      → quarantine stub (rename or copy into a
-                                               fresh per-attempt directory, verify inode)
+      → predicate match                      → quarantine stub (copy verified bytes into a
+                                               fresh per-attempt dir, re-check source inode,
+                                               then unlink the source)
                                              → originalPath absent → publish
       → anything else                        → existing conflict error, nothing changed
   → publish: exclusive temp → fsync → sha256/length verify → link to originalPath
@@ -402,9 +431,11 @@ Deterministic: deferred promises for continuations, real temporary directories, 
   bytes both succeed and both are preserved (DR4-2);
 - a deliberate concurrent replacement is reported as an integrity mismatch, nothing is
   deleted, and no rename-back occurs (DR4-1);
-- the cross-device branch quarantines by byte equality plus a fresh source-inode re-check, so
-  a copied stub is recovered rather than refused (DR5-3); when a second filesystem is not
-  available the test asserts the same-device path and records the skip explicitly.
+- quarantine copies the verified bytes and only then re-checks and removes the source, so a
+  replacement created after inspection stays exactly where it is (DR6-1, DR3-2);
+- the same protocol is exercised against a quarantine directory on a second filesystem when
+  one is available, proving the copy path recovers the stub rather than refusing it
+  (DR5-3, DR4-10).
 
 `sessionArchiveStore.test.ts`
 
@@ -442,8 +473,11 @@ Deterministic: deferred promises for continuations, real temporary directories, 
 - an open admitted before archive and resolved after it cannot write (DR4-4);
 - restore takes the archive marker: a status or open request during restore cannot create a
   runtime from `archivePath` (DR5-5);
-- the post-archive sweep quarantines a stub produced by an SDK drain after the store
-  returned, and preserves a non-matching file while reporting it (DR5-1);
+- the SDK append guard suppresses each intercepted `append*` call after retirement and after
+  archive admission, including a deferred `sendCustomMessage` drain that runs after teardown,
+  and forwards every non-appending method unchanged (DR6-2);
+- the post-archive sweep still quarantines a stub produced by an older build, and preserves a
+  non-matching file while reporting it (DR5-1);
 - reload does not retire a still-live session: post-reload metadata writes succeed (DR4-5);
 - pre-commit archive failure leaves the session writable; post-commit failure leaves it
   read-only, for the single, bulk, tree, cleanup and force-cleanup entry points (DR4-9,
@@ -497,8 +531,11 @@ instead of blocking recovery or reporting an invalid session. `CHANGELOG.md` is 
   configurable, so refusal would leave a documented deployment permanently unable to
   recover its orphan; the copy path binds by bytes and re-checks the source inode instead.
 - **Rejected: relying on service counters to stop the SDK's deferred drain.** The drain runs
-  after the counter is released, so the design bounds the window with a post-archive sweep
-  instead of claiming a guarantee it cannot observe.
+  after the counter is released, so the guarantee moved to the session-manager append
+  boundary, which every SDK append must pass through.
+- **Rejected: rename-based quarantine** (revision 6). Moving the pathname before confirming
+  the identity can relocate a replacement; copying the verified bytes first and re-checking
+  the source inode before unlinking never moves an unverified pathname.
 
 ## Risks
 
