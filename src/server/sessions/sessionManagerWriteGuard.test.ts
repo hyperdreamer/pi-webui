@@ -10,6 +10,7 @@ const directories: string[] = [];
 const logger = { info: vi.fn() };
 const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
 const userMessage = { role: "user" as const, content: "hello", timestamp: 1 };
+const generatedString: unknown = expect.any(String);
 
 function fixture() {
   const directory = mkdtempSync(join(tmpdir(), "session-write-guard-"));
@@ -22,17 +23,74 @@ function fixture() {
 }
 
 const methods = [
-  { name: "appendMessage", type: "message", call: (m: SessionManager) => m.appendMessage(userMessage) },
-  { name: "appendThinkingLevelChange", type: "thinking_level_change", call: (m: SessionManager) => m.appendThinkingLevelChange("low") },
-  { name: "appendModelChange", type: "model_change", call: (m: SessionManager) => m.appendModelChange("provider", "model") },
-  { name: "appendUsage", type: "usage", call: (m: SessionManager) => m.appendUsage("test", "provider", "model", usage) },
-  { name: "appendCompaction", type: "compaction", call: (m: SessionManager, id: string) => m.appendCompaction("summary", id, 0) },
-  { name: "appendCustomEntry", type: "custom", call: (m: SessionManager) => m.appendCustomEntry("test", {}) },
-  { name: "appendSessionInfo", type: "session_info", call: (m: SessionManager) => m.appendSessionInfo("name") },
-  { name: "appendCustomMessageEntry", type: "custom_message", call: (m: SessionManager) => m.appendCustomMessageEntry("test", "message", true) },
-  { name: "appendContextEdit", type: "context_edit", call: (m: SessionManager, id: string) => m.appendContextEdit(id, { content: "edited" }) },
-  { name: "appendLabelChange", type: "label", call: (m: SessionManager, id: string) => m.appendLabelChange(id, "label") },
-  { name: "branchWithSummary", type: "branch_summary", call: (m: SessionManager, id: string) => m.branchWithSummary(id, "summary") },
+  {
+    name: "appendMessage",
+    call: (m: SessionManager) => m.appendMessage(userMessage),
+    expectedEntry: () => ({ type: "message", message: { role: "user", content: "hello", timestamp: 1 } }),
+  },
+  {
+    name: "appendThinkingLevelChange",
+    call: (m: SessionManager) => m.appendThinkingLevelChange("low"),
+    expectedEntry: () => ({ type: "thinking_level_change", thinkingLevel: "low" }),
+  },
+  {
+    name: "appendModelChange",
+    call: (m: SessionManager) => m.appendModelChange("provider", "model"),
+    expectedEntry: () => ({ type: "model_change", provider: "provider", modelId: "model" }),
+  },
+  {
+    name: "appendUsage",
+    call: (m: SessionManager) => m.appendUsage("test", "provider", "model", usage),
+    expectedEntry: () => ({
+      type: "usage",
+      kind: "test",
+      provider: "provider",
+      model: "model",
+      usage: {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      },
+    }),
+  },
+  {
+    name: "appendCompaction",
+    call: (m: SessionManager, id: string) => m.appendCompaction("summary", id, 0),
+    expectedEntry: (id: string) => ({ type: "compaction", summary: "summary", firstKeptEntryId: id, tokensBefore: 0 }),
+  },
+  {
+    name: "appendCustomEntry",
+    call: (m: SessionManager) => m.appendCustomEntry("test", {}),
+    expectedEntry: () => ({ type: "custom", customType: "test", data: {} }),
+  },
+  {
+    name: "appendSessionInfo",
+    call: (m: SessionManager) => m.appendSessionInfo("name"),
+    expectedEntry: () => ({ type: "session_info", name: "name" }),
+  },
+  {
+    name: "appendCustomMessageEntry",
+    call: (m: SessionManager) => m.appendCustomMessageEntry("test", "message", true),
+    expectedEntry: () => ({ type: "custom_message", customType: "test", content: "message", display: true }),
+  },
+  {
+    name: "appendContextEdit",
+    call: (m: SessionManager, id: string) => m.appendContextEdit(id, { content: "edited" }),
+    expectedEntry: (id: string) => ({ type: "context_edit", targetId: id, replacement: { content: "edited" } }),
+  },
+  {
+    name: "appendLabelChange",
+    call: (m: SessionManager, id: string) => m.appendLabelChange(id, "label"),
+    expectedEntry: (id: string) => ({ type: "label", targetId: id, label: "label" }),
+  },
+  {
+    name: "branchWithSummary",
+    call: (m: SessionManager, id: string) => m.branchWithSummary(id, "summary"),
+    expectedEntry: (id: string) => ({ type: "branch_summary", fromId: id, summary: "summary" }),
+  },
 ];
 
 afterEach(() => {
@@ -54,7 +112,12 @@ describe("session manager write guard", () => {
       expect(after, method.name).not.toEqual(before);
       const lastLine = after.toString().trim().split("\n").at(-1) ?? "";
       const entry: unknown = JSON.parse(lastLine);
-      expect(entry, method.name).toMatchObject({ type: method.type });
+      expect(entry, method.name).toEqual({
+        ...method.expectedEntry(live.userId),
+        id: generatedString,
+        parentId: live.userId,
+        timestamp: generatedString,
+      });
 
       const retired = fixture();
       const retiredBytes = readFileSync(retired.file);
@@ -73,18 +136,28 @@ describe("session manager write guard", () => {
   it("guards every installed SDK append method during archive admission", () => {
     for (const method of methods) {
       const { manager, userId, file } = fixture();
+      const originalManager = manager;
+      const prototype: unknown = Object.getPrototypeOf(manager);
       let archiving = true;
       const before = readFileSync(file);
       guardSessionManagerWrites(manager, () => archiving ? "archiving" : undefined, logger);
       method.call(manager, userId);
       expect(readFileSync(file), method.name).toEqual(before);
+      expect(manager, method.name).toBe(originalManager);
+      expect(manager, method.name).toBeInstanceOf(SessionManager);
+      expect(Object.getPrototypeOf(manager), method.name).toBe(prototype);
       archiving = false;
       method.call(manager, userId);
       const after = readFileSync(file);
       expect(after, method.name).not.toEqual(before);
       const lastLine = after.toString().trim().split("\n").at(-1) ?? "";
       const entry: unknown = JSON.parse(lastLine);
-      expect(entry, method.name).toMatchObject({ type: method.type });
+      expect(entry, method.name).toEqual({
+        ...method.expectedEntry(userId),
+        id: generatedString,
+        parentId: userId,
+        timestamp: generatedString,
+      });
     }
   });
 
@@ -149,7 +222,7 @@ describe("session manager write guard", () => {
   it("fails explicitly when the real SDK append choke point is unavailable", () => {
     const { manager } = fixture();
     Reflect.set(manager, "_appendEntry", undefined);
-    expect(() => { guardSessionManagerWrites(manager, () => undefined, logger); }).toThrow("Cannot guard SDK session writes because SessionManager._appendEntry is unavailable");
+    expect(() => { guardSessionManagerWrites(manager, () => undefined, logger); }).toThrow(new Error("Cannot guard SDK session writes because SessionManager._appendEntry is unavailable"));
   });
 
   it("retains public append return shapes when an append is suppressed", () => {
@@ -159,9 +232,14 @@ describe("session manager write guard", () => {
     >();
     for (const method of methods) {
       const { manager, userId, file } = fixture();
+      const originalManager = manager;
+      const prototype: unknown = Object.getPrototypeOf(manager);
       const before = readFileSync(file);
       guardSessionManagerWrites(manager, () => "retired", logger);
       const result = method.call(manager, userId);
+      expect(manager, method.name).toBe(originalManager);
+      expect(manager, method.name).toBeInstanceOf(SessionManager);
+      expect(Object.getPrototypeOf(manager), method.name).toBe(prototype);
       if (method.name === "appendUsage") {
         expect(result).toMatchObject({ type: "usage", kind: "test", provider: "provider", model: "model", usage });
         expect(typeof result).toBe("object");
