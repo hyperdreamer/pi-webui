@@ -12,7 +12,7 @@ Binding requirements `2026-11-21-session-archive-restore-race-requirements.md`
 
 A session archived before its first assistant response must remain restorable after a detached title or metadata continuation finishes. Recovery must also handle an existing, narrowly identified, headerless `session_info` orphan. Preserve the candidate's bytes in quarantine, publish restored bytes exclusively, and order startup recovery ahead of extension backfill.
 
-This document specifies implementation work. The drafting deliverable is this file alone. Every implementation path below is relative to the repository root. Source/design discrepancies are recorded in the final section, Resolved decisions. Those entries require resolution by the design owner and carry no implicit authorization to revise the approved decisions.
+This document specifies implementation work. The drafting deliverable is this file alone. Every implementation path below is relative to the repository root. Source/design discrepancies were recorded in the final section, Resolved decisions. Every entry there is **already resolved by the run owner and binding on this specification**; none is pending.
 
 The protocol uses the approved single-writer assumption for the sessions and archive directories. It supports a configured data directory on another filesystem. The service owns lifecycle admission. The archive store owns filesystem transitions and its existing exclusive operation queue. The SDK manager decoration owns the final synchronous append gate.
 
@@ -390,7 +390,11 @@ export interface SessionArchiveStoreOptions {
   onDiagnostic?: (diagnostic: SessionArchiveDiagnostic) => void;
 }
 
-export type SessionArchiveIndexState = "present" | "absent";
+/**
+ * `present` / `absent` come from re-reading the index after a failed replacement.
+ * `unknown` means that re-read itself failed; callers must then make no commit claim.
+ */
+export type SessionArchiveIndexState = "present" | "absent" | "unknown";
 
 /**
  * Raised when the archive index could not be durably replaced.
@@ -399,11 +403,12 @@ export type SessionArchiveIndexState = "present" | "absent";
  * commit status from which filesystem call threw.
  */
 export class SessionArchiveRestoreRecordError extends Error {
-  readonly originalPath: string;
+  /** Absent for record-only writes (legacy shapes, deletion) that move no session file. */
+  readonly originalPath: string | undefined;
   readonly archiveIndexPath: string;
   readonly observedIndexState: SessionArchiveIndexState;
   constructor(
-    originalPath: string,
+    originalPath: string | undefined,
     archiveIndexPath: string,
     observedIndexState: SessionArchiveIndexState,
     cause: unknown
@@ -443,11 +448,16 @@ private reportDiagnostic(diagnostic: SessionArchiveDiagnostic): void;
 /**
  * Resolves only after the temp write, its fsync, the rename over the index, and the
  * following directory fsync. On any failure it re-reads the index and throws
- * SessionArchiveRestoreRecordError carrying `observedIndexState`.
+ * SessionArchiveRestoreRecordError carrying `observedIndexState`:
+ *   present  -> the old record is still on disk (pre-commit)
+ *   absent   -> the new index is on disk and the record is gone (post-commit)
+ *   unknown  -> the re-read failed; the caller makes no commit claim, preserves every
+ *               file, and reports the failure with both the write error and the read error
+ * `originalPath` is omitted by record-only writes that move no session file.
  */
 private write(
   data: SessionArchiveFile,
-  context: { originalPath: string }
+  context: { originalPath?: string }
 ): Promise<void>;
 
 async function copySessionFileToArchive(
@@ -909,15 +919,22 @@ Check values in the following order.
 | `name` | String with `trim().length > 0` | `candidate-invalid-name` |
 | `parentId` | `null`, or string with `length > 0` | `candidate-invalid-parent-id` |
 
-`isIso8601Timestamp(value)` accepts exactly what the approved design says: a string that
-`Date.parse` resolves to a finite instant **and** that carries an explicit date and time
-component. The implementation is `typeof value === "string"` plus
-`Number.isFinite(Date.parse(value))` plus a light shape check requiring a `T` separator and a
-four-digit year. Calendar-normalised values are accepted, matching the design's wording; a
-value `Date.parse` normalises to a different day is a tolerated weakness of relying on the
-platform parser, not a documented acceptance rule. The SDK's emitted
-`new Date().toISOString()` form is accepted. Date-only strings, locale dates, non-string
-timestamps and non-finite parse results are rejected. Missing fields fail their field-specific rule. The ID rule uses non-empty string length as approved. The name rule alone applies trimming.
+`isIso8601Timestamp(value)` is a **strict** ISO-8601 instant check, deliberately narrower
+than the design's "parses as ISO-8601" wording. Narrowing is safe: a non-matching timestamp
+preserves the candidate and keeps the ordinary restore conflict, so it can never delete a
+file. The rule is the regular expression below, followed by finite `Date.parse(value)` and
+valid Gregorian calendar/time components (leap-year day bounds included; hours 00–23,
+minutes and seconds 00–59, offset hours/minutes within the same bounds; optional one-to-nine
+digit fractional seconds; `Z` or a numeric offset).
+
+```ts
+/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u
+```
+
+The SDK's emitted `new Date().toISOString()` form is accepted. Date-only strings, locale
+dates, calendar-normalised impossible dates such as `2024-02-30T12:00:00Z`, non-string
+timestamps and non-finite parse results are rejected, which is what the named
+`rejects invalid ... timestamps` test asserts. Missing fields fail their field-specific rule. The ID rule uses non-empty string length as approved. The name rule alone applies trimming.
 
 The accepted JSON view is exactly the following shape, with all fields required.
 
@@ -1362,6 +1379,7 @@ For each case that completes archive while a writer is pending, use the normal s
 | `retires both existing and pending sessions during service disposal` | Both sets blocked before teardown completes, no revived file |
 | `guards initial and SDK-created replacement managers before their first append` | Actual reused runtime factory covers initial/fork/resume manager and pre-construction append |
 | `guards a manager created by the real SDK fork path` | Use normal fork entry point, archive child, saved child's manager cannot recreate its path |
+| `follows the replacement owner when the SDK reuses one manager for an in-memory fork` | Assert both runtime objects share one manager instance, then assert the guard admits the replacement owner and rejects an append attributed to the retired earlier object |
 | `permits policy and creation-source appends before initial runtime binding` | Plus-root initialization writes both custom entries and durable commit before visibility |
 | `rethrows genuine metadata persistence failures unchanged` | Same Error object escapes helper and triggers existing initialization/transition rollback |
 | `quarantines a historical stub during the bounded post-archive sweep` | Exactly one targeted inspection, matching old-build stub moved aside |
