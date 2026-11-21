@@ -138,6 +138,7 @@ export class BrowserNotificationCandidates {
   }
 
   setCapability(machineId: string, capability: SessionUnreadCapabilityState): void {
+    if (this.retainedMachineIds !== undefined && !this.retainedMachineIds.has(machineId)) return;
     const state = this.machine(machineId);
     state.capability = capability;
     if (capability === "unsupported") {
@@ -166,6 +167,9 @@ export class BrowserNotificationCandidates {
   }
 
   admit(candidate: BrowserCompletionCandidate, now: number): BrowserNotificationCandidateAdmission {
+    if (this.retainedMachineIds !== undefined && !this.retainedMachineIds.has(candidate.machineId)) {
+      return { kind: "discarded", reason: "unsupported" };
+    }
     const state = this.machine(candidate.machineId);
     if (state.capability === "unsupported") return { kind: "discarded", reason: "unsupported" };
     if (now >= candidate.expiresAt) return { kind: "discarded", reason: "expired" };

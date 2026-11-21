@@ -185,6 +185,57 @@ describe("browser notification completion candidates", () => {
     expect(candidates.epoch(MACHINE)).toBeUndefined();
   });
 
+  it("removed_machine_rejects_late_candidates_before_same_id_readdition", () => {
+    const candidates = new BrowserNotificationCandidates();
+    candidates.retainMachines(new Set([MACHINE, "machine-b"]));
+    candidates.acceptSnapshot(EPOCH_A);
+    const queued = { ...completion(), catalogId: "catalog-late" };
+    expect(candidates.admit(queued, NOW)).toEqual({ kind: "queued", evicted: null });
+
+    candidates.retainMachines(new Set(["machine-b"]));
+    const late = { ...completion({ sessionId: "late-session" }, NOW + 1), catalogId: "catalog-late" };
+    const lateAdmission = candidates.admit(late, NOW + 1);
+    const lateEpoch = { ...EPOCH_A, catalogId: "catalog-late" };
+    candidates.acceptSnapshot(lateEpoch);
+
+    candidates.retainMachines(new Set([MACHINE, "machine-b"]));
+    expect(candidates.capability(MACHINE)).toBe("unknown");
+    expect(candidates.epoch(MACHINE)).toBeUndefined();
+    candidates.acceptSnapshot(lateEpoch);
+    expect(candidates.takeReady(MACHINE, NOW + 2)).toEqual([]);
+    expect(lateAdmission).toEqual({ kind: "discarded", reason: "unsupported" });
+
+    const fresh = { ...completion({ sessionId: "fresh-session" }, NOW + 2), catalogId: "catalog-late" };
+    expect(candidates.admit(fresh, NOW + 2)).toEqual({ kind: "ready", candidate: fresh });
+    expect(candidates.takeReady(MACHINE, NOW + 2)).toEqual([]);
+  });
+
+  it.each(["supported", "unsupported"] as const)(
+    "removed_machine_ignores_late_%s_capability_before_same_id_readdition",
+    (capability) => {
+      const candidates = new BrowserNotificationCandidates();
+      candidates.retainMachines(new Set([MACHINE]));
+      candidates.acceptSnapshot(EPOCH_A);
+      const queued = { ...completion(), catalogId: "catalog-readded" };
+      expect(candidates.admit(queued, NOW)).toEqual({ kind: "queued", evicted: null });
+
+      candidates.retainMachines(new Set());
+      candidates.setCapability(MACHINE, capability);
+      candidates.retainMachines(new Set([MACHINE]));
+
+      expect(candidates.capability(MACHINE)).toBe("unknown");
+      expect(candidates.epoch(MACHINE)).toBeUndefined();
+      const readdedEpoch = { ...EPOCH_A, catalogId: "catalog-readded" };
+      candidates.acceptSnapshot(readdedEpoch);
+      expect(candidates.epoch(MACHINE)).toEqual(readdedEpoch);
+      expect(candidates.takeReady(MACHINE, NOW)).toEqual([]);
+      const fresh = { ...completion({ sessionId: "fresh-session" }), catalogId: "catalog-readded" };
+      expect(candidates.admit(fresh, NOW)).toEqual({ kind: "ready", candidate: fresh });
+      candidates.setCapability(MACHINE, "supported");
+      expect(candidates.capability(MACHINE)).toBe("supported");
+    },
+  );
+
   it("newly_retained_and_readded_machines_accept_snapshots", () => {
     const candidates = new BrowserNotificationCandidates();
     candidates.retainMachines(new Set());
