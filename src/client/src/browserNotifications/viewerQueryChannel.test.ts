@@ -24,12 +24,14 @@ class FakeClock implements BrowserNotificationClock {
   private currentTime = 0;
   private nextHandle = 1;
   private readonly timers = new Map<number, { readonly dueAt: number; readonly callback: () => void }>();
+  beforeSetTimeout: (() => void) | undefined;
 
   now = (): number => this.currentTime;
 
   setTimeout = (callback: () => void, delayMs: number): number => {
     const handle = this.nextHandle;
     this.nextHandle += 1;
+    this.beforeSetTimeout?.();
     this.timers.set(handle, { dueAt: this.currentTime + delayMs, callback });
     return handle;
   };
@@ -53,6 +55,10 @@ class FakeClock implements BrowserNotificationClock {
     }
   }
 
+  advanceWithoutRunningTimers(milliseconds: number): void {
+    this.currentTime += milliseconds;
+  }
+
   get activeTimerCount(): number {
     return this.timers.size;
   }
@@ -61,12 +67,14 @@ class FakeClock implements BrowserNotificationClock {
 class FakeBroadcastChannel implements BrowserNotificationBroadcastChannel {
   readonly messages: unknown[] = [];
   onmessage: ((event: MessageEvent<unknown>) => void) | null = null;
+  beforePostMessage: (() => void) | undefined;
   closed = false;
 
   constructor(public name: string) {}
 
   postMessage(message: unknown): void {
     if (this.closed) throw new Error("channel is closed");
+    this.beforePostMessage?.();
     this.messages.push(message);
   }
 
@@ -200,6 +208,40 @@ describe("browser notification viewer query channel", () => {
     clock.advanceBy(1);
     await expect(request).resolves.toBe("not-viewing");
     expect(clock.activeTimerCount).toBe(0);
+    subject.channel.close();
+  });
+
+  it("late_viewer_reply_after_deadline_is_not_accepted", async () => {
+    const clock = new FakeClock();
+    const subject = createTestChannel({ clock, createQueryId: () => "query-1" });
+    const request = subject.channel.query(IDENTITY, new AbortController().signal);
+
+    clock.advanceWithoutRunningTimers(251);
+    subject.broadcast.emit(viewerReply("query-1"));
+
+    await expect(request).resolves.toBe("not-viewing");
+    expect(clock.activeTimerCount).toBe(0);
+    subject.channel.close();
+  });
+
+  it("viewer_reply_deadline_starts_after_query_publication", async () => {
+    const clock = new FakeClock();
+    const broadcast = new FakeBroadcastChannel("viewer-channel");
+    const events: string[] = [];
+    clock.beforeSetTimeout = () => {
+      events.push("timer-registration");
+      clock.advanceWithoutRunningTimers(200);
+    };
+    broadcast.beforePostMessage = () => {
+      events.push("publication");
+    };
+    const subject = createTestChannel({ clock, channel: broadcast });
+
+    const request = subject.channel.query(IDENTITY, new AbortController().signal);
+
+    expect(events).toEqual(["publication", "timer-registration"]);
+    clock.advanceBy(250);
+    await expect(request).resolves.toBe("not-viewing");
     subject.channel.close();
   });
 
@@ -339,39 +381,54 @@ describe("browser notification viewer query channel", () => {
 
   it("malformed_channel_messages_are_ignored", async () => {
     const clock = new FakeClock();
-    const subject = createTestChannel({ clock, createQueryId: () => "query-1" });
-    const pending = subject.channel.query(IDENTITY, new AbortController().signal);
-    let settled = false;
-    void pending.then(() => {
-      settled = true;
+    let viewing = true;
+    const subject = createTestChannel({
+      clock,
+      createQueryId: () => "query-1",
+      isViewing: () => viewing,
     });
 
     const canonicalIdentity = browserCompletionIdentity(IDENTITY);
-    const malformedMessages: unknown[] = [
+    const malformedQueries: unknown[] = [
       { kind: "unknown", queryId: "foreign-1", identity: canonicalIdentity },
       { kind: "viewer-query", queryId: "", identity: canonicalIdentity },
       { kind: "viewer-query", queryId: "foreign-2", identity: canonicalIdentity, extra: true },
       { kind: "viewer-query", queryId: "foreign-3", identity: `[${canonicalIdentity.slice(1, -1)} ]` },
       { kind: "viewer-query", queryId: "foreign-4", identity: JSON.stringify(["local", "catalog-a", "s", "/repo", 0]) },
       { kind: "viewer-query", queryId: "foreign-5", identity: JSON.stringify(["local", "catalog-a", "s", "/repo", 1.5]) },
+    ];
+    for (const message of malformedQueries) subject.broadcast.emit(message);
+
+    expect(subject.broadcast.messages).toEqual([]);
+
+    subject.broadcast.emit(viewerQuery("valid-query"));
+    expect(subject.broadcast.messages).toEqual([viewerReply("valid-query")]);
+
+    viewing = false;
+    const pending = subject.channel.query(IDENTITY, new AbortController().signal);
+    let settled = false;
+    void pending.then(() => {
+      settled = true;
+    });
+    const malformedReplies: unknown[] = [
       { kind: "viewer-reply", queryId: "", viewing: true },
       { kind: "viewer-reply", queryId: "inactive", viewing: true },
       { kind: "viewer-reply", queryId: "query-1", viewing: false },
       { kind: "viewer-reply", queryId: "query-1", viewing: "true" },
       { kind: "viewer-reply", queryId: "query-1", viewing: true, extra: true },
     ];
-    for (const message of malformedMessages) subject.broadcast.emit(message);
+    for (const message of malformedReplies) subject.broadcast.emit(message);
 
     await Promise.resolve();
-    expect(subject.broadcast.messages).toEqual([{
-      kind: "viewer-query",
-      queryId: "query-1",
-      identity: canonicalIdentity,
-    }]);
+    expect(subject.broadcast.messages).toEqual([
+      viewerReply("valid-query"),
+      { kind: "viewer-query", queryId: "query-1", identity: canonicalIdentity },
+    ]);
     expect(settled).toBe(false);
 
     clock.advanceBy(250);
     await expect(pending).resolves.toBe("not-viewing");
     subject.channel.close();
   });
+
 });

@@ -123,7 +123,6 @@ class BrowserNotificationViewerChannelImpl implements BrowserNotificationViewerC
       return Promise.resolve("not-viewing");
     }
 
-    const publishedAt = this.options.clock.now();
     return new Promise<BrowserNotificationViewerResult>((resolve) => {
       const abortListener = (): void => {
         this.settle(queryId, "cancelled");
@@ -132,14 +131,11 @@ class BrowserNotificationViewerChannelImpl implements BrowserNotificationViewerC
         resolve,
         signal,
         abortListener,
-        publishedAt,
+        publishedAt: this.options.clock.now(),
         timer: 0,
       };
       this.pending.set(queryId, pending);
       signal.addEventListener("abort", abortListener, { once: true });
-      pending.timer = this.options.clock.setTimeout(() => {
-        this.handleDeadline(queryId);
-      }, VIEWER_REPLY_WINDOW_MS);
 
       try {
         channel.postMessage({
@@ -147,6 +143,11 @@ class BrowserNotificationViewerChannelImpl implements BrowserNotificationViewerC
           queryId,
           identity: browserCompletionIdentity(identity),
         } satisfies BrowserNotificationViewerQuery);
+        const activePending = this.pending.get(queryId);
+        if (activePending === undefined) return;
+        activePending.timer = this.options.clock.setTimeout(() => {
+          this.handleDeadline(queryId);
+        }, VIEWER_REPLY_WINDOW_MS);
       } catch {
         this.markUnavailable();
       }
@@ -195,7 +196,13 @@ class BrowserNotificationViewerChannelImpl implements BrowserNotificationViewerC
     }
     const reply = decodeViewerReply(message);
     if (reply !== undefined) {
-      if (this.pending.has(reply.queryId)) this.settle(reply.queryId, "viewing");
+      const pending = this.pending.get(reply.queryId);
+      if (pending === undefined) return;
+      if (this.options.clock.now() - pending.publishedAt >= VIEWER_REPLY_WINDOW_MS) {
+        this.settle(reply.queryId, "not-viewing");
+        return;
+      }
+      this.settle(reply.queryId, "viewing");
       return;
     }
     if (isPreferenceChanged(message)) {
