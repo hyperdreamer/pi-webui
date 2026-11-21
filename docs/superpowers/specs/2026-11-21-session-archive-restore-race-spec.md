@@ -40,7 +40,7 @@ The following files were inspected directly.
 Authority-file SHA-256 values at drafting time follow.
 
 ```text
-7941b0b86e4f7dceb2b73462ea858935f6671fb11408f994240cb9fb05eebf69  2026-11-21-session-archive-restore-race-design.md
+00a473420fb4544894de6ebce65fc3343c0c649620bec462ae5de8f61792dc83  2026-11-21-session-archive-restore-race-design.md
 00ebc070e37d829639d945ccec18243ecdebb7987eed60e699880119df87ea2e  2026-11-21-session-archive-restore-race-requirements.md
 ```
 
@@ -395,6 +395,7 @@ export interface SessionArchiveStoreOptions {
  * `unknown` means that re-read itself failed; callers must then make no commit claim.
  */
 export type SessionArchiveIndexState = "present" | "absent" | "unknown";
+export type SessionArchiveIndexOperation = "archive" | "restore" | "delete";
 
 /**
  * Raised when the archive index could not be durably replaced.
@@ -402,12 +403,22 @@ export type SessionArchiveIndexState = "present" | "absent" | "unknown";
  * authoritative for pre-commit / post-commit classification; callers never infer
  * commit status from which filesystem call threw.
  */
-export class SessionArchiveRestoreRecordError extends Error {
+export class SessionArchiveIndexWriteError extends Error {
+  readonly operation: SessionArchiveIndexOperation;
+  readonly affectedSessionIds: readonly string[];
   /** Absent for record-only writes (legacy shapes, deletion) that move no session file. */
   readonly originalPath: string | undefined;
   readonly archiveIndexPath: string;
+  /**
+   * Whether the index re-read still contains the affected records:
+   *   present -> every affected record is still there (the operation did not commit)
+   *   absent  -> no affected record is there (the operation committed)
+   *   unknown -> the re-read failed; the caller makes no commit claim
+   */
   readonly observedIndexState: SessionArchiveIndexState;
   constructor(
+    operation: SessionArchiveIndexOperation,
+    affectedSessionIds: readonly string[],
     originalPath: string | undefined,
     archiveIndexPath: string,
     observedIndexState: SessionArchiveIndexState,
@@ -448,16 +459,22 @@ private reportDiagnostic(diagnostic: SessionArchiveDiagnostic): void;
 /**
  * Resolves only after the temp write, its fsync, the rename over the index, and the
  * following directory fsync. On any failure it re-reads the index and throws
- * SessionArchiveRestoreRecordError carrying `observedIndexState`:
- *   present  -> the old record is still on disk (pre-commit)
- *   absent   -> the new index is on disk and the record is gone (post-commit)
- *   unknown  -> the re-read failed; the caller makes no commit claim, preserves every
- *               file, and reports the failure with both the write error and the read error
+ * SessionArchiveIndexWriteError whose `observedIndexState` reports whether the
+ * `affectedSessionIds` are still present. That is operation-agnostic: archive commits by
+ * ADDING records, restore by REMOVING one, delete by REMOVING several, so commit status is
+ * always "are the affected records still there", never a hardcoded present/absent meaning.
+ *   present  -> the affected records are still present: the operation did not commit
+ *   absent   -> the affected records are gone: the operation committed
+ *   unknown  -> the re-read failed; no commit claim, every file preserved, both errors reported
  * `originalPath` is omitted by record-only writes that move no session file.
  */
 private write(
   data: SessionArchiveFile,
-  context: { originalPath?: string }
+  context: {
+    operation: SessionArchiveIndexOperation;
+    affectedSessionIds: readonly string[];
+    originalPath?: string;
+  }
 ): Promise<void>;
 
 async function copySessionFileToArchive(
@@ -827,7 +844,18 @@ Inside an archive operation that already owns `runTreeExclusiveOperation`, reche
 6. `closeActive(fullId)` observes lookup-prefix reservations as specified in section 3.5. It awaits them with `Promise.allSettled`, then retires/detaches any runtime that completed. A resolver refused by the marker performs no runtime creation.
 7. `create` checks the manager's full ID before `sessionAllowsDelegationTools`, after that await, after `createAgentRuntime`, after extension binding and immediately before policy/source initialization and final binding. Pass `sessionWriteLifecycle: this.sessionManagerWriteLifecycle` in its `createAgentRuntime` options. A check failure uses the existing create cleanup path. Register the runtime's actual session/manager after construction so fake/injected runtimes receive service lifecycle ownership too.
 8. `bindRuntime` rejects a retired object or marked ID immediately before `active.set`. A previously admitted open cannot register a writable runtime after close.
-9. Tracked-child and parent-notification open helpers check marker admission before an active fast return and after asynchronous header validation before opening a manager. Their `create` calls receive the final binding checks.
+9. Tracked-child and parent-notification open helpers
+   (`getOrOpenTrackedSubsession`, `getOrOpenParentForSubsession`) acquire the same early
+   reservation as `getActive` **before their first await** — the header read and the
+   session-list lookup — using the key
+   `JSON.stringify(["lookup", scopedCwdOrNull, requestedId])` for the requested parent or
+   child ID. The reservation body performs header validation, re-checks the marker with the
+   resolved full ID, and then calls `openExistingSession`. Without that reservation the
+   helper can read a header, suspend while an archive completes and clears its marker, then
+   pass the post-await check and open the removed original path, where the SDK would
+   initialise a fresh session ID. Their `create` calls receive the final binding checks in
+   item 8, and the reservation guarantees the ID is still refused if the archive began
+   during the header read.
 
 ### 4.4 Archive-family admission and release
 
@@ -1022,7 +1050,7 @@ A successful destination publication followed by an index failure leaves a delib
 
 ### 6.5 Quarantine
 
-1. Work from `ArchiveOrphanCandidate.file.bytes` and its inspected identity. Create the configured `orphans` parent with `mkdir(orphanDirectory, { recursive: true })`.
+1. Work from `ArchiveOrphanCandidate.file.bytes` and its inspected identity. Create the configured `orphans` parent with `mkdir(orphanDirectory, { recursive: true })`. When that call created the root, immediately `syncSessionDirectory(dirname(orphanDirectory))` as well, so the new root's directory entry is durable before anything is removed; a sync failure aborts with the candidate preserved and no quarantine directory published.
 2. Starting with suffix `1` for this attempt, form `join(orphanDirectory, `${safeArchiveOrphanId(sessionId)}-${sha256}-${suffix}`)`. Call `mkdir(attemptDirectory)` without `recursive`. Increment the suffix only on `EEXIST` and retry. This produces a new directory for each successful quarantine, including identical bytes from the same session. Synchronize `orphanDirectory` after exclusive directory creation and before candidate removal, covering the new attempt directory's entry.
 3. The final quarantine filename is exactly `session-info.jsonl` inside that directory. Publish the previously inspected buffer with section 6.1. The exclusive temp is consequently `session-info.jsonl.pi-webui-<uuid>.tmp` in that same directory.
 4. Read and verify the quarantine destination's length and SHA-256 against the inspected candidate. A mismatch becomes `ArchiveOrphanIntegrityError` with `quarantine-bytes-mismatch`. Preserve the copied file and the source pathname.
@@ -1379,7 +1407,11 @@ For each case that completes archive while a writer is pending, use the normal s
 | `retires both existing and pending sessions during service disposal` | Both sets blocked before teardown completes, no revived file |
 | `guards initial and SDK-created replacement managers before their first append` | Actual reused runtime factory covers initial/fork/resume manager and pre-construction append |
 | `guards a manager created by the real SDK fork path` | Use normal fork entry point, archive child, saved child's manager cannot recreate its path |
-| `follows the replacement owner when the SDK reuses one manager for an in-memory fork` | Assert both runtime objects share one manager instance, then assert the guard admits the replacement owner and rejects an append attributed to the retired earlier object |
+| `reserves a tracked-child open before its header read is released` | Header validation suspended past archive completion; no runtime is created for the removed path |
+| `reserves a parent-notification open before its session-list read is released` | Parent lookup suspended past archive completion; notification open refused, no file recreated |
+| `reports the affected-record state for each index write operation` | Archive/restore/delete failures each report present, absent or unknown with the operation-specific message |
+| `preserves the candidate when the orphan root cannot be synchronized` | Root-directory fsync fault leaves the candidate at its original path and publishes no quarantine directory |
+| `follows the replacement owner when the SDK reuses one manager for an in-memory fork` | Assert both runtime objects share one manager instance; after the replacement owns it, a manager-level append is admitted (matching OQ-5's stated limitation), while the retired earlier object's service-level metadata helper is still suppressed |
 | `permits policy and creation-source appends before initial runtime binding` | Plus-root initialization writes both custom entries and durable commit before visibility |
 | `rethrows genuine metadata persistence failures unchanged` | Same Error object escapes helper and triggers existing initialization/transition rollback |
 | `quarantines a historical stub during the bounded post-archive sweep` | Exactly one targeted inspection, matching old-build stub moved aside |
