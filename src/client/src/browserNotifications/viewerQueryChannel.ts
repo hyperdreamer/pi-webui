@@ -66,7 +66,7 @@ interface PendingQuery {
   readonly resolve: (result: BrowserNotificationViewerResult) => void;
   readonly signal: AbortSignal;
   readonly abortListener: () => void;
-  readonly publishedAt: number;
+  publishedAt: number;
   timer: number;
 }
 
@@ -131,7 +131,7 @@ class BrowserNotificationViewerChannelImpl implements BrowserNotificationViewerC
         resolve,
         signal,
         abortListener,
-        publishedAt: this.options.clock.now(),
+        publishedAt: 0,
         timer: 0,
       };
       this.pending.set(queryId, pending);
@@ -145,6 +145,7 @@ class BrowserNotificationViewerChannelImpl implements BrowserNotificationViewerC
         } satisfies BrowserNotificationViewerQuery);
         const activePending = this.pending.get(queryId);
         if (activePending === undefined) return;
+        activePending.publishedAt = this.options.clock.now();
         activePending.timer = this.options.clock.setTimeout(() => {
           this.handleDeadline(queryId);
         }, VIEWER_REPLY_WINDOW_MS);

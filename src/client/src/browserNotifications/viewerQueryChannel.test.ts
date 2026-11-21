@@ -245,6 +245,23 @@ describe("browser notification viewer query channel", () => {
     subject.channel.close();
   });
 
+  it("viewer_reply_deadline_is_anchored_after_query_publication", async () => {
+    const clock = new FakeClock();
+    const broadcast = new FakeBroadcastChannel("viewer-channel");
+    broadcast.beforePostMessage = () => {
+      clock.advanceWithoutRunningTimers(200);
+    };
+    const subject = createTestChannel({ clock, channel: broadcast });
+
+    const request = subject.channel.query(IDENTITY, new AbortController().signal);
+    clock.advanceBy(249);
+    subject.broadcast.emit(viewerReply("query-1"));
+
+    await expect(request).resolves.toBe("viewing");
+    expect(clock.activeTimerCount).toBe(0);
+    subject.channel.close();
+  });
+
   it("positive_viewer_reply_settles_only_matching_query", async () => {
     const clock = new FakeClock();
     const queryIds = ["query-1", "query-2"];
