@@ -1,7 +1,7 @@
 # Session archive/restore race for sessions archived before the first assistant response
 
 Date: 2026-11-21
-Status: Revision 5 — resolves design review DR-1 … DR-9, DR2-1 … DR2-5, DR3-1 … DR3-5, DR4-1 … DR4-11
+Status: Revision 6 — resolves design review DR-1 … DR-9, DR2-1 … DR2-5, DR3-1 … DR3-5, DR4-1 … DR4-11, DR5-1 … DR5-6
 
 ## Revision history
 
@@ -12,6 +12,7 @@ Status: Revision 5 — resolves design review DR-1 … DR-9, DR2-1 … DR2-5, DR
 | 3 | Added the in-flight archive marker, descriptor-bound quarantine, retry-safe restore. |
 | 4 | Mutation admission also consults the permanent retirement mark; atomic-rename quarantine; restore never infers history from byte equality. |
 | 5 | States the single-writer ownership assumption the protocol depends on, replaces every destructive pathname step with one publication primitive (exclusive temp → `link` → verify → remove own temp) so no step can overwrite or remove a file this process did not create, removes every rollback rename, drops reload from the retirement set, adds an explicit durability protocol, restores the supported legacy record shapes, and rewrites the data-flow and test sections so they agree with the protocol. |
+| 6 | Corrects the internal inconsistencies round 5 found: publication is temp-plus-link everywhere (DR4-3, DR5-2), cross-device quarantine binds by bytes plus a re-checked source inode instead of inode equality (DR4-10, DR5-3), restore takes the archive marker (DR5-5), archive ends with a bounded post-archive sweep for the SDK's deferred drain (DR5-1), the index write gains a durability protocol (DR4-8, DR5-4), and the ownership invariant is restated to match the three legitimate cross-operation removals (DR5-6). |
 
 ## Scope and deployment assumptions
 
@@ -30,9 +31,11 @@ silently depends on them is not testable against its own requirements.
    filesystem from the sessions directory. Both operations therefore have a same-device
    fast path and a copy path, and neither path can fall back to a destructive guess.
 
-With those stated, every destructive primitive in this design is applied only to a name
-this process created exclusively in the same operation. No step renames onto an existing
-path, and no step unlinks a path it did not itself create.
+With those stated, no step deletes or replaces a path unless that file's bytes and identity
+were verified in the same operation. Three operations legitimately act on a file created
+by an earlier operation — archiving removes the session file it copied, restore removes
+the archive source it published from, and quarantine moves the inspected candidate — and
+each one is preceded by the same verification in the same call.
 
 ## Background
 
@@ -138,9 +141,11 @@ there would suppress that session's later legitimate writes (DR4-5). A reload th
 replaces the runtime retires the replaced object through `setRebindSession`, which is
 where the object actually changes.
 
-**Archive admission.** `archive()`, `archiveMany()`, `archiveTree()`, `cleanup()` and
-`forceCleanup()` call `beginArchive(id)` for every affected id before closing any runtime
-and clear it in a `finally`. While an id is marked:
+**Archive admission.** `archive()`, `archiveMany()`, `archiveTree()`, `cleanup()`,
+`forceCleanup()` **and `restore()`** call `beginArchive(id)` for every affected id before
+closing any runtime and clear it in a `finally`. Restore is included because it removes the
+archive source: an open that created a runtime from `archivePath` while restore was running
+would otherwise keep a file this operation deletes (DR5-5). While an id is marked:
 
 - `beginSessionEntryMutation()` and the model-policy mutation seam refuse to start, and so
   does any continuation that resumes holding a **retired** object — the second clause is
@@ -160,6 +165,16 @@ marked archiving. A believe-it-or-not path that still escapes both is closed by
 `assertWritable()` on the mutation boundary, which refuses the archived record once the
 commit lands. A test drives exactly this schedule (open admitted before archive, resolved
 after) and asserts no unretired runtime writes.
+
+**Post-archive sweep (DR5-1, DR-4).** The SDK can queue a delivery inside its own
+`agent_settled` bookkeeping and execute it after pi-webui has released its mutation
+counter and disposed the runtime; that drain calls the retired session manager and can
+append through a pathname. No service-side counter can see it. `archive()` therefore ends
+with one bounded sweep: after the store returns and the runtime is torn down, it inspects
+`archiveInput.path` once with the orphan predicate and quarantines an exact match; a
+non-matching recreated file is reported and preserved. This turns an unbounded SDK drain
+into a bounded, tested window, and the startup reclaim covers anything produced after the
+sweep.
 
 **Failure classes (DR4-9).** Two distinct outcomes, specified per entry point:
 
@@ -223,16 +238,24 @@ created or verified afterwards:
    therefore unique to this attempt even for identical bytes (DR4-2).
 2. Same device: `rename(candidatePath, <quarantineDir>/<basename>)` — the destination
    directory is fresh, so the destination name cannot pre-exist.
-   Different device: copy the **bytes already read from the verified descriptor** into an
-   exclusive temp inside the quarantine directory, `fsync` it, then `link` it to the final
-   name (no replace) and remove the temp; this is the copy path for a data directory on
-   another filesystem (DR4-10).
-3. Verify the quarantined destination's device/inode equals the inspected descriptor's. On
-   a same-device move this is exact. On a mismatch the operation **stops and reports**: the
-   moved file stays quarantined (preserved), restore fails with a distinct integrity
-   diagnostic, and there is no rename-back, because renaming back is precisely the step
-   that could overwrite an unrelated file (DR4-1).
-4. `fsync` the quarantine directory.
+   Different device: write the **bytes already read from the verified descriptor** into an
+exclusive temp inside the quarantine directory, `fsync` it, then `link` it to the final
+name (no replace) and remove the temp. The archive data directory is configurable, so this
+path is supported rather than refused (DR4-10, DR5-3).
+3. Bind the result to what was inspected, by the strongest identity each path can supply:
+   - same device: `lstat(destination)` must report the inspected device/inode, which proves
+     the exact inode moved;
+   - cross device: the copied bytes' SHA-256 and length must equal the inspected values,
+     and `candidatePath`'s `lstat()` must still report the inspected device/inode before it
+     is unlinked.
+   On a mismatch the operation **stops and reports**: the moved or copied file stays in
+   quarantine (preserved), restore fails with a distinct integrity diagnostic, and there is
+   no rename-back, because renaming back is precisely the step that could overwrite an
+   unrelated file (DR4-1).
+4. On the same-device path, remove `candidatePath` only after step 3's inode comparison
+   succeeded; on the cross-device path, remove it only after both the byte comparison and
+   the inode re-check succeeded.
+5. `fsync` the quarantine directory.
 
 Nothing in this sequence deletes a path, and nothing renames onto a pre-existing path.
 
@@ -258,12 +281,21 @@ did not create.
    the candidate and returns to this step; the quarantine leaves the path absent.
    Everything else throws the existing
    `Cannot restore archived session because a session already exists at <path>`.
-3. **Publish.** Read the archive file's bytes from an opened descriptor, then
-   `open(originalPath, "wx")` and write exactly those bytes. `O_EXCL` is the no-overwrite
-   primitive: a destination that appears concurrently yields `EEXIST`, never replacement
-   (DR4-3, DR-3). Verify the written length and SHA-256 against the archive bytes.
-4. **Durability (DR4-8).** `fsync` the destination, then `fsync` the containing directory,
-   before the record is touched.
+3. **Publish (DR4-3, DR5-2).** Read the archive file's bytes from an opened descriptor,
+then follow the repository's existing exclusive-publication precedent
+(`piSessionManagerGateway.commitInitialEntries`): write those bytes to a sibling file named
+`<originalPath>.pi-webui-<uuid>.tmp` opened with `wx`, `fsync` it, `link` the temp to
+`originalPath` (a hard link fails with `EEXIST` rather than replacing), then remove the
+temp. `O_EXCL` on the temp and `link`'s no-replace semantics are the no-overwrite
+primitives, and the only path this process ever unlinks is its own temp name. Verify the
+written length and SHA-256 against the archive bytes *before* linking.
+4. **Durability (DR4-8, DR5-4).** `fsync` the destination and the containing directory
+before the record is touched. The archive store's own index `write()` gains the same
+protocol — write the temp, `fsync` it, `rename` it over the index, then `fsync` the
+containing directory — so a committed record is durable before any active file is removed.
+A crash can therefore only leave the record and the archive copy both present, which the
+next archive attempt treats as an existing record and reuses, or neither present, which
+leaves the active file untouched.
 5. **Remove the archive record.**
 6. **Remove the archive source.** If this fails, the record is already gone and the
    destination is durable, so the restore has succeeded; the leftover archive file is
@@ -276,15 +308,16 @@ did not create.
 | Quarantine inspection fails | nothing changed | existing conflict error, plus the reason |
 | Quarantine move fails | candidate in place, quarantine dir retained | existing conflict error, plus the reason |
 | Quarantine verification mismatch | candidate preserved in quarantine | distinct integrity diagnostic, restore stops |
-| Exclusive create fails (`EEXIST`) | both files intact | existing conflict error |
-| Write or verify on the new destination fails | this process removes **its own** temp-named file only, then reports | restore error, archive intact |
-| Destination fsync fails | same as above | restore error, archive intact |
+| Exclusive create or link fails (`EEXIST`) | both files intact | existing conflict error |
+| Write or verify on the temp fails | this process removes **its own** temp-named file only, then reports | restore error, archive intact |
+| Temp fsync or link fails | same as above | restore error, archive intact |
 | Record write fails (DR4-7) | durable valid destination, record intact | restore error naming both; retry reports the ordinary conflict, and the operator may delete either the destination or the record deliberately — the design never chooses for them |
 | Source unlink fails | durable destination, record gone | success with an unreferenced-file warning |
 
 The publication temp is created with `O_EXCL` under a name this process chose, so a failed
-attempt removes only that name. There is no path on which a partial destination is removed
-by a pathname that could name someone else's file (DR4-3).
+attempt removes only that name. `originalPath` is only ever created by `link`, which cannot
+replace an existing file, so no path exists on which a partial destination is removed by a
+pathname that could name someone else's file (DR4-3, DR5-2).
 
 ### 5. Startup reclaim (DR-9)
 
@@ -311,25 +344,29 @@ prompt → maybeGenerateSessionName (detached)
        → archive: precondition sees no in-flight appending mutation
        → beginArchive(id): no new writer or open can start for this id
        → closeActive: retire object (before any await) → teardown → active.delete
-       → archiveStore: copy → record → fsync index → unlink active file
+       → archiveStore: copy → record → fsync index+dir → unlink active file
+       → post-archive sweep: one orphan check at the old path, quarantine a match
        → endArchive(id): assertWritable now refuses the archived record
-       → title resolves → writeSessionMetadata → suppressed → no file recreated
+       → any later SDK drain → writeSessionMetadata suppressed, or a stub the next
+         startup reclaim quarantines
 ```
 
 Historical stub, restored:
 
 ```
 archived record (originalPath, archivePath) + headerless one-line session_info
-  → restore
+  → restore: beginArchive(id)
       → record has no paths, or both equal → remove record, no file operation
       → originalPath absent                  → publish
       → predicate match                      → quarantine stub (rename or copy into a
                                                fresh per-attempt directory, verify inode)
                                              → originalPath absent → publish
       → anything else                        → existing conflict error, nothing changed
-  → publish: O_EXCL create from archive bytes → verify length+sha256 → fsync file+dir
+  → publish: exclusive temp → fsync → sha256/length verify → link to originalPath
+             → unlink own temp → fsync file+dir
   → remove archive record
   → remove archive source; if that fails, report an unreferenced file (restore succeeded)
+  → endArchive(id)
 ```
 
 Startup:
@@ -365,8 +402,9 @@ Deterministic: deferred promises for continuations, real temporary directories, 
   bytes both succeed and both are preserved (DR4-2);
 - a deliberate concurrent replacement is reported as an integrity mismatch, nothing is
   deleted, and no rename-back occurs (DR4-1);
-- the cross-device path quarantines the verified bytes, and a directory on another
-  filesystem is exercised by pointing the archive dir at a second temp root when available.
+- the cross-device branch quarantines by byte equality plus a fresh source-inode re-check, so
+  a copied stub is recovered rather than refused (DR5-3); when a second filesystem is not
+  available the test asserts the same-device path and records the skip explicitly.
 
 `sessionArchiveStore.test.ts`
 
@@ -377,10 +415,12 @@ Deterministic: deferred promises for continuations, real temporary directories, 
   session, unrelated valid JSONL, byte-identical copy of the archived file, malformed JSON,
   empty file, two-line file, unknown-key stub, non-matching `parentId`, symlink, directory,
   broken symlink;
-- a destination created after quarantine makes the exclusive create fail, both files are
+- a destination created after quarantine makes the link fail with `EEXIST`, both files are
   preserved, and the record survives;
-- a failed write on the new destination removes only this attempt's own temp-named file and
-  leaves the archive intact;
+- publication creates a temp, links it, verifies, and removes only its own temp; a failed
+  write or verification leaves no temp and no partial destination (DR5-2);
+- the archive-index write is durable: a simulated failure leaves either the old record with
+  the active file intact, or the new record with the archive copy present (DR5-4);
 - a record-write failure leaves a durable destination plus the record and reports both;
 - a source-unlink failure reports success with an unreferenced file and never deletes or
   re-links later;
@@ -400,6 +440,10 @@ Deterministic: deferred promises for continuations, real temporary directories, 
 - a mutation that began before admission and resumes after `endArchive()` is refused by
   object retirement (DR3-1);
 - an open admitted before archive and resolved after it cannot write (DR4-4);
+- restore takes the archive marker: a status or open request during restore cannot create a
+  runtime from `archivePath` (DR5-5);
+- the post-archive sweep quarantines a stub produced by an SDK drain after the store
+  returned, and preserves a non-matching file while reporting it (DR5-1);
 - reload does not retire a still-live session: post-reload metadata writes succeed (DR4-5);
 - pre-commit archive failure leaves the session writable; post-commit failure leaves it
   read-only, for the single, bulk, tree, cleanup and force-cleanup entry points (DR4-9,
@@ -448,7 +492,13 @@ instead of blocking recovery or reporting an invalid session. `CHANGELOG.md` is 
 - **Rejected: a nullable `leafId` in the archive record.** The "any record" rule already
   handles branching without a format change.
 - **Rejected: `rename` onto `originalPath`.** It replaces whatever is there; the exclusive
-  create is the only primitive here that cannot overwrite.
+  temp plus `link` is the only publication this design accepts.
+- **Rejected: refusing cross-device quarantine** (revision 5). The data directory is
+  configurable, so refusal would leave a documented deployment permanently unable to
+  recover its orphan; the copy path binds by bytes and re-checks the source inode instead.
+- **Rejected: relying on service counters to stop the SDK's deferred drain.** The drain runs
+  after the counter is released, so the design bounds the window with a post-archive sweep
+  instead of claiming a guarantee it cannot observe.
 
 ## Risks
 
