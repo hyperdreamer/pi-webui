@@ -4,7 +4,7 @@ Date 2026-11-21
 
 Source baseline `2b9e860b02691b8054bcb2a30ae9e21c60d5349c`
 
-Design authority Revision 9 of `2026-11-21-session-archive-restore-race-design.md`
+Design authority Revision 10 of `2026-11-21-session-archive-restore-race-design.md`
 
 Binding requirements `2026-11-21-session-archive-restore-race-requirements.md`
 
@@ -40,7 +40,7 @@ The following files were inspected directly.
 Authority-file SHA-256 values at drafting time follow.
 
 ```text
-00a473420fb4544894de6ebce65fc3343c0c649620bec462ae5de8f61792dc83  2026-11-21-session-archive-restore-race-design.md
+777dbea245bdac175a32bc0cf06188a627496d77814ca1348f8a10c9015c7e5a  2026-11-21-session-archive-restore-race-design.md
 00ebc070e37d829639d945ccec18243ecdebb7987eed60e699880119df87ea2e  2026-11-21-session-archive-restore-race-requirements.md
 ```
 
@@ -390,10 +390,6 @@ export interface SessionArchiveStoreOptions {
   onDiagnostic?: (diagnostic: SessionArchiveDiagnostic) => void;
 }
 
-/**
- * `present` / `absent` come from re-reading the index after a failed replacement.
- * `unknown` means that re-read itself failed; callers must then make no commit claim.
- */
 /**
  * Observed outcome of a failed index replacement, derived by re-reading the index and
  * comparing each affected record with the value the write intended. This is
