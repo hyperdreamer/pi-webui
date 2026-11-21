@@ -97,10 +97,11 @@ tasks:
     sequence: 4
     depends_on: [T-001, T-002, T-003, T-004]
     owns:
-      - src/client/src/browserNotifications/browserNotificationController.ts
-      - src/client/src/browserNotifications/browserNotificationController.test.ts
+      - src/client/src/browserNotifications/controller.ts
+      - src/client/src/browserNotifications/controller.test.ts
       - src/client/src/browserNotifications/payload.ts
       - src/client/src/browserNotifications/payload.test.ts
+      - src/client/src/browserNotifications/preferences.test.ts
     exclusive_resources: []
     produces:
       - id: IF-CTRL
@@ -126,8 +127,8 @@ tasks:
     sequence: 1
     depends_on: [T-001]
     owns:
-      - src/client/src/browserNotifications/alertNavigation.ts
-      - src/client/src/browserNotifications/alertNavigation.test.ts
+      - src/client/src/browserNotifications/alertTarget.ts
+      - src/client/src/browserNotifications/alertTarget.test.ts
     exclusive_resources: []
     produces:
       - id: IF-NAV
@@ -148,7 +149,8 @@ tasks:
     depends_on: [T-005, T-006]
     owns:
       - src/client/src/components/PiWebUiApp.ts
-      - src/client/src/components/PiWebUiApp.browserAlerts.test.ts
+      - src/client/src/components/PiWebUiApp.browserNotifications.test.ts
+      - src/client/src/components/PiWebUiApp.unread.test.ts
     exclusive_resources: []
     produces:
       []
@@ -175,7 +177,7 @@ tasks:
       - src/client/src/components/settings/SettingsNotificationsPanel.test.ts
       - src/client/src/components/SettingsDialog.notifications.test.ts
       - docs/faq.html
-      - .changeset/browser-idle-session-notifications.md
+      - .changeset/idle-session-browser-notifications.md
       - scripts/verify-browser-notifications.mjs
     exclusive_resources: []
     produces:
