@@ -1,7 +1,7 @@
 # Session archive/restore race for sessions archived before the first assistant response
 
 Date: 2026-11-21
-Status: Revision 7 — resolves design review DR-1 … DR-9, DR2-1 … DR2-5, DR3-1 … DR3-5, DR4-1 … DR4-11, DR5-1 … DR5-6, DR6-1 … DR6-2
+Status: Revision 8 — resolves design review DR-1 … DR-9, DR2-1 … DR2-5, DR3-1 … DR3-5, DR4-1 … DR4-11, DR5-1 … DR5-6, DR6-1 … DR6-2, DR7-1 … DR7-2
 
 ## Revision history
 
@@ -14,6 +14,7 @@ Status: Revision 7 — resolves design review DR-1 … DR-9, DR2-1 … DR2-5, DR
 | 5 | States the single-writer ownership assumption the protocol depends on, replaces every destructive pathname step with one publication primitive (exclusive temp → `link` → verify → remove own temp) so no step can overwrite or remove a file this process did not create, removes every rollback rename, drops reload from the retirement set, adds an explicit durability protocol, restores the supported legacy record shapes, and rewrites the data-flow and test sections so they agree with the protocol. |
 | 6 | Corrects the internal inconsistencies round 5 found: publication is temp-plus-link everywhere (DR4-3, DR5-2), cross-device quarantine binds by bytes plus a re-checked source inode instead of inode equality (DR4-10, DR5-3), restore takes the archive marker (DR5-5), archive ends with a bounded post-archive sweep for the SDK's deferred drain (DR5-1), the index write gains a durability protocol (DR4-8, DR5-4), and the ownership invariant is restated to match the three legitimate cross-operation removals (DR5-6). |
 | 7 | Moves the prevention guarantee to the SDK append boundary with `guardSessionManagerWrites`, so a deferred drain cannot append after teardown (DR6-2), and quarantines by copying the verified bytes before touching the source pathname on every filesystem, so a replacement is never moved (DR6-1, DR3-2). The sweep is demoted to historical recovery. |
+| 8 | Names the real SDK append surface and guards the single `_appendEntry` choke point instead of a guessed method list (DR7-1), installs the decoration inside pi-webui's runtime factory so the SDK's internal fork/resume managers are covered too (DR7-2), and adds a contract test over the real SDK. |
 
 ## Scope and deployment assumptions
 
@@ -206,28 +207,46 @@ Every pi-webui-owned `setSessionName()` / `appendCustomEntry()` write routes its
 through this helper. Initialization is unaffected because a fresh session is neither
 retired nor archiving.
 
-**The SDK append boundary is guarded too (DR6-2).** Service-side counters cannot see the
-SDK's deferred drain: `sendCustomMessage()` can queue work, return, and later call
-`_appendCustomMessage()` after the counter is released and the runtime is torn down. The
-guard therefore moves to the object every SDK append goes through — the session manager
-pi-webui hands to the SDK:
+**The SDK append boundary is guarded too (DR6-2, DR7-1, DR7-2).** Service-side counters
+cannot see the SDK's deferred drain: `sendCustomMessage()` can queue work, return, and later
+append after the counter is released and the runtime is torn down. The guard therefore sits
+on the object every SDK append goes through.
 
-```ts
-function guardSessionManagerWrites(
-  manager: PiSessionManager,
-  identity: { sessionId: string; isRetired(): boolean; isArchiving(): boolean }
-): PiSessionManager
-```
+*What is guarded.* The installed `SessionManager` exposes these public entry-creating
+methods: `appendMessage`, `appendThinkingLevelChange`, `appendModelChange`, `appendUsage`,
+`appendCompaction`, `appendCustomEntry`, `appendSessionInfo`, `appendCustomMessageEntry`,
+`appendContextEdit`, `appendLabelChange`, and `branchWithSummary`. Every one of them
+delegates to the single private choke point `_appendEntry(entry)`, which calls `_persist()`
+to write the file. Intercepting that one method therefore covers the whole public surface,
+`branchWithSummary` included, without enumerating it.
 
-The wrapper is created in `create()` around the manager the SDK will use, and consults the
-same two lifecycle facts as `sessionWritable()`. Every appending method on the manager
-(`appendSessionInfo`, `appendCustomEntry`, `appendMessage`, `appendModelChange`,
-`appendCustomMessage` and any other `append*` the PiSessionManager contract exposes) is
-intercepted: when the identity is retired or archiving, the call is logged and returns a
-no-op result instead of writing, and every other method is forwarded unchanged. Because the
-guard sits at the manager rather than at a service call site, it covers generated titles,
-model changes, custom messages, deferred settled work, and any future SDK append path that
-uses the same object.
+*How it is guarded.* The manager instance is **decorated in place** — its `_appendEntry` is
+replaced with a guarded function that consults the same two lifecycle facts as
+`sessionWritable()` and either forwards to the original or logs and returns without writing.
+The object is not proxied or replaced, so `instanceof SessionManager` and every SDK
+identity assumption still hold.
+
+*Where it is installed.* Inside pi-webui's own runtime factory, the function produced by
+`createRuntimeWithOneShotSessionOptions`, immediately before it calls the injected
+`createRuntime({...options})`. That factory is invoked for the initial runtime, for an
+existing file opened by `getActive()`, for a reload reopen, for a subsession open, and for
+every SDK-driven runtime replacement: the SDK's fork and resume paths construct a manager
+internally and then call `this.createRuntime({cwd, agentDir, sessionManager, ...})`, which
+is exactly this factory. Installing here therefore covers the fork manager that the
+service's `create()` never sees (DR7-2), and it runs before the SDK session is built, so the
+guard is in place before the first append.
+
+*Initialization.* A fresh session is neither retired nor archiving, so the policy and
+creation-source appends that `initializeCompleteSessionModelPolicy()` performs before
+`bindRuntime()` forward normally.
+
+*A contract test protects the choke point.* One test enumerates the append methods above and
+asserts that, on a retired manager, each of them leaves the session file byte-identical while
+the same call on a live manager appends. It is written against the real SDK, so an SDK
+upgrade that changes the delegation is caught by a failing test rather than by a silent
+regression. The predicate check itself is a `d.ts`-level contract: if a future SDK adds an
+append path that bypasses `_appendEntry`, the post-archive sweep and startup reclaim still
+prevent user-visible damage, and the contract test is the signal to extend the guard.
 
 The service-side `writeSessionMetadata()` helper and the mutation counters remain: they
 refuse work earlier, keep the error contracts intact, and avoid pointless SDK calls. They
@@ -473,9 +492,12 @@ Deterministic: deferred promises for continuations, real temporary directories, 
 - an open admitted before archive and resolved after it cannot write (DR4-4);
 - restore takes the archive marker: a status or open request during restore cannot create a
   runtime from `archivePath` (DR5-5);
-- the SDK append guard suppresses each intercepted `append*` call after retirement and after
-  archive admission, including a deferred `sendCustomMessage` drain that runs after teardown,
-  and forwards every non-appending method unchanged (DR6-2);
+- the SDK append guard suppresses every public append method after retirement and after
+  archive admission, including `branchWithSummary`, a deferred `sendCustomMessage` drain that
+  runs after teardown, and a manager created by the SDK's internal fork path (DR6-2, DR7-1,
+  DR7-2);
+- the contract test asserts the guard is effective for the enumerated public append methods
+  against the real SDK, and that non-appending methods still forward;
 - the post-archive sweep still quarantines a stub produced by an older build, and preserves a
   non-matching file while reporting it (DR5-1);
 - reload does not retire a still-live session: post-reload metadata writes succeed (DR4-5);
