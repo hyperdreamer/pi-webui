@@ -1,7 +1,7 @@
 # Session archive/restore race for sessions archived before the first assistant response
 
 Date: 2026-11-21
-Status: Revision 8 — resolves design review DR-1 … DR-9, DR2-1 … DR2-5, DR3-1 … DR3-5, DR4-1 … DR4-11, DR5-1 … DR5-6, DR6-1 … DR6-2, DR7-1 … DR7-2
+Status: Revision 9 — approved by design review; draft-specification questions OQ-1 … OQ-5 resolved
 
 ## Revision history
 
@@ -15,6 +15,7 @@ Status: Revision 8 — resolves design review DR-1 … DR-9, DR2-1 … DR2-5, DR
 | 6 | Corrects the internal inconsistencies round 5 found: publication is temp-plus-link everywhere (DR4-3, DR5-2), cross-device quarantine binds by bytes plus a re-checked source inode instead of inode equality (DR4-10, DR5-3), restore takes the archive marker (DR5-5), archive ends with a bounded post-archive sweep for the SDK's deferred drain (DR5-1), the index write gains a durability protocol (DR4-8, DR5-4), and the ownership invariant is restated to match the three legitimate cross-operation removals (DR5-6). |
 | 7 | Moves the prevention guarantee to the SDK append boundary with `guardSessionManagerWrites`, so a deferred drain cannot append after teardown (DR6-2), and quarantines by copying the verified bytes before touching the source pathname on every filesystem, so a replacement is never moved (DR6-1, DR3-2). The sweep is demoted to historical recovery. |
 | 8 | Names the real SDK append surface and guards the single `_appendEntry` choke point instead of a guessed method list (DR7-1), installs the decoration inside pi-webui's runtime factory so the SDK's internal fork/resume managers are covered too (DR7-2), and adds a contract test over the real SDK. |
+| 9 | Resolves the specification drafter's five open questions: the contract test discovers the append surface at runtime instead of hardcoding a version-specific list (OQ-1), the background no longer claims the SDK creates a directory (OQ-2), a post-rename index `fsync` failure reports the re-read record state instead of claiming the record is intact (OQ-3), the legacy shapes keep their behaviour and gain the three missing control tests (OQ-4), and the shared-manager in-memory replacement is stated as a scoped limitation rather than a universal guarantee (OQ-5). |
 
 ## Scope and deployment assumptions
 
@@ -28,7 +29,14 @@ silently depends on them is not testable against its own requirements.
    today and this design neither creates nor worsens it. Every safety requirement in this
    document is met against *this process's own* concurrency, which is what the reported
    bug involves.
-2. **Same filesystem, or an explicit copy path.** The archive directory defaults to
+2. **One runtime object per persisted session.** The append guard is bound to the manager
+   instance pi-webui hands the SDK. The SDK's in-memory replacement branch reuses one manager
+   across two runtime objects, so on that branch the guard follows the current owner and the
+   permanent per-object retirement guarantee does not distinguish the earlier object (OQ-5).
+   Persisted archive and restore always use a distinct manager per session, which is the
+   reported failure mode; the in-memory branch is covered by a test that the guard follows the
+   replacement owner rather than claiming a guarantee it cannot make.
+3. **Same filesystem, or an explicit copy path.** The archive directory defaults to
    `$PI_WEBUI_DATA_DIR/archived-sessions`, which may be configured onto a different
    filesystem from the sessions directory. Both operations therefore have a same-device
    fast path and a copy path, and neither path can fall back to a destructive guess.
@@ -67,7 +75,8 @@ Observed in this tree at `56d7e7a`:
   regression test stay.
 - The SDK's `appendSessionInfo()` writes
   `{"type":"session_info","id":…,"parentId":<leafId>,"timestamp":…,"name":…}` and the
-  append path recreates a removed parent directory.
+  append path recreates the removed **file** in the still-existing session directory; the
+  directory itself is not recreated by an append.
 - `restoreSessionFile()` rejects any existing `originalPath` with
   `Cannot restore archived session because a session already exists at <path>`.
 - `session_info` carries **no session id**, so bytes alone never prove provenance.
@@ -240,11 +249,15 @@ guard is in place before the first append.
 creation-source appends that `initializeCompleteSessionModelPolicy()` performs before
 `bindRuntime()` forward normally.
 
-*A contract test protects the choke point.* One test enumerates the append methods above and
-asserts that, on a retired manager, each of them leaves the session file byte-identical while
-the same call on a live manager appends. It is written against the real SDK, so an SDK
-upgrade that changes the delegation is caught by a failing test rather than by a silent
-regression. The predicate check itself is a `d.ts`-level contract: if a future SDK adds an
+*A contract test protects the choke point (OQ-1).* The test **discovers** the append surface
+from the manager instance at runtime — every own method whose name begins with `append`, plus
+`branchWithSummary` — and asserts that on a retired manager each discovered method leaves the
+session file byte-identical while the same call on a live manager appends. Because it
+discovers rather than hardcodes, it is not tied to one SDK patch release: the environment
+currently has `@earendil-works/pi-coding-agent` 1.5.0 installed while `package-lock.json` pins
+1.5.2, and the guarantee must hold on both. The test records the observed SDK version as
+evidence, so the acceptance report states which version produced the result instead of
+assuming it. The predicate check itself is a `d.ts`-level contract: if a future SDK adds an
 append path that bypasses `_appendEntry`, the post-archive sweep and startup reclaim still
 prevent user-visible damage, and the contract test is the signal to extend the guard.
 
@@ -320,9 +333,11 @@ Restore publishes the destination with **one primitive**: exclusive temp → `li
 verify → remove own temp. It never renames onto `originalPath` and never unlinks a path it
 did not create.
 
-1. **Legacy shapes preserved (DR4-11).** When the record has no `archivePath`, or no
+1. **Legacy shapes preserved (DR4-11, OQ-4).** When the record has no `archivePath`, or no
    `originalPath`, or both are equal, restore removes the record exactly as today and
-   performs no file operation. These cases keep their current tests.
+   performs no file operation. Their current behaviour is preserved, and because this
+   checkout has no dedicated restore tests for those shapes, the three control tests named
+   below are added rather than "kept".
 2. **Conflict.** If `originalPath` exists it is never treated as an earlier attempt.
    Byte equality proves nothing about history, so a byte-identical copy is still "a session
    already exists". The only way past this step is the orphan predicate, which quarantines
@@ -337,8 +352,12 @@ then follow the repository's existing exclusive-publication precedent
 temp. `O_EXCL` on the temp and `link`'s no-replace semantics are the no-overwrite
 primitives, and the only path this process ever unlinks is its own temp name. Verify the
 written length and SHA-256 against the archive bytes *before* linking.
-4. **Durability (DR4-8, DR5-4).** `fsync` the destination and the containing directory
-before the record is touched. The archive store's own index `write()` gains the same
+4. **Durability (DR4-8, DR5-4, OQ-3).** `fsync` the destination and the containing directory
+before the record is touched. `write()` resolves only when both the index `rename` and the
+following directory `fsync` succeeded; when the directory `fsync` fails after the `rename`, the
+store re-reads the index and reports the observed record state (`present` | `absent`) with the
+error. Callers classify pre-commit and post-commit from that observed state, never from where
+the exception was thrown, and no rollback write is attempted. The archive store's own index `write()` gains the same
 protocol — write the temp, `fsync` it, `rename` it over the index, then `fsync` the
 containing directory — so a committed record is durable before any active file is removed.
 A crash can therefore only leave the record and the archive copy both present, which the
@@ -359,7 +378,8 @@ leaves the active file untouched.
 | Exclusive create or link fails (`EEXIST`) | both files intact | existing conflict error |
 | Write or verify on the temp fails | this process removes **its own** temp-named file only, then reports | restore error, archive intact |
 | Temp fsync or link fails | same as above | restore error, archive intact |
-| Record write fails (DR4-7) | durable valid destination, record intact | restore error naming both; retry reports the ordinary conflict, and the operator may delete either the destination or the record deliberately — the design never chooses for them |
+| Record write fails before the index `rename` | durable valid destination, record intact | restore error naming both; retry reports the ordinary conflict, and the operator may delete either the destination or the record deliberately — the design never chooses for them |
+| Record write fails **after** the index `rename` (directory `fsync`) | record state is uncertain, so it is re-read and reported | restore error carrying the observed record state; the store never claims an intact record, never rolls back, and never infers success |
 | Source unlink fails | durable destination, record gone | success with an unreferenced-file warning |
 
 The publication temp is created with `O_EXCL` under a name this process chose, so a failed
