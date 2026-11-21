@@ -76,9 +76,17 @@ describe("resolveAlertTarget", () => {
     const projectA = project("project-a");
     const projectB = project("project-b");
     const projectC = project("project-c");
+    let resolvePreparation!: (prepared: boolean) => void;
+    const preparation = new Promise<boolean>((resolve) => {
+      resolvePreparation = resolve;
+    });
+    const projects = vi.fn(() => {
+      events.push("projects:remote");
+      return [projectA, projectB, projectC];
+    });
     const prepareMachine = vi.fn((machineId: string) => {
       events.push(`prepare:${machineId}`);
-      return Promise.resolve(true);
+      return preparation;
     });
     const loadWorkspaces = vi.fn((_machineId: string, projectId: string) => {
       events.push(`load:${projectId}`);
@@ -94,7 +102,7 @@ describe("resolveAlertTarget", () => {
     });
     const targetCatalog = catalog({
       prepareMachine,
-      projects: vi.fn(() => [projectA, projectB, projectC]),
+      projects,
       workspaces: vi.fn((_machineId: string, projectId: string) => {
         events.push(`catalog:${projectId}`);
         return projectId === projectB.id
@@ -105,12 +113,17 @@ describe("resolveAlertTarget", () => {
       loadSessions,
     });
 
-    await expect(
-      resolveAlertTarget(
-        { machineId: "remote", sessionId: "session-1", workspacePath: "/repo" },
-        targetCatalog,
-      ),
-    ).resolves.toEqual({
+    const resolution = resolveAlertTarget(
+      { machineId: "remote", sessionId: "session-1", workspacePath: "/repo" },
+      targetCatalog,
+    );
+
+    expect(events).toEqual(["prepare:remote"]);
+    expect(loadWorkspaces).not.toHaveBeenCalled();
+    expect(loadSessions).not.toHaveBeenCalled();
+
+    resolvePreparation(true);
+    await expect(resolution).resolves.toEqual({
       ok: true,
       machineId: "remote",
       projectId: "project-b",
@@ -119,6 +132,7 @@ describe("resolveAlertTarget", () => {
     });
     expect(events).toEqual([
       "prepare:remote",
+      "projects:remote",
       "catalog:project-a",
       "load:project-a",
       "catalog:project-b",
@@ -132,18 +146,29 @@ describe("resolveAlertTarget", () => {
     const projectA = project("project-a");
     const projectB = project("project-b");
     const projectC = project("project-c");
+    const projectD = project("project-d");
     const loadWorkspaces = vi.fn((_machineId: string, projectId: string) => {
       if (projectId === projectA.id) {
-        return Promise.resolve([workspace("prefix", projectA.id, "/repo/sub")]);
+        return Promise.resolve([
+          workspace("prefix", projectA.id, "/repo/sub"),
+          workspace("wrong-project", projectB.id, "/repo"),
+        ]);
       }
-      if (projectId === projectB.id) {
-        return Promise.resolve([workspace("wrong-project", projectA.id, "/repo")]);
+      if (projectId === projectC.id) {
+        return Promise.resolve([workspace("first-exact", projectC.id, "/repo")]);
       }
-      return Promise.resolve([workspace("exact", projectC.id, "/repo")]);
+      return Promise.resolve([]);
+    });
+    const workspaces = vi.fn((_machineId: string, projectId: string) => {
+      if (projectId === projectB.id) return [];
+      if (projectId === projectD.id) {
+        return [workspace("later-exact", projectD.id, "/repo")];
+      }
+      return undefined;
     });
     const targetCatalog = catalog({
-      projects: vi.fn(() => [projectA, projectB, projectC]),
-      workspaces: vi.fn(() => undefined),
+      projects: vi.fn(() => [projectA, projectB, projectC, projectD]),
+      workspaces,
       loadWorkspaces,
     });
 
@@ -156,13 +181,16 @@ describe("resolveAlertTarget", () => {
       ok: true,
       machineId: "remote",
       projectId: "project-c",
-      workspaceId: "exact",
+      workspaceId: "first-exact",
       sessionId: "session-1",
     });
-    expect(loadWorkspaces).toHaveBeenCalledTimes(3);
+    expect(workspaces).toHaveBeenCalledTimes(3);
+    expect(workspaces).toHaveBeenNthCalledWith(1, "remote", "project-a");
+    expect(workspaces).toHaveBeenNthCalledWith(2, "remote", "project-b");
+    expect(workspaces).toHaveBeenNthCalledWith(3, "remote", "project-c");
+    expect(loadWorkspaces).toHaveBeenCalledTimes(2);
     expect(loadWorkspaces).toHaveBeenNthCalledWith(1, "remote", "project-a");
-    expect(loadWorkspaces).toHaveBeenNthCalledWith(2, "remote", "project-b");
-    expect(loadWorkspaces).toHaveBeenNthCalledWith(3, "remote", "project-c");
+    expect(loadWorkspaces).toHaveBeenNthCalledWith(2, "remote", "project-c");
   });
 
   it("resolve_machine_unavailable", async () => {
