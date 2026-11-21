@@ -461,6 +461,8 @@ export class BrowserNotificationController implements BrowserNotificationControl
     this.testResult = "idle";
     this.readPreference();
     this.readBrowserAvailability();
+    const coordination = this.options.claims.coordination;
+    if (coordination.state !== "available") this.coordination = coordination;
     if (!this.preference.enabled || !this.deliveryAvailabilityReady()) {
       this.testing = false;
       this.testResult = "blocked";
@@ -857,9 +859,10 @@ export class BrowserNotificationController implements BrowserNotificationControl
 
   private async markBlocked(work: DeliveryWork, record: BrowserNotificationClaimRecord): Promise<void> {
     try {
-      await this.trackClaimOperation(
-        this.options.claims.markBlocked(work.identity, record.claimedAt).then(() => undefined),
+      const result = await this.trackClaimOperation(
+        this.options.claims.markBlocked(work.identity, record.claimedAt),
       );
+      if (result.kind === "unavailable") this.reportCoordinationFailure(result.reason);
     } catch {
       this.reportCoordinationFailure("write-failed");
     }
