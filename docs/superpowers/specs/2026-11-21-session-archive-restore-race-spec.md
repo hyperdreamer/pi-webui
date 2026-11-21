@@ -4,7 +4,7 @@ Date 2026-11-21
 
 Source baseline `2b9e860b02691b8054bcb2a30ae9e21c60d5349c`
 
-Design authority Revision 8 of `2026-11-21-session-archive-restore-race-design.md`
+Design authority Revision 9 of `2026-11-21-session-archive-restore-race-design.md`
 
 Binding requirements `2026-11-21-session-archive-restore-race-requirements.md`
 
@@ -12,7 +12,7 @@ Binding requirements `2026-11-21-session-archive-restore-race-requirements.md`
 
 A session archived before its first assistant response must remain restorable after a detached title or metadata continuation finishes. Recovery must also handle an existing, narrowly identified, headerless `session_info` orphan. Preserve the candidate's bytes in quarantine, publish restored bytes exclusively, and order startup recovery ahead of extension backfill.
 
-This document specifies implementation work. The drafting deliverable is this file alone. Every implementation path below is relative to the repository root. Source/design discrepancies are recorded in the final section, Open questions. Those entries require resolution by the design owner and carry no implicit authorization to revise the approved decisions.
+This document specifies implementation work. The drafting deliverable is this file alone. Every implementation path below is relative to the repository root. Source/design discrepancies are recorded in the final section, Resolved decisions. Those entries require resolution by the design owner and carry no implicit authorization to revise the approved decisions.
 
 The protocol uses the approved single-writer assumption for the sessions and archive directories. It supports a configured data directory on another filesystem. The service owns lifecycle admission. The archive store owns filesystem transitions and its existing exclusive operation queue. The SDK manager decoration owns the final synchronous append gate.
 
@@ -390,12 +390,22 @@ export interface SessionArchiveStoreOptions {
   onDiagnostic?: (diagnostic: SessionArchiveDiagnostic) => void;
 }
 
+export type SessionArchiveIndexState = "present" | "absent";
+
+/**
+ * Raised when the archive index could not be durably replaced.
+ * `observedIndexState` is the state re-read from disk after the failure. It is
+ * authoritative for pre-commit / post-commit classification; callers never infer
+ * commit status from which filesystem call threw.
+ */
 export class SessionArchiveRestoreRecordError extends Error {
   readonly originalPath: string;
   readonly archiveIndexPath: string;
+  readonly observedIndexState: SessionArchiveIndexState;
   constructor(
     originalPath: string,
     archiveIndexPath: string,
+    observedIndexState: SessionArchiveIndexState,
     cause: unknown
   );
 }
@@ -430,7 +440,15 @@ private reclaimRecordOrphan(
   record: ArchivedSessionRecord
 ): Promise<ArchiveOrphanReclaimOutcome>;
 private reportDiagnostic(diagnostic: SessionArchiveDiagnostic): void;
-private write(data: SessionArchiveFile): Promise<void>;
+/**
+ * Resolves only after the temp write, its fsync, the rename over the index, and the
+ * following directory fsync. On any failure it re-reads the index and throws
+ * SessionArchiveRestoreRecordError carrying `observedIndexState`.
+ */
+private write(
+  data: SessionArchiveFile,
+  context: { originalPath: string }
+): Promise<void>;
 
 async function copySessionFileToArchive(
   source: string,
@@ -891,13 +909,15 @@ Check values in the following order.
 | `name` | String with `trim().length > 0` | `candidate-invalid-name` |
 | `parentId` | `null`, or string with `length > 0` | `candidate-invalid-parent-id` |
 
-The precise date-time grammar for `isIso8601Timestamp` is the following regular expression, followed by finite `Date.parse(value)` and valid Gregorian calendar/time components. Check leap-year day bounds before accepting. Seconds range from 00 through 59. Hours range from 00 through 23 and minutes from 00 through 59. Offset hours/minutes have those same bounds. Fractional seconds are optional and may contain one through nine digits. Both UTC and numeric offsets are accepted.
-
-```ts
-/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$/u
-```
-
-The SDK's emitted `new Date().toISOString()` form is accepted. Date-only strings, locale dates, invalid dates normalized by `Date.parse`, non-string timestamps and non-finite parse results fail. Missing fields fail their field-specific rule. The ID rule uses non-empty string length as approved. The name rule alone applies trimming.
+`isIso8601Timestamp(value)` accepts exactly what the approved design says: a string that
+`Date.parse` resolves to a finite instant **and** that carries an explicit date and time
+component. The implementation is `typeof value === "string"` plus
+`Number.isFinite(Date.parse(value))` plus a light shape check requiring a `T` separator and a
+four-digit year. Calendar-normalised values are accepted, matching the design's wording; a
+value `Date.parse` normalises to a different day is a tolerated weakness of relying on the
+platform parser, not a documented acceptance rule. The SDK's emitted
+`new Date().toISOString()` form is accepted. Date-only strings, locale dates, non-string
+timestamps and non-finite parse results are rejected. Missing fields fail their field-specific rule. The ID rule uses non-empty string length as approved. The name rule alone applies trimming.
 
 The accepted JSON view is exactly the following shape, with all fields required.
 
@@ -965,7 +985,7 @@ Archive copying also uses exclusive temp publication. Preserve a colliding archi
 3. Open the temp with `"wx"`, write exactly `${JSON.stringify(data, null, 2)}\n` as UTF-8, call `sync()` and close.
 4. `rename(tempPath, filePath)` atomically replaces this store-owned index. This is the intentional replacement operation in the protocol.
 5. `syncSessionDirectory(dirname(filePath))` completes the index commit's durability boundary.
-6. On failure, clean only an exclusively created temp if it still exists. The caller preserves source copies. The post-rename synchronization ambiguity is explicitly recorded under Open questions.
+6. On failure, clean only an exclusively created temp if it still exists. The caller preserves source copies. The post-rename synchronization ambiguity is explicitly recorded under Resolved decisions.
 
 Preserve the existing archive JSON shape and parser. The publication protocol applies to all callers of this private `write`, including delete and legacy record-only restore.
 
@@ -1102,7 +1122,7 @@ Use `info` for a suppressed write and successful quarantine. Use `warn` where av
 | Post-commit archive removal failure | Archive record and copy retained, source may remain, mutation error, marker released, existing archived read-only behavior |
 | Reclaim failure | Path-bearing outcome/diagnostic, processing continues, startup proceeds |
 
-The index-directory sync failure after a successful index rename requires the explicit disposition described under Open questions. Tests must exercise that boundary and report the observed state without asserting the contradictory pre-rename guarantee.
+The index-directory sync failure after a successful index rename requires the explicit disposition described under Resolved decisions. Tests must exercise that boundary and report the observed state without asserting the contradictory pre-rename guarantee.
 
 ## 8. Test fixtures and harness contracts
 
@@ -1298,13 +1318,13 @@ Add these exact names.
 | `reuses a committed archive whose active source is already absent` | Existing record/copy survives and no new active file appears |
 | `syncs the archive index and directory before removing active files` | Index temp `wx`, sync, rename, directory sync precede active unlink |
 | `preserves active files when index write sync or rename fails before publication` | Old record snapshot, archive copy may exist, sources intact |
-| `preserves active files and archive copies when index directory sync fails` | No active unlink, observed index state and original sync error retained for Open questions |
+| `preserves active files and archive copies when index directory sync fails` | No active unlink, observed index state and original sync error retained for Resolved decisions |
 | `reports committed workspaces when active removal fails` | Record/copy retained, `SessionArchiveMutationError.changedCwds` exact |
 | `reclaims only indexed matching orphans and reports every other candidate` | Match quarantined, unrelated/unknown/legacy paths preserved, exact outcome inventory |
 | `continues orphan reclaim after an individual inspection or quarantine failure` | Later matching record still recovered, index and archives retained |
 | `serializes restore and reclaim with other archive mutations` | Deferred filesystem boundary proves store queue order and release on rejection |
 
-The three legacy record-shape tests are additions in this tree. Their assertion contract follows Revision 8's legacy behavior.
+The three legacy record-shape tests are additions in this tree. Their assertion contract follows Revision 9's legacy behavior.
 
 ### 9.4 `src/server/sessions/piSessionService.archiveRestoreRace.test.ts`
 
@@ -1598,9 +1618,10 @@ binding on the implementation and supersede any text above that contradicts them
 
 `@earendil-works/pi-coding-agent` 1.5.0 is installed while `package-lock.json` pins 1.5.2.
 Decision: the append-surface contract test **discovers** the surface from the manager
-instance at runtime (every own method whose name starts with `append`, plus
-`branchWithSummary`) rather than hardcoding a list, and records the observed SDK version in
-its evidence. The guarantee therefore must hold on both versions, and the acceptance report
+instance at runtime by walking the prototype chain and collecting every function-valued
+property whose name starts with `append`, plus `branchWithSummary`. It does not use own-property
+enumeration alone, because the installed SDK defines these methods on
+`SessionManager.prototype`. It records the observed SDK version in its evidence. The guarantee therefore must hold on both versions, and the acceptance report
 states the version that produced the evidence. No dependency files change in this work.
 
 ### OQ-2. SDK persistence background
