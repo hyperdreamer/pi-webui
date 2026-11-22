@@ -11,6 +11,28 @@ function sessionCwd(session: SessionLookup): string | undefined {
   return typeof session === "string" ? undefined : session.cwd;
 }
 
+export function sessionLinksPath(machineId: string, sessionId: string, cwd: string): string {
+  const params = new URLSearchParams({ cwd });
+  return `api/machines/${encodeURIComponent(machineId)}/sessions/${encodeURIComponent(sessionId)}/links?${params.toString()}`;
+}
+
+export function sessionLocatorPath(machineId: string, sessionId: string, cwd: string): string {
+  const params = new URLSearchParams({ cwd });
+  return `api/machines/${encodeURIComponent(machineId)}/sessions/${encodeURIComponent(sessionId)}/locator?${params.toString()}`;
+}
+
+export function sessionArtifactPath(
+  machineId: string,
+  sessionId: string,
+  path: string,
+  options?: { cwd: string; mode?: "read" | "probe"; maxBytes?: number },
+): string {
+  const params = new URLSearchParams({ cwd: options?.cwd ?? "", path });
+  if (options?.mode !== undefined) params.set("mode", options.mode);
+  if (options?.maxBytes !== undefined) params.set("maxBytes", String(options.maxBytes));
+  return `api/machines/${encodeURIComponent(machineId)}/session-artifacts/${encodeURIComponent(sessionId)}?${params.toString()}`;
+}
+
 export function machineGitDiffPath(machineId: string, projectId: string, workspaceId: string, options?: { path?: string; staged?: boolean }): string {
   const params = new URLSearchParams();
   if (options?.path !== undefined) params.set("path", options.path);

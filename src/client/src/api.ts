@@ -1,6 +1,8 @@
 export { activityApi, api, configApi, filesApi, gitApi, learnedSkillsApi, machinesApi, memoryApi, modelTiersApi, modelsConfigApi, piPackagePluginsApi, piPackagesApi, piWebUiApi, pluginsApi, projectsApi, recentProjectsApi, sessionsApi, skillsConfigApi, speechInputApi, terminalsApi, ttsApi, utilityModelsApi, workspacesApi } from "./api/clients";
 export { globalSessionEvents, realtimeEvents, sessionEvents, terminalSocket } from "./api/sockets";
 export { HttpRequestError } from "./api/http";
+export { parseKnownPiWebUiCapabilities } from "../../shared/capabilities";
+export type { SessionLinksResponse, SessionLocatorResponse } from "../../shared/apiTypes";
 export { ModelsConfigRequestError, modelsConfigErrorFromBody } from "./api/modelsConfigError";
 export type { ModelsConfigRequestErrorDetails } from "./api/modelsConfigError";
 export { workspaceTasksApi } from "./api/workspaceTasksApi";
