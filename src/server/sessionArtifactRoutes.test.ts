@@ -1,14 +1,15 @@
 import { createHash } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, open, rm, stat as fileStat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import Fastify, { type FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance, type FastifyReply } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { PiWebUiConfigService } from "./configRoutes.js";
 import { ProjectService } from "./projects/projectService.js";
 import { ProjectStore } from "./storage/projectStore.js";
 import { WorkspaceService } from "./workspaces/workspaceService.js";
 import type { PiWebUiConfigResponse, PiWebUiPathAccessConfig, SessionLocatorResponse } from "../shared/apiTypes.js";
+import { canonicalSessionLinkTarget } from "../shared/sessionLinks.js";
 import { registerSessionArtifactRoutes } from "./sessionArtifactRoutes.js";
 import {
   AbortedError,
@@ -46,6 +47,7 @@ beforeEach(async () => {
   await writeFile(join(externalRoot, "space file.txt"), Buffer.from("space", "utf8"));
   await writeFile(join(externalRoot, "a%20b.txt"), Buffer.from("encoded target", "utf8"));
   await writeFile(join(deniedRoot, "denied.txt"), Buffer.from("denied", "utf8"));
+  await writeFile(join(deniedRoot, "outside.txt"), Buffer.from("outside secret", "utf8"));
   await writeFile(join(workspaceRoot, "fullOutputPath"), Buffer.from("ordinary file-shaped link", "utf8"));
 });
 
@@ -84,10 +86,33 @@ describe("session artifact reader", () => {
     });
   });
 
+  it("rejects an opened handle whose identity changed outside the authorized target", async () => {
+    const swappedHandle = await open(join(deniedRoot, "outside.txt"), "r");
+
+    await expect(readWithInjectedOpen(workspaceRoot, "extensionless-graph", undefined, undefined, swappedHandle)).rejects.toThrow("denied");
+  });
+
+  it("trims an incomplete trailing UTF-8 sequence from a probe", async () => {
+    const maxBytes = 1_048_576;
+    const completeBytes = Buffer.alloc(maxBytes - 1, 0x61);
+    await writeFile(join(workspaceRoot, "straddled.txt"), Buffer.concat([completeBytes, Buffer.from("é", "utf8"), Buffer.from("tail", "utf8")]));
+
+    const response = await readSessionArtifactPrefix(workspaceRoot, "straddled.txt", undefined, maxBytes);
+
+    expect(response).toMatchObject({
+      content: "a".repeat(maxBytes - 1),
+      size: maxBytes - 1,
+      sha256: createHash("sha256").update(completeBytes).digest("hex"),
+      truncated: true,
+    });
+  });
+
   it("closes an opened handle when cancellation is observed after an asynchronous read", async () => {
     const aborted = new AbortController();
     const handleClose = vi.fn(() => Promise.resolve());
+    const fileStats = await fileStat(join(workspaceRoot, "extensionless-graph"));
     const handle: ArtifactReadHandle = {
+      stat: vi.fn(() => Promise.resolve(fileStats)),
       read: vi.fn(() => {
         aborted.abort();
         return Promise.resolve({ bytesRead: 1 });
@@ -127,6 +152,89 @@ describe("session artifact route", () => {
     expect(locator).toHaveBeenCalledOnce();
     expect(readExact).toHaveBeenCalledWith(workspaceRoot, "extensionless-graph", expect.objectContaining({ allowedPaths: [externalRoot] }), expect.any(AbortSignal));
     expect(response.statusCode).toBe(200);
+  });
+
+  it("canonicalizes local file targets before requesting the artifact route", async () => {
+    await writeFile(join(workspaceRoot, "a%20b.txt"), Buffer.from("encoded workspace target", "utf8"));
+    app = createRouteApp({ locator: vi.fn(() => Promise.resolve({ contractVersion: 1 as const, sessionId: "session-full", cwd: workspaceRoot })) });
+
+    const rawTargets = [
+      `file://localhost${workspaceRoot}/extensionless-graph`,
+      `${workspaceRoot}/extensionless-graph#section`,
+    ];
+    for (const rawTarget of rawTargets) {
+      const canonical = canonicalSessionLinkTarget(rawTarget);
+      if (canonical === undefined) throw new Error(`Expected a local target: ${rawTarget}`);
+      const response = await app.inject({
+        method: "GET",
+        url: `/api/session-artifacts/session-full?cwd=%2Funtrusted-hint&path=${encodeURIComponent(canonical.path.startsWith(`${workspaceRoot}/`) ? canonical.path.slice(workspaceRoot.length + 1) : canonical.path)}`,
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toMatchObject({ path: "extensionless-graph", content: "\ufeff" + utf8Graph, truncated: false });
+      expect(canonical.target).toBe(rawTarget);
+    }
+
+    const encodedTarget = `file://${workspaceRoot}/a%2520b.txt`;
+    const adapterPath = canonicalSessionLinkTarget(decodeURIComponent(encodedTarget))?.path;
+    expect(adapterPath).toBe(join(workspaceRoot, "a%20b.txt"));
+    const encodedRoutePath = adapterPath === undefined
+      ? ""
+      : adapterPath.startsWith(`${workspaceRoot}/`)
+        ? adapterPath.slice(workspaceRoot.length + 1)
+        : adapterPath;
+    const encodedResponse = await app.inject({
+      method: "GET",
+      url: `/api/session-artifacts/session-full?cwd=%2Funtrusted-hint&path=${encodeURIComponent(encodedRoutePath)}`,
+    });
+    expect(encodedResponse.statusCode).toBe(200);
+    expect(encodedResponse.json()).toMatchObject({ path: "a%20b.txt", content: "encoded workspace target" });
+  });
+
+  it("aborts an in-flight route read when the browser closes the reply", async () => {
+    const locatorResult = deferred<SessionLocatorResponse>();
+    const readStarted = deferred<undefined>();
+    let capturedReply: FastifyReply | undefined;
+    let daemonSignal: AbortSignal | undefined;
+    let readSignal: AbortSignal | undefined;
+    let sends = 0;
+    const handleClose = vi.fn(() => Promise.resolve());
+    const fileStats = await fileStat(join(workspaceRoot, "extensionless-graph"));
+    const handle: ArtifactReadHandle = {
+      stat: vi.fn(() => Promise.resolve(fileStats)),
+      read: vi.fn(() => new Promise<{ bytesRead: number }>((resolve) => {
+        readStarted.resolve(undefined);
+        const signal = readSignal;
+        if (signal?.aborted === true) {
+          resolve({ bytesRead: 0 });
+          return;
+        }
+        signal?.addEventListener("abort", () => { resolve({ bytesRead: 0 }); }, { once: true });
+      })),
+      close: handleClose,
+    };
+    const readExact = vi.fn(async (cwd: string, path: string, pathAccess: PiWebUiPathAccessConfig | undefined, signal?: AbortSignal) => {
+      readSignal = signal;
+      return readWithInjectedOpen(cwd, path, pathAccess, signal, handle);
+    });
+    app = createRouteApp({
+      locator: () => locatorResult.promise,
+      readExact,
+      onRequest: (reply) => { capturedReply = reply; },
+      onDaemonSignal: (signal) => { daemonSignal = signal; },
+      onSend: () => { sends += 1; },
+    });
+
+    const responsePromise = app.inject({ method: "GET", url: "/api/session-artifacts/session-full?cwd=%2Funtrusted-hint&path=extensionless-graph" }).catch(() => undefined);
+    await vi.waitFor(() => { expect(capturedReply).toBeDefined(); });
+    locatorResult.resolve({ contractVersion: 1, sessionId: "session-full", cwd: workspaceRoot });
+    await readStarted.promise;
+    capturedReply?.raw.emit("close");
+
+    await vi.waitFor(() => { expect(daemonSignal?.aborted).toBe(true); });
+    await vi.waitFor(() => { expect(handleClose).toHaveBeenCalledOnce(); });
+    await responsePromise;
+    expect(sends).toBe(0);
   });
 
   it("rejects a prefix or mismatched id before any file read", async () => {
@@ -216,24 +324,43 @@ interface RouteOptions {
   locator: () => Promise<SessionLocatorResponse>;
   readExact?: typeof readExactSessionArtifact;
   locatorStatus?: number;
+  onRequest?: (reply: FastifyReply) => void;
+  onDaemonSignal?: (signal: AbortSignal | undefined) => void;
+  onSend?: () => void;
 }
 
 function createRouteApp(options: RouteOptions): FastifyInstance {
   const projects = new ProjectService(new ProjectStore(join(tempRoot, "projects.json")));
   const workspaces = new WorkspaceService();
-  const daemon = createDaemon(options.locator, options.locatorStatus);
+  const daemon = createDaemon(options.locator, options.locatorStatus, options.onDaemonSignal);
   const instance = Fastify();
+  if (options.onRequest !== undefined) {
+    instance.addHook("onRequest", (_request, reply, done) => {
+      options.onRequest?.(reply);
+      done();
+    });
+  }
+  if (options.onSend !== undefined) {
+    instance.addHook("onSend", () => { options.onSend?.(); });
+  }
   registerSessionArtifactRoutes(instance, projects, workspaces, daemon, artifactConfig(), "/api", options.readExact === undefined ? {} : { readExact: options.readExact });
   return instance;
 }
 
-function createDaemon(locator: () => Promise<SessionLocatorResponse>, statusCode = 200): SessionProxyDaemon {
+function createDaemon(
+  locator: () => Promise<SessionLocatorResponse>,
+  statusCode = 200,
+  onSignal?: (signal: AbortSignal | undefined) => void,
+): SessionProxyDaemon {
   return {
-    request: vi.fn(async () => ({
-      statusCode,
-      headers: { "content-type": "application/json" },
-      body: statusCode === 200 ? JSON.stringify(await locator()) : JSON.stringify({ error: { code: "not-found", message: "The session was not found." } }),
-    })),
+    request: vi.fn(async (_method: string, _path: string, _body: unknown, signal?: AbortSignal) => {
+      onSignal?.(signal);
+      return {
+        statusCode,
+        headers: { "content-type": "application/json" },
+        body: statusCode === 200 ? JSON.stringify(await locator()) : JSON.stringify({ error: { code: "not-found", message: "The session was not found." } }),
+      };
+    }),
     connectWebSocket: () => { throw new Error("WebSocket is not used by artifact route tests"); },
   };
 }
@@ -256,6 +383,19 @@ function artifactConfig(): Pick<PiWebUiConfigService, "read"> {
     },
   } satisfies PiWebUiConfigResponse;
   return { read: vi.fn(() => Promise.resolve(response)) };
+}
+
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T | PromiseLike<T>) => void;
+}
+
+function deferred<T>(): Deferred<T> {
+  let resolve!: (value: T | PromiseLike<T>) => void;
+  const promise = new Promise<T>((promiseResolve) => {
+    resolve = promiseResolve;
+  });
+  return { promise, resolve };
 }
 
 async function expectArtifact(query: string, statusCode: number, error: { code: string; message: string }): Promise<void> {

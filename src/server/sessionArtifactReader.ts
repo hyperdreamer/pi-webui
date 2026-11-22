@@ -1,6 +1,7 @@
+import { constants, type Stats } from "node:fs";
 import { createHash } from "node:crypto";
-import { open, stat } from "node:fs/promises";
-import { extname } from "node:path";
+import { open, realpath, stat } from "node:fs/promises";
+import { extname, isAbsolute, relative, sep } from "node:path";
 import type { PiWebUiPathAccessConfig } from "../shared/apiTypes.js";
 import { PathAccessRootError, PathAccessTargetNotFoundError, resolveWorkspacePathAccessTarget } from "./workspaces/pathAccessPolicy.js";
 
@@ -47,6 +48,8 @@ export interface SessionArtifactErrorResponse {
 }
 
 export interface ArtifactReadHandle {
+  readonly fd?: number;
+  stat(): Promise<Pick<Stats, "dev" | "ino" | "size" | "mtime" | "isFile">>;
   read(buffer: Buffer, offset: number, length: number, position: number): Promise<{ bytesRead: number }>;
   close(): Promise<void>;
 }
@@ -106,7 +109,7 @@ async function readSessionArtifact(
   pathAccess: PiWebUiPathAccessConfig | undefined,
   maxBytes: number | undefined,
   signal: AbortSignal | undefined,
-  openFile: (target: string) => Promise<ArtifactReadHandle> = (target) => open(target, "r"),
+  openFile: (target: string, flags: number) => Promise<ArtifactReadHandle> = (target, flags) => open(target, flags),
 ): Promise<SessionArtifactResponse> {
   if (path.includes("\u0000")) throw new SessionArtifactReadError("malformed", MALFORMED_MESSAGE);
   throwIfArtifactReadAborted(signal);
@@ -124,20 +127,28 @@ async function readSessionArtifact(
 
   const byteLength = maxBytes === undefined ? fileStats.size : Math.min(fileStats.size, maxBytes);
   throwIfArtifactReadAborted(signal);
-  const handle = await openFile(resolved.target);
+  const handle = await openFile(resolved.target, process.platform === "win32" ? constants.O_RDONLY : constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
     throwIfArtifactReadAborted(signal);
+    const openedStats = await handle.stat();
+    throwIfArtifactReadAborted(signal);
+    if (!openedStats.isFile() || !sameFileIdentity(fileStats, openedStats)) {
+      throw new SessionArtifactReadError("denied", DENIED_MESSAGE);
+    }
+    await verifyOpenedDescriptor(resolved.root, handle, signal);
     const bytes = await readFileBytes(handle, byteLength, signal);
     throwIfArtifactReadAborted(signal);
     if (bytes.includes(0)) throw new SessionArtifactReadError("unsupported", UNSUPPORTED_MESSAGE);
-    const content = decodeText(bytes);
+    const acceptedBytes = maxBytes !== undefined && fileStats.size > maxBytes ? trimIncompleteUtf8Suffix(bytes) : bytes;
     throwIfArtifactReadAborted(signal);
-    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const content = decodeText(acceptedBytes);
+    throwIfArtifactReadAborted(signal);
+    const sha256 = createHash("sha256").update(acceptedBytes).digest("hex");
     throwIfArtifactReadAborted(signal);
     return {
       path: resolved.displayPath,
       content,
-      size: bytes.byteLength,
+      size: acceptedBytes.byteLength,
       modifiedAt: fileStats.mtime.toISOString(),
       sha256,
       mediaType: mediaTypeForPath(resolved.displayPath),
@@ -159,6 +170,49 @@ async function resolveArtifactTarget(
     if (error instanceof PathAccessRootError || error instanceof PathAccessTargetNotFoundError) throw error;
     throw new SessionArtifactReadError("denied", DENIED_MESSAGE);
   }
+}
+
+async function verifyOpenedDescriptor(root: string, handle: ArtifactReadHandle, signal: AbortSignal | undefined): Promise<void> {
+  if (process.platform !== "linux" || handle.fd === undefined) return;
+  let openedPath: string;
+  try {
+    openedPath = await realpath(`/proc/self/fd/${String(handle.fd)}`);
+  } catch {
+    throw new SessionArtifactReadError("denied", DENIED_MESSAGE);
+  }
+  throwIfArtifactReadAborted(signal);
+  const relativePath = relative(root, openedPath);
+  if (relativePath === ".." || relativePath.startsWith(`..${sep}`) || isAbsolute(relativePath)) {
+    throw new SessionArtifactReadError("denied", DENIED_MESSAGE);
+  }
+}
+
+function sameFileIdentity(before: Pick<Stats, "dev" | "ino">, after: Pick<Stats, "dev" | "ino">): boolean {
+  const values = [before.dev, before.ino, after.dev, after.ino];
+  return values.every((value) => Number.isSafeInteger(value) && value >= 0)
+    && before.ino > 0
+    && before.dev === after.dev
+    && before.ino === after.ino;
+}
+
+function trimIncompleteUtf8Suffix(bytes: Buffer): Buffer {
+  let sequenceStart = bytes.length - 1;
+  while (sequenceStart >= 0 && isUtf8ContinuationByte(bytes[sequenceStart] ?? 0)) sequenceStart -= 1;
+  if (sequenceStart < 0) return bytes;
+  const expectedLength = utf8SequenceLength(bytes[sequenceStart] ?? 0);
+  if (expectedLength === undefined || expectedLength <= bytes.length - sequenceStart) return bytes;
+  return bytes.subarray(0, sequenceStart);
+}
+
+function isUtf8ContinuationByte(byte: number): boolean {
+  return byte >= 0x80 && byte <= 0xbf;
+}
+
+function utf8SequenceLength(byte: number): number | undefined {
+  if (byte >= 0xc2 && byte <= 0xdf) return 2;
+  if (byte >= 0xe0 && byte <= 0xef) return 3;
+  if (byte >= 0xf0 && byte <= 0xf4) return 4;
+  return undefined;
 }
 
 function decodeText(bytes: Buffer): string {
