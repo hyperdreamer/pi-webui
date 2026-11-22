@@ -417,7 +417,9 @@ describe("PiSessionService lifecycle, listing, and reload", () => {
     const createStarted = deferred();
     const runtimeResult = deferred<PiSessionRuntime>();
     const fake = fakeRuntime(sessionId);
-    const service = new PiSessionService(new CapturingSessionEventHub(), {
+    const hub = new CapturingSessionEventHub();
+    const subscribe = vi.spyOn(fake.session, "subscribe");
+    const service = new PiSessionService(hub, {
       agentDir: TEST_AGENT_DIR,
       modelRuntime: testModelRuntime,
       archiveStore: emptyArchiveStore(),
@@ -429,7 +431,7 @@ describe("PiSessionService lifecycle, listing, and reload", () => {
       heartbeatIntervalMs: 60_000,
     });
 
-    const statusPromise = service.status(sessionRef(sessionId));
+    const opening = Promise.allSettled([service.status(sessionRef(sessionId))]);
     await createStarted.promise;
     let disposeSettled = false;
     const disposePromise = service.dispose().then(() => { disposeSettled = true; });
@@ -437,10 +439,14 @@ describe("PiSessionService lifecycle, listing, and reload", () => {
     const settledWhileOpening = disposeSettled;
     runtimeResult.resolve(fake.runtime);
 
-    await expect(statusPromise).resolves.toMatchObject({ sessionId });
+    expect(await opening).toMatchObject([
+      { status: "rejected", reason: { message: "Session runtime is retired. Open the session again to continue." } },
+    ]);
     await disposePromise;
 
     expect(settledWhileOpening).toBe(false);
+    expect(subscribe).not.toHaveBeenCalled();
+    expect(hub.globalEvents.some((event) => event.type === "status.update")).toBe(false);
     expect(service.activeCount()).toBe(0);
     expect(fake.calls.abort).toBe(1);
     expect(fake.calls.dispose).toBe(1);

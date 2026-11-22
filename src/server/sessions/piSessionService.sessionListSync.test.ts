@@ -65,22 +65,29 @@ describe("session list synchronization across the SDK persistence boundary", () 
     expect(await f.service.list(f.root)).toEqual([]);
   });
 
-  it("notifies after final teardown writes so the next catalog read sees durable history", async () => {
+  it("notifies after suppressing a teardown append to a retired memory-only session", async () => {
     const f = await fixture();
     const created = await f.service.start(f.root);
+    let teardownFinished = false;
     const filePresentAtInvalidation: boolean[] = [];
+    const teardownFinishedAtInvalidation: boolean[] = [];
     const publish = f.hub.publishGlobal.bind(f.hub);
     vi.spyOn(f.hub, "publishGlobal").mockImplementation((event) => {
       publish(event);
-      if (event.type === "sessions.changed") filePresentAtInvalidation.push(existsSync(created.path));
+      if (event.type === "sessions.changed") {
+        filePresentAtInvalidation.push(existsSync(created.path));
+        teardownFinishedAtInvalidation.push(teardownFinished);
+      }
     });
     vi.spyOn(f.runtime, "dispose").mockImplementationOnce(() => {
       f.manager.appendMessage({ role: "user", content: "final durable write", timestamp: Date.now() });
+      teardownFinished = true;
       return Promise.resolve();
     });
     await f.service.stop({ id: created.id, cwd: f.root });
-    expect(filePresentAtInvalidation).toEqual([true]);
-    expect((await f.service.list(f.root)).map((session) => session.id)).toEqual([created.id]);
+    expect(filePresentAtInvalidation).toEqual([false]);
+    expect(teardownFinishedAtInvalidation).toEqual([true]);
+    expect(await f.service.list(f.root)).toEqual([]);
   });
 
   it("does not invalidate history when stopping a runtime whose file has become durable", async () => {

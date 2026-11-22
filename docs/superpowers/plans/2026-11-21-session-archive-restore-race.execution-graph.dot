@@ -1,0 +1,23 @@
+digraph session_archive_restore_race {
+  rankdir=TB;
+  node [shape=box, style=rounded];
+  T1 [label="Task 1: Guard the installed SDK append boundary\ntier: advanced"];
+  T2 [label="Task 2: Add descriptor-bound snapshots and exclusive file publication\ntier: advanced"];
+  T3 [label="Task 3: Inspect and quarantine historical metadata orphans\ntier: capable"];
+  T4 [label="Task 4: Make archive and restore durable and conservative\ntier: capable"];
+  T5 [label="Task 5: Inject guarded command naming\ntier: standard"];
+  T6 [label="Task 6: Retire session objects and guard lifecycle writes\ntier: capable"];
+  T7 [label="Task 7: Serialize archive admission, pending opens and recovery sweeps\ntier: capable"];
+  T8 [label="Task 8: Reclaim orphans before runtime startup and verify listing\ntier: advanced"];
+  T9 [label="Task 9: Add the patch Changeset and complete acceptance\ntier: fast"];
+  T1 -> T2;
+  T2 -> T3;
+  T3 -> T4;
+  T4 -> T5;
+  T5 -> T6;
+  T6 -> T7;
+  T7 -> T8;
+  T8 -> T9;
+  client [shape=note, label="acceptance client: npx vitest run"];
+  T9 -> client [style=dashed];
+}
