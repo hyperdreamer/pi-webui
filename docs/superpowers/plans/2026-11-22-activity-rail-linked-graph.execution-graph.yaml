@@ -1,0 +1,257 @@
+source_plan:
+  path: docs/superpowers/plans/2026-11-22-activity-rail-linked-graph.md
+  sha256: afb06d9181a4bfa98666e2dfc21744b482d51503f737fcb7463addd13ba79d69
+  commit_oid: 64d0c11d8c420a6c2046afd205e90d8ec9825f8a
+  validated_at: '2026-11-22T12:18:39.635Z'
+  parsed_tasks:
+  - 1
+  - 2
+  - 3
+  - 4
+  - 5
+  - 6
+  - 7
+schema_version: 1
+design:
+  path: docs/superpowers/specs/2026-11-22-activity-rail-linked-graph-design.md
+  sha256: d7c3bf3305a4b22f785ae504be9745ab5112a770ac8dc5e859c1d101486ee80e
+  commit_oid: 96bc1b46df7bf5aaf467ad38074462c5572569ba
+specification:
+  path: docs/superpowers/specs/2026-11-22-activity-rail-linked-graph-spec.md
+  sha256: 7849e06b201e7bacae288165801b00b3f23e8021866e8879c7d13453fbe04308
+  commit_oid: 64d0c11d8c420a6c2046afd205e90d8ec9825f8a
+tasks:
+  - id: T-001
+    plan_task: 1
+    lane: main
+    sequence: 1
+    title: "Plugin capability and shared session-link recognition"
+    implementer_tier: advanced
+    depends_on: []
+    owns:
+      - "src/**"
+      - "pi-webui-plugins/session-graph/**"
+      - "docs/**"
+      - ".changeset/**"
+    exclusive_resources: []
+    produces:
+      - id: recognition
+        signature: "extractSessionLinks(text: string): RawLinkMatch[]; projectVisibleParts(raw: unknown): readonly VisiblePart[]; projectVisibleText(raw: unknown): string; projectLiveVisibleParts(event: unknown, state: SessionLinkLiveAccumulator): readonly VisiblePart[]; projectLiveEvent(event: unknown, state: SessionLinkLiveAccumulator): LiveProjection | undefined; canonicalSessionLinkTarget(raw: string): CanonicalSessionLinkTarget;"
+        sha256: 60ef2081494f6e89b764533012f0d9a8bd252fa8721bfd1ce1c5490288848e0a
+    consumes:
+      []
+    interfaces:
+      produces:
+        - id: recognition
+          signature: "extractSessionLinks(text: string): RawLinkMatch[]; projectVisibleParts(raw: unknown): readonly VisiblePart[]; projectVisibleText(raw: unknown): string; projectLiveVisibleParts(event: unknown, state: SessionLinkLiveAccumulator): readonly VisiblePart[]; projectLiveEvent(event: unknown, state: SessionLinkLiveAccumulator): LiveProjection | undefined; canonicalSessionLinkTarget(raw: string): CanonicalSessionLinkTarget;"
+          sha256: 60ef2081494f6e89b764533012f0d9a8bd252fa8721bfd1ce1c5490288848e0a
+      consumes:
+        []
+    validation:
+      - argv: ["npm", "run", "typecheck"]
+        cwd: lane
+        timeout_seconds: 900
+  - id: T-002
+    plan_task: 2
+    lane: main
+    sequence: 2
+    title: "Daemon link index and session locator"
+    implementer_tier: advanced
+    depends_on: [T-001]
+    owns:
+      - "src/**"
+      - "pi-webui-plugins/session-graph/**"
+      - "docs/**"
+      - ".changeset/**"
+    exclusive_resources: []
+    produces:
+      - id: wire
+        signature: "SessionLinksResponse; SessionLinkRecord; SessionLinkSource; SessionLinkOrdinal; GET /sessions/:sessionId/links; GET /sessions/:sessionId/locator; SessionRouteService.sessionLinks; SessionRouteService.sessionLocator;"
+        sha256: 1466463416d815547dfc908b11b3ebcab209f53de049beae85d5e556243c0d12
+    consumes:
+      - producer_task: T-001
+        interface_id: wire
+        sha256: 1466463416d815547dfc908b11b3ebcab209f53de049beae85d5e556243c0d12
+    interfaces:
+      produces:
+        - id: wire
+          signature: "SessionLinksResponse; SessionLinkRecord; SessionLinkSource; SessionLinkOrdinal; GET /sessions/:sessionId/links; GET /sessions/:sessionId/locator; SessionRouteService.sessionLinks; SessionRouteService.sessionLocator;"
+          sha256: 1466463416d815547dfc908b11b3ebcab209f53de049beae85d5e556243c0d12
+      consumes:
+        - producer_task: T-001
+          interface_id: wire
+          sha256: 1466463416d815547dfc908b11b3ebcab209f53de049beae85d5e556243c0d12
+    validation:
+      - argv: ["npm", "run", "typecheck"]
+        cwd: lane
+        timeout_seconds: 900
+  - id: T-003
+    plan_task: 3
+    lane: main
+    sequence: 3
+    title: "Authorized linked-artifact route"
+    implementer_tier: advanced
+    depends_on: [T-002]
+    owns:
+      - "src/**"
+      - "pi-webui-plugins/session-graph/**"
+      - "docs/**"
+      - ".changeset/**"
+    exclusive_resources: []
+    produces:
+      - id: artifact
+        signature: "GET /session-artifacts/:sessionId?cwd=&path=&mode=&maxBytes=; readExactSessionArtifact; readSessionArtifactPrefix; sessionArtifactPath; parseSessionArtifactResponse;"
+        sha256: 53407bf122af5c7f9ef36a9c200ab69f681ca0785966cb2f0388d0c82af718a4
+    consumes:
+      - producer_task: T-002
+        interface_id: artifact
+        sha256: 53407bf122af5c7f9ef36a9c200ab69f681ca0785966cb2f0388d0c82af718a4
+    interfaces:
+      produces:
+        - id: artifact
+          signature: "GET /session-artifacts/:sessionId?cwd=&path=&mode=&maxBytes=; readExactSessionArtifact; readSessionArtifactPrefix; sessionArtifactPath; parseSessionArtifactResponse;"
+          sha256: 53407bf122af5c7f9ef36a9c200ab69f681ca0785966cb2f0388d0c82af718a4
+      consumes:
+        - producer_task: T-002
+          interface_id: artifact
+          sha256: 53407bf122af5c7f9ef36a9c200ab69f681ca0785966cb2f0388d0c82af718a4
+    validation:
+      - argv: ["npm", "run", "typecheck"]
+        cwd: lane
+        timeout_seconds: 900
+  - id: T-004
+    plan_task: 4
+    lane: main
+    sequence: 4
+    title: "Application-relative artifact paths and parser"
+    implementer_tier: advanced
+    depends_on: [T-003]
+    owns:
+      - "src/**"
+      - "pi-webui-plugins/session-graph/**"
+      - "docs/**"
+      - ".changeset/**"
+    exclusive_resources: []
+    produces:
+      - id: artifact
+        signature: "GET /session-artifacts/:sessionId?cwd=&path=&mode=&maxBytes=; readExactSessionArtifact; readSessionArtifactPrefix; sessionArtifactPath; parseSessionArtifactResponse;"
+        sha256: 53407bf122af5c7f9ef36a9c200ab69f681ca0785966cb2f0388d0c82af718a4
+    consumes:
+      - producer_task: T-003
+        interface_id: artifact
+        sha256: 53407bf122af5c7f9ef36a9c200ab69f681ca0785966cb2f0388d0c82af718a4
+    interfaces:
+      produces:
+        - id: artifact
+          signature: "GET /session-artifacts/:sessionId?cwd=&path=&mode=&maxBytes=; readExactSessionArtifact; readSessionArtifactPrefix; sessionArtifactPath; parseSessionArtifactResponse;"
+          sha256: 53407bf122af5c7f9ef36a9c200ab69f681ca0785966cb2f0388d0c82af718a4
+      consumes:
+        - producer_task: T-003
+          interface_id: artifact
+          sha256: 53407bf122af5c7f9ef36a9c200ab69f681ca0785966cb2f0388d0c82af718a4
+    validation:
+      - argv: ["npm", "run", "typecheck"]
+        cwd: lane
+        timeout_seconds: 900
+  - id: T-005
+    plan_task: 5
+    lane: main
+    sequence: 5
+    title: "Session link controller and host wiring"
+    implementer_tier: capable
+    depends_on: [T-004]
+    owns:
+      - "src/**"
+      - "pi-webui-plugins/session-graph/**"
+      - "docs/**"
+      - ".changeset/**"
+    exclusive_resources: []
+    produces:
+      - id: service
+        signature: "PluginSessionLinks { snapshot(); subscribe(listener); refresh(); probe(link, options); read(link, options) }; SessionLinksController; SelectedSessionObserver;"
+        sha256: 190ee033336d5658a2958e18632352b7a7c695ab305ac1d0b0d40732ff03c98b
+    consumes:
+      - producer_task: T-004
+        interface_id: service
+        sha256: 190ee033336d5658a2958e18632352b7a7c695ab305ac1d0b0d40732ff03c98b
+    interfaces:
+      produces:
+        - id: service
+          signature: "PluginSessionLinks { snapshot(); subscribe(listener); refresh(); probe(link, options); read(link, options) }; SessionLinksController; SelectedSessionObserver;"
+          sha256: 190ee033336d5658a2958e18632352b7a7c695ab305ac1d0b0d40732ff03c98b
+      consumes:
+        - producer_task: T-004
+          interface_id: service
+          sha256: 190ee033336d5658a2958e18632352b7a7c695ab305ac1d0b0d40732ff03c98b
+    validation:
+      - argv: ["npm", "run", "typecheck"]
+        cwd: lane
+        timeout_seconds: 900
+  - id: T-006
+    plan_task: 6
+    lane: main
+    sequence: 6
+    title: "Bundled session-graph Activity Rail activity"
+    implementer_tier: advanced
+    depends_on: [T-005]
+    owns:
+      - "src/**"
+      - "pi-webui-plugins/session-graph/**"
+      - "docs/**"
+      - ".changeset/**"
+    exclusive_resources: []
+    produces:
+      - id: plugin
+        signature: "pi-webui-plugins/session-graph/pi-webui-plugin.ts: activity session.graph; resolveLatestGraph(snapshot, probe, read): Promise<GraphResolution>;"
+        sha256: aee1187a6f2cbece34e904dca5be6901fdc498e76c8d1a3387fc1509017a12a5
+    consumes:
+      - producer_task: T-005
+        interface_id: plugin
+        sha256: aee1187a6f2cbece34e904dca5be6901fdc498e76c8d1a3387fc1509017a12a5
+    interfaces:
+      produces:
+        - id: plugin
+          signature: "pi-webui-plugins/session-graph/pi-webui-plugin.ts: activity session.graph; resolveLatestGraph(snapshot, probe, read): Promise<GraphResolution>;"
+          sha256: aee1187a6f2cbece34e904dca5be6901fdc498e76c8d1a3387fc1509017a12a5
+      consumes:
+        - producer_task: T-005
+          interface_id: plugin
+          sha256: aee1187a6f2cbece34e904dca5be6901fdc498e76c8d1a3387fc1509017a12a5
+    validation:
+      - argv: ["npm", "run", "typecheck"]
+        cwd: lane
+        timeout_seconds: 900
+  - id: T-007
+    plan_task: 7
+    lane: main
+    sequence: 7
+    title: "Plugin and user documentation"
+    implementer_tier: standard
+    depends_on: [T-006]
+    owns:
+      - "src/**"
+      - "pi-webui-plugins/session-graph/**"
+      - "docs/**"
+      - ".changeset/**"
+    exclusive_resources: []
+    produces:
+      - id: docs
+        signature: "docs/plugins.md sessionLinks sections; docs/navigation-panel.md Progress graph; built-in plugin list session-graph."
+        sha256: b5160039bf5591946c219c9cfde47929a6561311cc46fbbb979ff15331e12572
+    consumes:
+      - producer_task: T-006
+        interface_id: docs
+        sha256: b5160039bf5591946c219c9cfde47929a6561311cc46fbbb979ff15331e12572
+    interfaces:
+      produces:
+        - id: docs
+          signature: "docs/plugins.md sessionLinks sections; docs/navigation-panel.md Progress graph; built-in plugin list session-graph."
+          sha256: b5160039bf5591946c219c9cfde47929a6561311cc46fbbb979ff15331e12572
+      consumes:
+        - producer_task: T-006
+          interface_id: docs
+          sha256: b5160039bf5591946c219c9cfde47929a6561311cc46fbbb979ff15331e12572
+    validation:
+      - argv: ["npm", "run", "typecheck"]
+        cwd: lane
+        timeout_seconds: 900
