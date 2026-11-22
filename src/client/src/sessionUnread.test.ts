@@ -1,8 +1,148 @@
 import { describe, expect, it, vi } from "vitest";
+import { SESSION_UNREAD_LIMIT } from "../../shared/apiTypes";
 import type { SessionRef, SessionUnreadCatalogSnapshot, SessionUnreadEvent, SessionUnreadSummary } from "../../shared/apiTypes";
 import { SessionUnreadController, type SessionUnreadApi } from "./sessionUnread";
 
 describe("SessionUnreadController", () => {
+  it("snapshot_accepted_fires_for_http_sources_only", async () => {
+    const item = summary("session-1", 1);
+    const api = fakeApi({
+      unreadCatalog: vi.fn().mockResolvedValue(snapshot("catalog-a", 1, [item])),
+      acknowledgeUnread: vi.fn().mockResolvedValue(snapshot("catalog-a", 2, [])),
+    });
+    const controller = new SessionUnreadController({ api });
+    const listener = vi.fn();
+    controller.onSnapshotAccepted(listener);
+    controller.setCapability("local", "supported");
+    controller.applyEvent("local", unreadEvent("catalog-a", 1, item));
+    expect(listener).not.toHaveBeenCalled();
+
+    await controller.refresh("local");
+    await controller.acknowledge("local", ref("session-1"));
+
+    expect(listener.mock.calls).toEqual([
+      [{ machineId: "local", catalogId: "catalog-a", catalogRevision: 1 }],
+      [{ machineId: "local", catalogId: "catalog-a", catalogRevision: 2 }],
+    ]);
+  });
+
+  it("snapshot_accepted_fires_without_projection_change", async () => {
+    const response = deferred<SessionUnreadCatalogSnapshot>();
+    const unreadCatalog = vi.fn(() => response.promise);
+    const controller = new SessionUnreadController({ api: fakeApi({ unreadCatalog }) });
+    const listener = vi.fn();
+    controller.onSnapshotAccepted(listener);
+    controller.setCapability("local", "supported");
+    controller.applyEvent("local", unreadEvent("catalog-a", 1, summary("session-1", 1)));
+    controller.applyEvent("local", unreadEvent("catalog-a", 2, summary("session-2", 2)));
+
+    const refreshing = controller.refresh("local");
+    response.resolve(snapshot("catalog-a", 1, [summary("session-1", 1)]));
+    await refreshing;
+
+    expect(listener.mock.calls).toEqual([
+      [{ machineId: "local", catalogId: "catalog-a", catalogRevision: 1 }],
+    ]);
+    expect(controller.projection("local")).toEqual({
+      status: "fresh",
+      catalogId: "catalog-a",
+      catalogRevision: 2,
+      sessions: [summary("session-2", 2), summary("session-1", 1)],
+    });
+  });
+
+  it("snapshot_accepted_ignores_rejected_and_invalidated_responses", async () => {
+    const listener = vi.fn();
+    const controllerFor = (response: ReturnType<typeof deferred<SessionUnreadCatalogSnapshot>>) => {
+      const unreadCatalog = vi.fn()
+        .mockImplementationOnce(() => response.promise)
+        .mockRejectedValue(new Error("unexpected trailing refresh"));
+      const controller = new SessionUnreadController({ api: fakeApi({ unreadCatalog }) });
+      controller.onSnapshotAccepted(listener);
+      controller.setCapability("local", "supported");
+      return controller;
+    };
+
+    const ambiguousResponse = deferred<SessionUnreadCatalogSnapshot>();
+    const ambiguousController = controllerFor(ambiguousResponse);
+    ambiguousController.applyEvent("local", unreadEvent("catalog-a", 1, summary("session-a", 1)));
+    const ambiguousRefresh = ambiguousController.refresh("local");
+    ambiguousController.applyEvent("local", unreadEvent("catalog-b", 1, summary("session-b", 1)));
+    ambiguousResponse.resolve(snapshot("catalog-a", 1, [summary("session-a", 1)]));
+    await ambiguousRefresh;
+
+    const overflowResponse = deferred<SessionUnreadCatalogSnapshot>();
+    const overflowController = controllerFor(overflowResponse);
+    const overflowRefresh = overflowController.refresh("local");
+    for (let revision = 1; revision <= SESSION_UNREAD_LIMIT + 2; revision += 1) {
+      overflowController.applyEvent(
+        "local",
+        unreadEvent("catalog-a", revision, summary(`session-${String(revision)}`, revision)),
+      );
+    }
+    overflowResponse.resolve(snapshot("catalog-a", 1, []));
+    await overflowRefresh;
+
+    const mixedCatalogResponse = deferred<SessionUnreadCatalogSnapshot>();
+    const mixedCatalogController = controllerFor(mixedCatalogResponse);
+    const mixedCatalogRefresh = mixedCatalogController.refresh("local");
+    mixedCatalogController.applyEvent("local", unreadEvent("catalog-a", 1, summary("session-a", 1)));
+    mixedCatalogController.applyEvent("local", unreadEvent("catalog-b", 1, summary("session-b", 1)));
+    mixedCatalogResponse.resolve(snapshot("catalog-a", 1, [summary("session-a", 1)]));
+    await mixedCatalogRefresh;
+
+    const removedResponse = deferred<SessionUnreadCatalogSnapshot>();
+    const removedController = controllerFor(removedResponse);
+    const removedRefresh = removedController.refresh("local");
+    removedController.retainMachines(new Set());
+    removedResponse.resolve(snapshot("catalog-a", 1, [summary("session-a", 1)]));
+    await removedRefresh;
+
+    const unsupportedResponse = deferred<SessionUnreadCatalogSnapshot>();
+    const unsupportedController = controllerFor(unsupportedResponse);
+    const unsupportedRefresh = unsupportedController.refresh("local");
+    unsupportedController.setCapability("local", "unsupported");
+    unsupportedResponse.resolve(snapshot("catalog-a", 1, [summary("session-a", 1)]));
+    await unsupportedRefresh;
+
+    expect(listener).not.toHaveBeenCalled();
+  });
+
+  it("snapshot_listener_unsubscribe_and_error_are_contained", async () => {
+    const item = summary("session-1", 1);
+    const controller = new SessionUnreadController({
+      api: fakeApi({ unreadCatalog: vi.fn().mockResolvedValue(snapshot("catalog-a", 1, [item])) }),
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const throwingListener = vi.fn(() => {
+      throw new Error("listener failed");
+    });
+    const healthyListener = vi.fn();
+    const unsubscribedListener = vi.fn();
+    controller.onSnapshotAccepted(throwingListener);
+    controller.onSnapshotAccepted(healthyListener);
+    const unsubscribe = controller.onSnapshotAccepted(unsubscribedListener);
+    unsubscribe();
+    unsubscribe();
+    controller.setCapability("local", "supported");
+
+    try {
+      await controller.refresh("local");
+
+      expect(healthyListener).toHaveBeenCalledOnce();
+      expect(unsubscribedListener).not.toHaveBeenCalled();
+      expect(warn).toHaveBeenCalledOnce();
+      expect(controller.projection("local")).toEqual({
+        status: "fresh",
+        catalogId: "catalog-a",
+        catalogRevision: 1,
+        sessions: [item],
+      });
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it("restores the durable server snapshot for a new browser controller", async () => {
     const api = fakeApi({ snapshots: [snapshot("catalog-a", 2, [summary("session-2", 2), summary("session-1", 1)])] });
     const controller = new SessionUnreadController({ api });

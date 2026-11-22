@@ -103,6 +103,7 @@
             <a href="#laptop-or-server">Laptop or server?</a>
             <a href="#plugins">Can I use local plugins?</a>
             <a href="#sessions-stop">Sessions stop unexpectedly</a>
+            <a href="#browser-notifications">Browser notifications</a>
             <a href="#edit-from-here-attachments">Do Edit from here actions restore attachments?</a>
             <a href="#lightweight-model-session">Session started on the lightweight model</a>
             <a href="#speech-input">Dictation is unavailable, or speech input fails</a>
@@ -330,6 +331,41 @@
                 <pre id="session-logs"><code><span class="prompt">$</span> pi-webui status
 <span class="prompt">$</span> pi-webui logs</code></pre>
               </div>
+            </article>
+
+            <article id="browser-notifications" class="faq-item">
+              <h2>Browser notifications</h2>
+              <p>
+                Enable browser notifications through <strong>Settings → Notifications → Enable browser notifications</strong>.
+                The preference belongs to this browser profile and origin and applies across connected machines and projects.
+              </p>
+              <p>
+                Browser permission is requested only when you enable the feature. If the browser or operating system blocks
+                notifications, allow notifications in this site's browser permissions and check the operating system's
+                notification controls before enabling it again. A secure context is required. Browsers report localhost and
+                loopback exemptions for local HTTP use.
+              </p>
+              <p>
+                Live alerts require an open, connected PI WEBUI page. Closed, suspended, disconnected, and offline pages
+                cannot receive live completions. Reloading or reconnecting does not reconstruct alerts for completions that
+                arrived while no page could receive them.
+              </p>
+              <p>
+                Alerts say <strong>Session is idle</strong> and contain the session name and project name. Clicking an alert
+                focuses the owning PI WEBUI window and navigates to the session. Becoming idle carries no outcome verdict.
+              </p>
+              <p>
+                Browser notifications are separate from the session notification inbox shown in chat.
+              </p>
+              <p>
+                IndexedDB availability and quota are required for cross-window duplicate prevention. If browser storage is
+                unavailable or full, delivery is disabled until the condition is resolved. If BroadcastChannel is unavailable,
+                duplicate prevention still applies, but cross-window viewer suppression is limited.
+              </p>
+              <p>
+                This preference is stored by the browser for the current origin. It is not a PI WEBUI configuration key,
+                environment variable, API setting, or data-directory state file.
+              </p>
             </article>
 
             <article id="edit-from-here-attachments" class="faq-item">
