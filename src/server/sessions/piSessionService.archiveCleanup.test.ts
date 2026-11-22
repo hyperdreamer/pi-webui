@@ -1,8 +1,13 @@
-import { resolve } from "node:path";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { DefaultResourceLoader, SessionManager, createAgentSessionFromServices } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 import { PiSessionService } from "./piSessionService.js";
 import { SessionNotificationStore } from "./sessionNotificationStore.js";
-import { CapturingSessionEventHub, fakeRuntime, fakeSessionManager, runtimeCreator, sessionGateway, sessionRecord, sessionRef, testModelRuntime } from "./piSessionService.testSupport.js";
+import { createPiSessionManagerGateway } from "./piSessionManagerGateway.js";
+import { SessionArchiveStore } from "./sessionArchiveStore.js";
+import { CapturingSessionEventHub, fakeAgentSessionServices, fakeRuntime, fakeSessionManager, runtimeCreator, sessionGateway, sessionRecord, sessionRef, testModel, testModelRuntime } from "./piSessionService.testSupport.js";
 
 const TEST_AGENT_DIR = "/tmp/pi-webui-test-agent";
 
@@ -159,6 +164,113 @@ describe("PiSessionService archive and cleanup", () => {
       event: { type: "command.output", level: "error", message: "archived startup" },
     });
     await service.dispose();
+  });
+
+  it("preserves archived bytes across real SDK status construction and extension startup", async () => {
+    const root = await mkdtemp(join(tmpdir(), "pi-webui-archive-status-"));
+    let service: PiSessionService | undefined;
+    try {
+      const sessionDirectory = join(root, "sessions");
+      const gateway = createPiSessionManagerGateway({
+        agentDir: join(root, "agent"),
+        env: { HOME: root, PI_WEBUI_AGENT_SESSION_DIR: sessionDirectory },
+        sessionDirEnvKeys: ["PI_WEBUI_AGENT_SESSION_DIR"],
+      });
+      const manager = SessionManager.create(root, sessionDirectory);
+      manager.appendMessage({ role: "user", content: "Legacy session without thinking metadata", timestamp: 1 });
+      const sessionFile = manager.getSessionFile();
+      if (sessionFile === undefined) throw new Error("Expected persisted legacy session");
+      const bytes = await readFile(sessionFile);
+      const archiveStore = new SessionArchiveStore(join(root, "archive.json"), join(root, "archive"));
+      const ref = { id: manager.getSessionId(), cwd: root };
+      const record = await archiveStore.archive({
+        sessionId: ref.id,
+        cwd: root,
+        path: sessionFile,
+        created: "2026-11-21T12:00:00.000Z",
+        modified: "2026-11-21T12:00:01.000Z",
+        messageCount: 1,
+        firstMessage: "Legacy session without thinking metadata",
+      });
+      if (record.archivePath === undefined) throw new Error("Expected archived legacy session");
+      const managers: SessionManager[] = [];
+      let startupCalls = 0;
+      const logger = { info: vi.fn() };
+      service = new PiSessionService(new CapturingSessionEventHub(), {
+        agentDir: join(root, "agent"),
+        sessionManager: gateway,
+        archiveStore,
+        modelRuntime: testModelRuntime,
+        logger,
+        heartbeatIntervalMs: 60_000,
+        createRuntime: async (options) => {
+          managers.push(options.sessionManager);
+          const baseServices = fakeAgentSessionServices();
+          const resourceLoader = new DefaultResourceLoader({
+            cwd: options.cwd,
+            agentDir: options.agentDir,
+            settingsManager: baseServices.settingsManager,
+            noExtensions: true,
+            noSkills: true,
+            noPromptTemplates: true,
+            noThemes: true,
+            noContextFiles: true,
+            extensionFactories: [(api) => {
+              api.on("session_start", async () => {
+                await Promise.resolve();
+                startupCalls += 1;
+                api.setSessionName("extension startup metadata");
+              });
+            }],
+          });
+          await resourceLoader.reload();
+          const services = { ...baseServices, cwd: options.cwd, resourceLoader };
+          const created = await createAgentSessionFromServices({
+            services,
+            sessionManager: options.sessionManager,
+            model: testModel(),
+          });
+          return { ...created, services, diagnostics: [] };
+        },
+      });
+
+      await expect(service.status(ref)).resolves.toMatchObject({ sessionId: ref.id });
+      expect(startupCalls).toBe(1);
+      expect(await readFile(record.archivePath)).toEqual(bytes);
+      expect(logger.info).toHaveBeenCalledWith(
+        { sessionId: ref.id, reason: "archiving", description: "SDK append thinking_level_change" },
+        "suppressed session metadata write"
+      );
+      expect(logger.info).toHaveBeenCalledWith(
+        { sessionId: ref.id, reason: "archiving", description: "SDK append session_info" },
+        "suppressed session metadata write"
+      );
+      await service.status(ref);
+      expect(await readFile(record.archivePath)).toEqual(bytes);
+      expect(await archiveStore.get(ref.id)).toEqual(record);
+      await service.restore(ref);
+      expect(await readFile(sessionFile)).toEqual(bytes);
+
+      await service.status(ref);
+      expect(SessionManager.open(sessionFile).getEntries()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ type: "thinking_level_change" }),
+        expect.objectContaining({ type: "session_info", name: "extension startup metadata" }),
+      ]));
+      const fresh = await service.start(root);
+      const freshManager = managers.at(-1);
+      if (freshManager === undefined) throw new Error("Expected fresh active manager");
+      expect(freshManager.getSessionId()).toBe(fresh.id);
+      freshManager.appendMessage({ role: "user", content: "Persist fresh initialization", timestamp: 2 });
+      expect(SessionManager.open(fresh.path).getEntries()).toEqual(expect.arrayContaining([
+        expect.objectContaining({ type: "model_change" }),
+        expect.objectContaining({ type: "thinking_level_change" }),
+        expect.objectContaining({ type: "session_info", name: "extension startup metadata" }),
+      ]));
+      expect(startupCalls).toBe(3);
+    } finally {
+      await service?.dispose();
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("permanently deletes archived sessions through the archive store", async () => {

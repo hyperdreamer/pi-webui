@@ -1257,6 +1257,7 @@ export class PiSessionService implements SessionRouteService {
   private readonly closingSessionIds = new Map<string, number>();
   private readonly registeredSessionsById = new Map<string, Set<PiAgentSession>>();
   private serviceDisposing = false;
+  private readonly archivedSessionManagers = new WeakSet<PiSessionManager>();
   private readonly sessionManagerOwners = new WeakMap<
     PiSessionManager,
     PiAgentSession
@@ -1442,8 +1443,11 @@ export class PiSessionService implements SessionRouteService {
           () => {
             const owner = this.sessionManagerOwners.get(manager);
             if (owner !== undefined) {
-              return this.metadataWriteSuppressionReason(owner);
+              const reason = this.metadataWriteSuppressionReason(owner);
+              if (reason !== undefined) return reason;
             }
+            if (this.archivedSessionManagers.has(manager)) return "archiving";
+            if (owner !== undefined) return undefined;
             const sessionId = manager.getSessionId();
             if (this.archivingSessionIds.has(sessionId)) return "archiving";
             if (this.closingSessionIds.has(sessionId) || this.serviceDisposing)
@@ -4981,7 +4985,11 @@ export class PiSessionService implements SessionRouteService {
       return this.openExistingSession(
         archived.sessionId,
         archived.cwd,
-        () => this.sessionManager.open(archivePath),
+        () => {
+          const manager = this.sessionManager.open(archivePath);
+          this.archivedSessionManagers.add(manager);
+          return manager;
+        },
         { notifications: "disabled" },
         admission
       );
