@@ -399,6 +399,24 @@ describe("receiving gateway session-list cancellation", () => {
     }
   });
 
+  it("forwards the daemon locator call with its browser-owned cancellation signal", async () => {
+    const pending = pendingSessionDaemon();
+    const reply = makeObservedReply();
+    const run = proxySessionDaemonRequest(pending.daemon, "/api/machines/local", {
+      method: "GET",
+      url: "/api/machines/local/sessions/session%20full/locator?cwd=%2Frepo",
+    }, reply.reply);
+
+    expect(pending.calls[0]?.method).toBe("GET");
+    expect(pending.calls[0]?.path).toBe("/sessions/session%20full/locator?cwd=%2Frepo");
+    expect(pending.calls[0]?.signal).toBeInstanceOf(AbortSignal);
+    pending.calls[0]?.resolve(okDaemonResponse(JSON.stringify({ contractVersion: 1, sessionId: "session full", cwd: "/repo" })));
+
+    await expect(run).resolves.toBe(reply.reply);
+    expect(reply.writes).toHaveLength(1);
+    expect(reply.writes[0]?.body).toEqual({ contractVersion: 1, sessionId: "session full", cwd: "/repo" });
+  });
+
   it("does not turn a cancelled list transport into a daemon error response", async () => {
     const pending = pendingSessionDaemon();
     const reply = makeObservedReply({ destroyed: true, writableFinished: false });
