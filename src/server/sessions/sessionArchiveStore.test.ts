@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import { spawnSync } from "node:child_process";
@@ -470,6 +471,57 @@ describe("durable archive and conservative restore", () => {
       code: "orphan-preserved", sessionId: fixture.record.sessionId,
       originalPath: fixture.originalPath, reason: "quarantine-io-failed", error: failure,
     });
+  });
+
+  it("reports ordinary quarantine verification IO failures as restore conflicts", async () => {
+    const fixture = await archiveFixture();
+    await actualFs.writeFile(fixture.originalPath, fixture.orphanBytes);
+    const quarantinePath = join(
+      fixture.orphanDirectory,
+      `session-race-${createHash("sha256").update(fixture.orphanBytes).digest("hex")}-1`,
+      "session-info.jsonl",
+    );
+    const failure = new Error("quarantine verification read failed");
+    let quarantineReads = 0;
+    installOpenObserver((handle, path, flags) => {
+      if (path !== quarantinePath || flags !== (constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)) return;
+      const readFile = handle.readFile.bind(handle);
+      vi.spyOn(handle, "readFile").mockImplementation(async () => {
+        quarantineReads += 1;
+        if (quarantineReads === 2) throw failure;
+        return readFile();
+      });
+    });
+
+    await expect(fixture.store.restore(fixture.record.sessionId)).rejects.toThrow(conflictMessage(fixture.originalPath));
+    expect(fixture.diagnostics).toContainEqual({
+      code: "orphan-preserved", sessionId: fixture.record.sessionId,
+      originalPath: fixture.originalPath, reason: "quarantine-io-failed", error: failure,
+    });
+    await expect(actualFs.readFile(fixture.originalPath)).resolves.toEqual(fixture.orphanBytes);
+    await expectArchiveRetained(fixture);
+  });
+
+  it("reports an ordinary final candidate identity IO failure as a restore conflict", async () => {
+    const fixture = await archiveFixture();
+    await actualFs.writeFile(fixture.originalPath, fixture.orphanBytes);
+    const failure = new Error("candidate identity stat failed");
+    let candidateStats = 0;
+    vi.mocked(fs.lstat).mockImplementation(async (path, options) => {
+      if (String(path) === fixture.originalPath && options !== undefined) {
+        candidateStats += 1;
+        if (candidateStats === 2) throw failure;
+      }
+      return actualFs.lstat(path, { bigint: true });
+    });
+
+    await expect(fixture.store.restore(fixture.record.sessionId)).rejects.toThrow(conflictMessage(fixture.originalPath));
+    expect(fixture.diagnostics).toContainEqual({
+      code: "orphan-preserved", sessionId: fixture.record.sessionId,
+      originalPath: fixture.originalPath, reason: "quarantine-io-failed", error: failure,
+    });
+    await expect(actualFs.readFile(fixture.originalPath)).resolves.toEqual(fixture.orphanBytes);
+    await expectArchiveRetained(fixture);
   });
 
   it("leaves no partial destination after temp write verification or sync fails", async () => {

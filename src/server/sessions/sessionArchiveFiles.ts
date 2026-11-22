@@ -276,8 +276,9 @@ export async function removeVerifiedSessionFile(snapshot: SessionFileSnapshot): 
   let current;
   try {
     current = await lstat(snapshot.path, { bigint: true });
-  } catch {
-    throw integrityError(snapshot.path, "source-identity-changed");
+  } catch (error) {
+    if (errno(error) === "ENOENT") throw integrityError(snapshot.path, "source-identity-changed");
+    throw error;
   }
   if (!current.isFile() || !sameIdentity(identityOf(current), snapshot.identity)) {
     throw integrityError(snapshot.path, "source-identity-changed");

@@ -214,11 +214,19 @@ export async function quarantineArchiveOrphan(
   let copied: SessionFileSnapshot;
   try {
     const copiedResult = await readSessionFileSnapshot(quarantinePath);
-    if (copiedResult.status !== "read") throw new Error(`Unable to verify quarantine file: ${copiedResult.reason}`);
+    if (copiedResult.status !== "read") {
+      if (copiedResult.reason === "missing" || copiedResult.reason === "not-regular" || copiedResult.reason === "identity-changed") {
+        throw new ArchiveOrphanIntegrityError(candidate.file.path, quarantinePath, "quarantine-bytes-mismatch");
+      }
+      if (copiedResult.error instanceof Error) throw copiedResult.error;
+      throw new Error(`Unable to verify quarantine file: ${copiedResult.reason}`);
+    }
     copied = copiedResult.snapshot;
   } catch (error: unknown) {
-    if (error instanceof ArchiveOrphanIntegrityError) throw error;
-    throw new ArchiveOrphanIntegrityError(candidate.file.path, quarantinePath, "quarantine-bytes-mismatch");
+    if (error instanceof SessionFileIntegrityError) {
+      throw new ArchiveOrphanIntegrityError(candidate.file.path, quarantinePath, "quarantine-bytes-mismatch");
+    }
+    throw error;
   }
   if (
     published.byteLength !== candidate.file.byteLength ||
