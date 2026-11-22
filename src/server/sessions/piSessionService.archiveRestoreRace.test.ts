@@ -1194,10 +1194,7 @@ describe("PiSessionService archive and restore lifecycle races", () => {
       await expect(staleCommand).rejects.toThrow(
         "Archived sessions are read-only. Restore the session to continue."
       );
-      const record = await fixture.archiveStore.get(sessionId);
-      if (record?.archivePath === undefined) throw new Error("Expected archived transcript");
-      expect(await readFile(record.archivePath)).toEqual(originalBytes);
-      await expectPathMissing(fixture.sessionFile);
+      await expectArchivedTranscriptRestorable(fixture, service, sessionId, fixture.sessionFile, originalBytes);
     } finally {
       releaseLookup.resolve();
       await staleCommand.catch(() => undefined);
@@ -1738,22 +1735,17 @@ describe("PiSessionService archive and restore lifecycle races", () => {
     try {
       await service.prompt({ id: fake.session.sessionId, cwd: fixture.cwd }, "Please fix the login bug");
       await vi.waitFor(() => { expect(stream).toHaveBeenCalledOnce(); });
+      const originalBytes = await readFile(fixture.sessionFile);
       await service.archive({ id: fake.session.sessionId, cwd: fixture.cwd });
-      const archived = await fixture.archiveStore.get(fake.session.sessionId);
-      if (archived?.archivePath === undefined) throw new Error("Expected archived transcript");
-      const archivedBytes = await readFile(archived.archivePath);
 
       title.complete("Archived title");
       await settleMicrotasks();
 
-      await expectPathMissing(fixture.sessionFile);
-      expect(await readFile(archived.archivePath)).toEqual(archivedBytes);
       expect(fake.session.sessionName).toBeUndefined();
       expect(nameEvent.mock.calls.flatMap(([, event]) => event.type === "session.name" ? [event] : [])).toEqual([]);
-      await service.restore({ id: fake.session.sessionId, cwd: fixture.cwd });
-      const restored = await readFile(fixture.sessionFile, "utf8");
-      expect(JSON.parse(restored.split("\n")[0] ?? "{}")).toMatchObject({ type: "session" });
-      expect((await fixture.gateway.list(fixture.cwd)).map((session) => session.id)).toContain(fake.session.sessionId);
+      await expectArchivedTranscriptRestorable(
+        fixture, service, fake.session.sessionId, fixture.sessionFile, originalBytes
+      );
     } finally {
       title.complete("release deferred title");
     }
@@ -1793,11 +1785,15 @@ describe("PiSessionService archive and restore lifecycle races", () => {
       fixture.userEntryId
     );
     await lookupStarted.promise;
+    const originalBytes = await readFile(fixture.sessionFile);
     await service.archive({ id: fake.session.sessionId, cwd: fixture.cwd });
     nameLookup.resolve();
 
     await expect(responding).rejects.toThrow("Session runtime is retired");
     expect(fork).not.toHaveBeenCalled();
+    await expectArchivedTranscriptRestorable(
+      fixture, service, fake.session.sessionId, fixture.sessionFile, originalBytes
+    );
   });
 
   it("rejects a retired clone continuation after asynchronous related-name lookup", async () => {
@@ -1827,11 +1823,15 @@ describe("PiSessionService archive and restore lifecycle races", () => {
     holdFirstList = true;
     const cloning = service.runCommand(ref, "/clone");
     await lookupStarted.promise;
+    const originalBytes = await readFile(fixture.sessionFile);
     await service.archive({ id: fake.session.sessionId, cwd: fixture.cwd });
     nameLookup.resolve();
 
     await expect(cloning).rejects.toThrow("Session runtime is retired");
     expect(fork).not.toHaveBeenCalled();
+    await expectArchivedTranscriptRestorable(
+      fixture, service, fake.session.sessionId, fixture.sessionFile, originalBytes
+    );
   });
 
   it("suppresses the SDK model append when deferred auth completes after archive", async () => {
@@ -1843,17 +1843,15 @@ describe("PiSessionService archive and restore lifecycle races", () => {
     const checkAuth = vi.spyOn(testModelRuntime, "checkAuth").mockReturnValue(auth.promise);
     const changingModel = runtime.current.session.setModel(testModel());
     await vi.waitFor(() => { expect(checkAuth).toHaveBeenCalled(); });
+    const originalBytes = await readFile(fixture.sessionFile);
     await service.archive({ id: fixture.manager.getSessionId(), cwd: fixture.cwd });
-    const record = await fixture.archiveStore.get(fixture.manager.getSessionId());
-    if (record?.archivePath === undefined) throw new Error("Expected archived session");
-    const archivedBeforeLateAppend = await readFile(record.archivePath);
 
     auth.resolve({ type: "api_key" });
     await changingModel;
 
-    await expectPathMissing(fixture.sessionFile);
-    expect(await readFile(record.archivePath)).toEqual(archivedBeforeLateAppend);
-    await service.restore({ id: fixture.manager.getSessionId(), cwd: fixture.cwd });
+    await expectArchivedTranscriptRestorable(
+      fixture, service, fixture.manager.getSessionId(), fixture.sessionFile, originalBytes
+    );
     expect(SessionManager.open(fixture.sessionFile).getEntries().some((entry) => entry.type === "model_change")).toBe(false);
   });
 
@@ -1938,6 +1936,8 @@ describe("PiSessionService archive and restore lifecycle races", () => {
       privateService(service).persistSubsessionLink(link);
       privateService(service).persistSubsessionChildMarker(link.parentSessionId, link.childSessionId);
     });
+    const parentBytes = await readFile(parent.sessionFile);
+    const childBytes = await readFile(childFile);
     await service.archive(parentRef);
     await service.archive(childRef);
     setup.resolve();
@@ -1953,10 +1953,12 @@ describe("PiSessionService archive and restore lifecycle races", () => {
       })
     ).toEqual({ status: "suppressed", reason: "retired" });
 
-    await expectPathMissing(parent.sessionFile);
-    await expectPathMissing(childFile);
-    expect((await parent.archiveStore.get(link.parentSessionId))?.archivePath).toBeDefined();
-    expect((await parent.archiveStore.get(link.childSessionId))?.archivePath).toBeDefined();
+    await expectArchivedTranscriptRestorable(
+      parent, service, link.parentSessionId, parent.sessionFile, parentBytes
+    );
+    await expectArchivedTranscriptRestorable(
+      parent, service, link.childSessionId, childFile, childBytes
+    );
   });
 
   it("suppresses deferred tree work after its runtime is stopped", async () => {
@@ -2299,10 +2301,7 @@ describe("PiSessionService archive and restore lifecycle races", () => {
       await disposing;
       expect(fake.calls.dispose).toBe(1);
       expect(service.activeCount()).toBe(0);
-      const record = await fixture.archiveStore.get(sessionId);
-      if (record?.archivePath === undefined) throw new Error("Expected an archived transcript");
-      await expectPathMissing(fixture.sessionFile);
-      expect(await readFile(record.archivePath)).toEqual(originalBytes);
+      await expectArchivedTranscriptRestorable(fixture, service, sessionId, fixture.sessionFile, originalBytes);
     } finally {
       releaseFactory.resolve();
       await Promise.allSettled([opening, archiving, disposing]);
@@ -2393,12 +2392,14 @@ describe("PiSessionService archive and restore lifecycle races", () => {
     const forkFile = forkManager.getSessionFile();
     if (forkFile === undefined) throw new Error("Expected persisted fork file");
     forkManager.appendMessage({ role: "user", content: "materialize fork", timestamp: 4 });
+    const originalBytes = await readFile(forkFile);
     await service.archive(forkManager.getSessionId());
 
     forkManager.appendSessionInfo("late fork metadata");
 
-    await expectPathMissing(forkFile);
-    expect((await fixture.archiveStore.get(forkManager.getSessionId()))?.archivePath).toBeDefined();
+    await expectArchivedTranscriptRestorable(
+      fixture, service, forkManager.getSessionId(), forkFile, originalBytes
+    );
   });
 
   it("follows the replacement owner when the SDK reuses one manager for an in-memory fork", async () => {
