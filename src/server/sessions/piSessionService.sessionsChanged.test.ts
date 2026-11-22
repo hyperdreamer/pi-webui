@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PiSessionService, type PiSessionServiceDependencies } from "./piSessionService.js";
 import { SessionArchiveStore, type ArchivedSessionRecord } from "./sessionArchiveStore.js";
@@ -9,7 +9,7 @@ import { CapturingSessionEventHub, fakeRuntime, fakeSessionManager, runtimeCreat
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof fs>();
-  return { ...actual, unlink: vi.fn(actual.unlink), rename: vi.fn(actual.rename) };
+  return { ...actual, open: vi.fn(actual.open), unlink: vi.fn(actual.unlink), rename: vi.fn(actual.rename) };
 });
 
 const services: PiSessionService[] = [];
@@ -18,6 +18,7 @@ const roots: string[] = [];
 afterEach(async () => {
   vi.restoreAllMocks();
   const actual = await vi.importActual<typeof fs>("node:fs/promises");
+  vi.mocked(fs.open).mockReset().mockImplementation(actual.open);
   vi.mocked(fs.unlink).mockReset().mockImplementation(actual.unlink);
   vi.mocked(fs.rename).mockReset().mockImplementation(actual.rename);
   await Promise.all(services.splice(0).map((service) => service.dispose()));
@@ -224,6 +225,36 @@ describe("durable mutation followed by failure", () => {
     await expect(fs.readFile(archivePath, "utf8")).resolves.toBe("a\n");
     expect(await archiveStore.list()).toHaveLength(2);
     expect(changed()).toEqual([{ type: "sessions.changed", cwd: "/one" }]);
+  });
+
+  it("broadcasts all affected workspaces after a mixed archive index commit", async () => {
+    const { service, changed, archiveStore, records, indexPath } = await diskFixture();
+    const actual = await vi.importActual<typeof fs>("node:fs/promises");
+    const failure = new Error("index directory sync failed");
+    vi.mocked(fs.open).mockImplementation(async (path, flags, mode) => {
+      const handle = await actual.open(path, flags, mode);
+      if (path === dirname(indexPath)) {
+        vi.spyOn(handle, "sync").mockImplementation(async () => {
+          const indexedRecords = await archiveStore.list();
+          await actual.writeFile(indexPath, JSON.stringify({ sessions: indexedRecords.slice(0, 1) }));
+          throw failure;
+        });
+      }
+      return handle;
+    });
+
+    const result = await service.archiveMany(records.map((record) => sessionRef(record.id, record.cwd)));
+
+    expect(result.failures).toHaveLength(2);
+    expect(changed()).toEqual([
+      { type: "sessions.changed", cwd: "/one" },
+      { type: "sessions.changed", cwd: "/two" },
+    ]);
+    expect(await archiveStore.list()).toHaveLength(1);
+    for (const record of records)
+      await expect(actual.readFile(record.path, "utf8")).resolves.toBe(`${record.id}\n`);
+    await expect(actual.readFile(join(dirname(indexPath), "archive", "a.jsonl"), "utf8")).resolves.toBe("a\n");
+    await expect(actual.readFile(join(dirname(indexPath), "archive", "b.jsonl"), "utf8")).resolves.toBe("b\n");
   });
 
   it("does not broadcast if archive persistence never commits", async () => {

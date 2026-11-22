@@ -186,7 +186,8 @@ export class SessionArchiveStore {
       try {
         await this.write(data, { operation: "archive", affectedSessionIds: records.map((record) => record.sessionId) });
       } catch (error: unknown) {
-        if (error instanceof SessionArchiveIndexWriteError && error.observedIndexState === "intended") {
+        if (error instanceof SessionArchiveIndexWriteError &&
+          (error.observedIndexState === "intended" || error.observedIndexState === "mixed")) {
           throw new SessionArchiveMutationError(changedCwds, error);
         }
         throw error;
