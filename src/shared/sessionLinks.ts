@@ -152,10 +152,8 @@ function projectBashFields(
   return projectBashMessage(message);
 }
 
-function projectLiveMessage(message: unknown, accumulator: SessionLinkLiveAccumulator): SessionLinkVisiblePart[] {
-  if (isRecord(message) && message["role"] === "assistant") {
-    accumulator.assistantMessage = message;
-  }
+function projectLiveMessage(message: unknown): SessionLinkVisiblePart[] {
+  if (!isRecord(message) || message["role"] !== "assistant") return [];
   return projectMessage(message);
 }
 
@@ -163,19 +161,15 @@ export function projectLiveVisibleParts(
   event: SessionUiEvent,
   accumulator: SessionLinkLiveAccumulator,
 ): readonly { text: string; source: SessionLinkSource; toolName?: string }[] | undefined {
-  if (event.type === "message.append") {
-    const parts = projectLiveMessage(event.message, accumulator);
-    return parts.length === 0 ? undefined : parts;
-  }
-
-  if (event.type === "message.end") {
-    const message = event.message ?? accumulator.assistantMessage;
-    const parts = projectLiveMessage(message, accumulator);
+  if (event.type === "message.append" || event.type === "message.end") {
+    const message = event.type === "message.end" ? event.message ?? accumulator.assistantMessage : event.message;
+    delete accumulator.assistantMessage;
+    const parts = projectLiveMessage(typeof message === "string" ? { role: "assistant", content: message } : message);
     return parts.length === 0 ? undefined : parts;
   }
 
   if (event.type === "tool.end") {
-    const parts = projectTextContent(event.text, { kind: "tool" }, event.toolName);
+    const parts = projectTextContent(event.content === undefined ? event.text : event.content, { kind: "tool" }, event.toolName);
     return parts.length === 0 ? undefined : parts;
   }
 
@@ -183,17 +177,16 @@ export function projectLiveVisibleParts(
     const shell = accumulator.shell;
     if (shell === undefined) return undefined;
     const output = event.output ?? shell.chunks.join("");
-    const text = output === ""
-      ? projectBashFields(shell.command, shell.excludeFromContext, undefined, undefined, undefined, undefined, undefined)
-      : projectBashFields(
-        shell.command,
-        shell.excludeFromContext,
-        output,
-        event.exitCode,
-        event.cancelled,
-        event.truncated,
-        event.fullOutputPath,
-      );
+    delete accumulator.shell;
+    const text = projectBashFields(
+      shell.command,
+      shell.excludeFromContext,
+      output,
+      event.exitCode,
+      event.cancelled,
+      event.truncated,
+      event.fullOutputPath,
+    );
     return text === "" ? undefined : [{ text, source: { kind: "bash" } }];
   }
 
@@ -253,15 +246,24 @@ function trimBareTarget(raw: string): { target: string; length: number } {
   let end = raw.length;
   while (end > 0 && SENTENCE_PUNCTUATION.includes(raw[end - 1] ?? "")) end -= 1;
 
-  while (end > 0 && raw[end - 1] === ")") {
-    const candidate = raw.slice(0, end);
-    const openingCount = (candidate.match(/\(/gu) ?? []).length;
-    const closingCount = (candidate.match(/\)/gu) ?? []).length;
-    if (closingCount <= openingCount) break;
-    end -= 1;
+  let openingParentheses = 0;
+  let closingParentheses = 0;
+  let openingBrackets = 0;
+  let closingBrackets = 0;
+  for (let index = 0; index < end; index += 1) {
+    if (raw[index] === "(") openingParentheses += 1;
+    if (raw[index] === ")") closingParentheses += 1;
+    if (raw[index] === "[") openingBrackets += 1;
+    if (raw[index] === "]") closingBrackets += 1;
   }
-
-  while (end > 0 && raw[end - 1] === "]") end -= 1;
+  while (end > 0 && raw[end - 1] === ")" && closingParentheses > openingParentheses) {
+    end -= 1;
+    closingParentheses -= 1;
+  }
+  while (end > 0 && raw[end - 1] === "]" && closingBrackets > openingBrackets) {
+    end -= 1;
+    closingBrackets -= 1;
+  }
   return { target: raw.slice(0, end), length: end };
 }
 
@@ -308,9 +310,9 @@ function classifyRawTarget(raw: string): SessionLinkKind | undefined {
 
 function makeMatch(rawTarget: string, start: number, end: number, label?: string): RawLinkMatch | undefined {
   const decodedTarget = decodePercentEscapesOnce(rawTarget);
-  const line = stripLineSuffix(decodedTarget);
-  const target = line.hadLineSuffix ? line.path : decodedTarget;
   const kind = classifyRawTarget(decodedTarget);
+  const line = kind === "file" && !FILE_SCHEME_PATTERN.test(decodedTarget) ? stripLineSuffix(decodedTarget) : { path: decodedTarget, hadLineSuffix: false };
+  const target = line.hadLineSuffix ? line.path : decodedTarget;
   if (kind === undefined || target === "") return undefined;
   return {
     target,
@@ -321,7 +323,7 @@ function makeMatch(rawTarget: string, start: number, end: number, label?: string
   };
 }
 
-function parseMarkdownLinkAt(text: string, start: number): { match: RawLinkMatch; end: number } | undefined {
+function parseMarkdownLinkAt(text: string, start: number): { match: RawLinkMatch | undefined; end: number } | undefined {
   let cursor = start;
   if (text[cursor] === "!") cursor += 1;
   if (text[cursor] !== "[") return undefined;
@@ -339,21 +341,30 @@ function parseMarkdownLinkAt(text: string, start: number): { match: RawLinkMatch
     rawTarget = text.slice(destinationStart + 1, closeAngle);
   } else {
     destinationEnd = destinationStart;
-    while (destinationEnd < text.length && !/[\s)]/u.test(text[destinationEnd] ?? "")) destinationEnd += 1;
+    let depth = 0;
+    while (destinationEnd < text.length && !/\s/u.test(text[destinationEnd] ?? "")) {
+      const char = text[destinationEnd];
+      if (char === "(") depth += 1;
+      if (char === ")") {
+        if (depth === 0) break;
+        depth -= 1;
+      }
+      destinationEnd += 1;
+    }
     if (text[destinationEnd] !== ")") return undefined;
     rawTarget = text.slice(destinationStart, destinationEnd);
   }
 
   const matchEnd = text[destinationStart] === "<" ? destinationEnd + 2 : destinationEnd + 1;
   const match = makeMatch(rawTarget, start, matchEnd, text.slice(cursor + 1, labelEnd));
-  return match === undefined ? undefined : { match, end: matchEnd };
+  return { match, end: matchEnd };
 }
 
 function parseBracketedTargetAt(text: string, start: number): { match: RawLinkMatch; end: number } | undefined {
   const close = text.indexOf("]", start + 1);
   if (close < 0) return undefined;
   const rawTarget = text.slice(start + 1, close);
-  const spanEnd = text[close + 1] === "`" ? close + 2 : close + 1;
+  const spanEnd = close + 1;
   const match = makeMatch(rawTarget, start, spanEnd);
   if (match === undefined) return undefined;
   return { match, end: spanEnd };
@@ -403,7 +414,6 @@ function fenceMask(text: string): boolean[] {
       markRange(mask, lineStart, lineEnd);
       if (closingStart !== lineEnd) {
         markRange(mask, closingStart, closingEnd);
-        if (opening[3]?.trim() !== "") markRange(mask, lineEnd + (newline < 0 ? 0 : 1), closingStart);
         lineStart = closingEnd + (closingEnd < text.length && text[closingEnd] === "\n" ? 1 : 0);
         continue;
       }
@@ -413,58 +423,35 @@ function fenceMask(text: string): boolean[] {
   return mask;
 }
 
-function unlabelledFenceOffsets(text: string): { start: number; length: number }[] {
-  const offsets: { start: number; length: number }[] = [];
-  let activeMarker: { char: string; length: number } | undefined;
-  let lineStart = 0;
-  while (lineStart < text.length) {
-    const newline = text.indexOf("\n", lineStart);
-    const lineEnd = newline < 0 ? text.length : newline;
-    const line = text.slice(lineStart, lineEnd);
-    if (activeMarker !== undefined) {
-      const closing = new RegExp(`^ {0,3}${activeMarker.char}{${String(activeMarker.length)},}`, "u").test(line);
-      if (closing) activeMarker = undefined;
-    } else {
-      const opening = /^( {0,3})(`{3,}|~{3,})(.*)$/u.exec(line);
-      if (opening !== null) {
-        const marker = opening[2] ?? "";
-        if (opening[3]?.trim() === "") offsets.push({ start: lineStart, length: marker.length });
-        activeMarker = { char: marker[0] ?? "", length: marker.length };
-      }
-    }
-    lineStart = newline < 0 ? text.length : newline + 1;
-  }
-  return offsets;
-}
-
-function spanOffsetAt(offsets: readonly { start: number; length: number }[], position: number): number {
-  return offsets.reduce((total, offset) => total + (offset.start <= position ? offset.length : 0), 0);
-}
-
-function candidateSpanStart(text: string, start: number): number {
-  return start >= 2 && text[start - 1] === " " && text[start - 2] === "." ? start - 1 : start;
-}
-
 function bareCandidateAt(text: string, start: number, mask: boolean[]): { match: RawLinkMatch | undefined; end: number } | undefined {
   if (mask[start] === true) return undefined;
   const first = text[start] ?? "";
   const next = text[start + 1] ?? "";
-  const driveMatch = /^[a-z]:[\\/]/iu.exec(text.slice(start, start + 2));
+  const driveMatch = /^[a-z]:[\\/]/iu.exec(text.slice(start, start + 3));
   const startsPath = first === "/" || (first === "~" && next === "/") || (/[a-z]/iu.test(first) && driveMatch !== null);
   const startsWord = /[a-z\d_.]/iu.test(first);
   if (!startsPath && !startsWord) return undefined;
 
   let end = start;
-  while (end < text.length && !/\s/u.test(text[end] ?? "") && mask[end] !== true) end += 1;
+  while (end < text.length && !/[\s`]/u.test(text[end] ?? "") && mask[end] !== true) end += 1;
   const trimmed = trimBareTarget(text.slice(start, end));
   if (trimmed.length === 0) return undefined;
-  const match = makeMatch(trimmed.target, candidateSpanStart(text, start), start + trimmed.length);
+  const match = makeMatch(trimmed.target, start, start + trimmed.length);
   return { match, end };
 }
 
 export function extractSessionLinks(textBlock: string): RawLinkMatch[] {
   const mask = fenceMask(textBlock);
-  const fenceOffsets = unlabelledFenceOffsets(textBlock);
+  const closingBrackets: number[] = Array.from({ length: textBlock.length }, () => -1);
+  const openingBrackets: number[] = Array.from({ length: textBlock.length }, () => -1);
+  let nextClosingBracket = -1;
+  let nextOpeningBracket = -1;
+  for (let position = textBlock.length - 1; position >= 0; position -= 1) {
+    if (textBlock[position] === "]") nextClosingBracket = position;
+    if (textBlock[position] === "[") nextOpeningBracket = position;
+    closingBrackets[position] = nextClosingBracket;
+    openingBrackets[position] = nextOpeningBracket;
+  }
   const matches: RawLinkMatch[] = [];
   let index = 0;
   while (index < textBlock.length && matches.length < MAX_LINK_MATCHES) {
@@ -473,28 +460,29 @@ export function extractSessionLinks(textBlock: string): RawLinkMatch[] {
       continue;
     }
 
-    const markdown = textBlock[index] === "[" || (textBlock[index] === "!" && textBlock[index + 1] === "[")
+    const bracketStart = textBlock[index] === "!" ? index + 1 : index;
+    const closingBracket = closingBrackets[bracketStart] ?? -1;
+    const nextOpening = openingBrackets[bracketStart + 1] ?? -1;
+    const hasClosingBracket = closingBracket !== -1 && (nextOpening === -1 || closingBracket < nextOpening);
+    const markdown = hasClosingBracket && (textBlock[index] === "[" || (textBlock[index] === "!" && textBlock[index + 1] === "["))
       ? parseMarkdownLinkAt(textBlock, index)
       : undefined;
     if (markdown !== undefined) {
-      const offset = spanOffsetAt(fenceOffsets, markdown.match.start);
-      matches.push({ ...markdown.match, start: markdown.match.start + offset, end: markdown.match.end + offset });
+      if (markdown.match !== undefined) matches.push(markdown.match);
       index = markdown.end;
       continue;
     }
 
-    const bracketed = textBlock[index] === "[" ? parseBracketedTargetAt(textBlock, index) : undefined;
+    const bracketed = hasClosingBracket && textBlock[index] === "[" ? parseBracketedTargetAt(textBlock, index) : undefined;
     if (bracketed !== undefined) {
-      const offset = spanOffsetAt(fenceOffsets, bracketed.match.start);
-      matches.push({ ...bracketed.match, start: bracketed.match.start + offset, end: bracketed.match.end + offset });
+      matches.push(bracketed.match);
       index = bracketed.end;
       continue;
     }
 
     const autolink = textBlock[index] === "<" ? parseAutolinkAt(textBlock, index) : undefined;
     if (autolink !== undefined) {
-      const offset = spanOffsetAt(fenceOffsets, autolink.match.start);
-      matches.push({ ...autolink.match, start: autolink.match.start + offset, end: autolink.match.end + offset });
+      matches.push(autolink.match);
       index = autolink.end;
       continue;
     }
@@ -502,8 +490,7 @@ export function extractSessionLinks(textBlock: string): RawLinkMatch[] {
     const bare = bareCandidateAt(textBlock, index, mask);
     if (bare !== undefined) {
       if (bare.match !== undefined) {
-        const offset = spanOffsetAt(fenceOffsets, bare.match.start);
-        matches.push({ ...bare.match, start: bare.match.start + offset, end: bare.match.end + offset });
+        matches.push(bare.match);
       }
       index = bare.end;
       continue;
@@ -556,7 +543,9 @@ export function canonicalSessionLinkTarget(raw: string): CanonicalSessionLinkTar
     try {
       const url = new URL(raw);
       if (url.protocol !== "file:" || (url.hostname !== "" && url.hostname.toLowerCase() !== "localhost") || url.username !== "" || url.password !== "" || url.port !== "") return undefined;
-      const path = normalizePath(url.pathname);
+      const rawPath = /^file:(?:\/\/[^/]*)?([^?#]*)/iu.exec(raw)?.[1];
+      if (rawPath?.startsWith("/") !== true) return undefined;
+      const path = normalizePath(rawPath);
       const comparison = comparisonPath(path);
       const fragment = url.hash.length > 0 ? url.hash.slice(1) : undefined;
       return {

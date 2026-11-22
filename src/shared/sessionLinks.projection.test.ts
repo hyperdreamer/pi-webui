@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { projectLiveEvent, projectLiveVisibleParts, projectVisibleParts, projectVisibleText } from "./sessionLinks";
+import { extractSessionLinks, projectLiveEvent, projectLiveVisibleParts, projectVisibleParts, projectVisibleText } from "./sessionLinks";
 
 export const rawToolResultString = {
   role: "toolResult",
@@ -32,7 +32,53 @@ export const bashExecution = {
   fullOutputPath: "/tmp/full-output.log",
 };
 
+const F = "f".repeat(64);
+const D = "d".repeat(64);
+export const pmFullRenderMessage = {
+  role: "assistant",
+  content: `[Progress graph](</abs/state/reports/progress-12-main-${F}-${D}.txt>)\nFingerprint: sha256:${F}\nRender: #12 | boundary: ready | mode: full`,
+};
+export const pmCitationMessage = {
+  role: "assistant",
+  content: `[graph](/abs/state/reports/progress-12-main-${F}-${D}.txt)\nFingerprint: sha256:${F}`,
+};
+
 describe("session link projection", () => {
+  it("projects and recognizes the full-render and citation fixtures", () => {
+    for (const message of [pmFullRenderMessage, pmCitationMessage]) {
+      expect(projectVisibleText(message)).toBe(message.content);
+      expect(extractSessionLinks(projectVisibleText(message))).toEqual([expect.objectContaining({ target: `/abs/state/reports/progress-12-main-${F}-${D}.txt` })]);
+    }
+  });
+
+  it("does not emit tool result message events after tool completion", () => {
+    const accumulator = {};
+    expect(projectLiveEvent({ type: "tool.end", toolName: "read", toolCallId: "t1", text: "hello", isError: false }, accumulator)?.ordinalUnit).toBe("tool:t1");
+    expect(projectLiveEvent({ type: "message.end", message: rawToolResultString }, accumulator)).toBeUndefined();
+    expect(projectLiveEvent({ type: "message.append", message: rawToolResultString }, accumulator)).toBeUndefined();
+  });
+
+  it("preserves structured tool text part boundaries", () => {
+    const content = [{ type: "text", text: "first" }, { type: "thinking", thinking: "hidden" }, { type: "text", text: "second" }];
+    const restored = projectVisibleParts({ role: "toolResult", toolName: "read", content });
+    expect(projectLiveVisibleParts({ type: "tool.end", toolName: "read", toolCallId: "t1", text: "first hidden second", content, isError: false }, {})).toEqual(restored);
+  });
+
+  it("consumes streamed assistant state once at completion", () => {
+    const accumulator = {};
+    projectLiveEvent({ type: "assistant.delta", text: "[file](/tmp/live.txt)" }, accumulator);
+    expect(projectLiveEvent({ type: "message.end" }, accumulator)).toEqual({ completedText: "[file](/tmp/live.txt)", ordinalUnit: "message" });
+    expect(projectLiveEvent({ type: "message.end" }, accumulator)).toBeUndefined();
+    expect(projectLiveEvent({ type: "message.append", message: { role: "assistant", content: "done" } }, accumulator)?.completedText).toBe("done");
+    expect(projectLiveEvent({ type: "message.end" }, accumulator)).toBeUndefined();
+  });
+
+  it("preserves empty-output shell completion fields", () => {
+    const accumulator = {};
+    projectLiveEvent({ type: "shell.start", command: "true", excludeFromContext: false }, accumulator);
+    const live = projectLiveEvent({ type: "shell.end", output: "", exitCode: 0, cancelled: false, truncated: true, fullOutputPath: "/tmp/output.log" }, accumulator);
+    expect(live?.completedText).toBe(projectVisibleText({ role: "bashExecution", command: "true", output: "", exitCode: 0, cancelled: false, truncated: true, fullOutputPath: "/tmp/output.log" }));
+  });
   it("projects toolResult string and array content while excluding details and non-text parts", () => {
     expect(projectVisibleParts(rawToolResultString)).toEqual([
       { text: "See [graph](/tmp/graph.txt)", source: { kind: "tool" }, toolName: "read" },
@@ -64,7 +110,7 @@ describe("session link projection", () => {
     ]);
     expect(projectLiveEvent({ type: "shell.start", command: "printf ''", excludeFromContext: false }, accumulator)).toBeUndefined();
     expect(projectLiveEvent({ type: "shell.chunk", chunk: "" }, accumulator)).toBeUndefined();
-    expect(projectLiveEvent({ type: "shell.end", output: "", exitCode: 0, cancelled: false, truncated: false, isError: true }, accumulator)).toEqual({ completedText: "$ printf ''", ordinalUnit: "shell" });
+    expect(projectLiveEvent({ type: "shell.end", output: "", exitCode: 0, cancelled: false, truncated: false, isError: true }, accumulator)).toEqual({ completedText: "$ printf ''\n\nexit 0", ordinalUnit: "shell" });
   });
 
   it("projects matching restored and live bash fields identically", () => {

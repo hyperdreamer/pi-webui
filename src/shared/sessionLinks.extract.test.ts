@@ -42,15 +42,48 @@ describe("session link extraction", () => {
   it("trims only unbalanced punctuation and trailing sentence punctuation", () => {
     expect(extractSessionLinks("https://example.test/a_(b). https://example.test/a_(b))")).toEqual([
       { target: "https://example.test/a_(b)", kind: "url", start: 0, end: 26 },
-      { target: "https://example.test/a_(b)", kind: "url", start: 27, end: 54 },
+      { target: "https://example.test/a_(b)", kind: "url", start: 28, end: 54 },
     ]);
   });
 
-  it("scans fence bodies and inline code while skipping the opening language tag", () => {
-    expect(extractSessionLinks("~~~typescript\nhttp://language-tag.example\n~~~\n~~~\n[/tmp/inside.txt]\n~~~ `[/tmp/inline.txt]`")).toEqual([
-      { target: "/tmp/inside.txt", label: undefined, kind: "file", start: 53, end: 70 },
-      { target: "/tmp/inline.txt", label: undefined, kind: "file", start: 76, end: 94 },
-    ]);
+  it("scans fence bodies and inline code while skipping fence lines", () => {
+    const text = "~~~typescript\nhttp://language-tag.example\n~~~\n~~~\n[/tmp/inside.txt]\n~~~ `[/tmp/inline.txt]`";
+    const matches = extractSessionLinks(text);
+    expect(matches.map((match) => match.target)).toEqual(["http://language-tag.example", "/tmp/inside.txt", "/tmp/inline.txt"]);
+    expect(matches.map(({ start, end }) => text.slice(start, end))).toEqual(["http://language-tag.example", "[/tmp/inside.txt]", "[/tmp/inline.txt]"]);
+    const afterFence = "~~~\n[inside](/tmp/inside.txt)\n~~~\nAfter [outside](/tmp/outside.txt)";
+    expect(extractSessionLinks(afterFence).map(({ start, end }) => afterFence.slice(start, end))).toEqual(["[inside](/tmp/inside.txt)", "[outside](/tmp/outside.txt)"]);
+  });
+
+  it("preserves URL ports, file URL suffixes, and balanced Markdown parentheses", () => {
+    const text = "[service](http://localhost:8080) [file](file:///tmp/build:123) [wiki](https://example.test/a_(b))";
+    const matches = extractSessionLinks(text);
+    expect(matches.map((match) => match.target)).toEqual(["http://localhost:8080", "file:///tmp/build:123", "https://example.test/a_(b)"]);
+    expect(matches.map(({ start, end }) => text.slice(start, end))).toEqual(["[service](http://localhost:8080)", "[file](file:///tmp/build:123)", "[wiki](https://example.test/a_(b))"]);
+  });
+
+  it("does not reinterpret unsupported Markdown destinations", () => {
+    expect(extractSessionLinks("[private](file://other-host/tmp/a.txt) [ftp](ftp://example.test/a.txt) [link](mailto:user@example.test)")).toEqual([]);
+  });
+
+  it("preserves inline-code and balanced bracket targets", () => {
+    expect(extractSessionLinks("`/tmp/a.txt` /tmp/reports[1] https://[::1]").map((match) => match.target)).toEqual(["/tmp/a.txt", "/tmp/reports[1]", "https://[::1]"]);
+  });
+
+  it("preserves distinct decoded file paths and traversal segments", () => {
+    expect(canonicalSessionLinkTarget("file:///tmp/a b.txt")?.path).toBe("/tmp/a b.txt");
+    expect(canonicalSessionLinkTarget("file:///tmp/a%20b.txt")?.path).toBe("/tmp/a%20b.txt");
+    expect(canonicalSessionLinkTarget("file:///tmp/symlink/../a.txt")?.path).toBe("/tmp/symlink/../a.txt");
+    const targets = ["file:///tmp/a%20b.txt", "file:///tmp/a%2520b.txt"].map((text) => extractSessionLinks(text)[0]?.target ?? "");
+    expect(targets.map((target) => canonicalSessionLinkTarget(target)?.path)).toEqual(["/tmp/a b.txt", "/tmp/a%20b.txt"]);
+  });
+
+  it("handles a long unmatched bracket sequence within the scan budget", () => {
+    const start = performance.now();
+    expect(extractSessionLinks("[".repeat(240_000))).toEqual([]);
+    expect(extractSessionLinks(`${"[".repeat(240_000)}]`)).toEqual([]);
+    expect(extractSessionLinks(`/tmp/a${"]".repeat(20_000)}`)[0]?.target).toBe("/tmp/a");
+    expect(performance.now() - start).toBeLessThan(600);
   });
 
   it("retains exactly 1,000 matches", () => {
