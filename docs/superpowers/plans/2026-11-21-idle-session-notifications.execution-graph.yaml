@@ -105,8 +105,8 @@ tasks:
     exclusive_resources: []
     produces:
       - id: IF-CTRL
-        signature: "export class BrowserNotificationController { start(): () => void }"
-        sha256: 17ab94e466e5cee6cc04ca200c280fc9074ddc41a9496a3e8a12f78a5142fc61
+        signature: "export declare class BrowserNotificationController implements BrowserNotificationControllerPort { constructor(options: BrowserNotificationControllerOptions); readonly snapshot: BrowserNotificationControllerSnapshot; connect(): void }"
+        sha256: b1381fa0f590e052f9049d8572d423bcb36c542ab2532c7f9b9674984126bdfb
     consumes:
       - id: IF-CAND
         sha256: b252d5b00730dc7d5e50420bbe367f3f0089b4397485a963c9f260d825f6629f
@@ -132,8 +132,8 @@ tasks:
     exclusive_resources: []
     produces:
       - id: IF-NAV
-        signature: "export function resolveAlertTarget(alert: BrowserAlertIdentity): Promise<ResolveAlertTargetResult>"
-        sha256: e146f201acf941732a2ecb16f6754f28a34ea136021713cb3b3a053b89620284
+        signature: "export declare function resolveAlertTarget(identity: BrowserAlertSessionIdentity, catalog: BrowserAlertTargetCatalog): Promise<ResolveAlertTargetResult>"
+        sha256: 0766b33bc3216558726001b7c6ac37dd71f94afac763d848a2a5367b4f77bf13
     consumes:
       - id: IF-CAND
         sha256: b252d5b00730dc7d5e50420bbe367f3f0089b4397485a963c9f260d825f6629f
@@ -156,9 +156,9 @@ tasks:
       []
     consumes:
       - id: IF-CTRL
-        sha256: 17ab94e466e5cee6cc04ca200c280fc9074ddc41a9496a3e8a12f78a5142fc61
+        sha256: b1381fa0f590e052f9049d8572d423bcb36c542ab2532c7f9b9674984126bdfb
       - id: IF-NAV
-        sha256: e146f201acf941732a2ecb16f6754f28a34ea136021713cb3b3a053b89620284
+        sha256: 0766b33bc3216558726001b7c6ac37dd71f94afac763d848a2a5367b4f77bf13
     validation:
       - argv: ["npx", "vitest", "run", "src/client/src/components/PiWebUiApp.browserAlerts.test.ts"]
         cwd: .
@@ -184,7 +184,7 @@ tasks:
       []
     consumes:
       - id: IF-CTRL
-        sha256: 17ab94e466e5cee6cc04ca200c280fc9074ddc41a9496a3e8a12f78a5142fc61
+        sha256: b1381fa0f590e052f9049d8572d423bcb36c542ab2532c7f9b9674984126bdfb
     validation:
       - argv: ["npx", "vitest", "run", "src/client/src/components/settings/SettingsNotificationsPanel.test.ts", "src/client/src/components/SettingsDialog.notifications.test.ts", "src/client/src/settingsRoute.test.ts"]
         cwd: .
@@ -219,11 +219,11 @@ interfaces:
       signature: "export function queryViewer(identity: string, timeoutMs: number): Promise<boolean>"
       sha256: bfc6c8509ebd80fecc4a5eb5d9d78558c6aa70ffa2c7880274a30eb703802f7b
     - id: IF-CTRL
-      signature: "export class BrowserNotificationController { start(): () => void }"
-      sha256: 17ab94e466e5cee6cc04ca200c280fc9074ddc41a9496a3e8a12f78a5142fc61
+      signature: "export declare class BrowserNotificationController implements BrowserNotificationControllerPort { constructor(options: BrowserNotificationControllerOptions); readonly snapshot: BrowserNotificationControllerSnapshot; connect(): void }"
+      sha256: b1381fa0f590e052f9049d8572d423bcb36c542ab2532c7f9b9674984126bdfb
     - id: IF-NAV
-      signature: "export function resolveAlertTarget(alert: BrowserAlertIdentity): Promise<ResolveAlertTargetResult>"
-      sha256: e146f201acf941732a2ecb16f6754f28a34ea136021713cb3b3a053b89620284
+      signature: "export declare function resolveAlertTarget(identity: BrowserAlertSessionIdentity, catalog: BrowserAlertTargetCatalog): Promise<ResolveAlertTargetResult>"
+      sha256: 0766b33bc3216558726001b7c6ac37dd71f94afac763d848a2a5367b4f77bf13
   consumes:
     - id: IF-CAND
       sha256: b252d5b00730dc7d5e50420bbe367f3f0089b4397485a963c9f260d825f6629f
@@ -250,11 +250,11 @@ interfaces:
       sha256: b252d5b00730dc7d5e50420bbe367f3f0089b4397485a963c9f260d825f6629f
       task: T-006
     - id: IF-CTRL
-      sha256: 17ab94e466e5cee6cc04ca200c280fc9074ddc41a9496a3e8a12f78a5142fc61
+      sha256: b1381fa0f590e052f9049d8572d423bcb36c542ab2532c7f9b9674984126bdfb
       task: T-007
     - id: IF-NAV
-      sha256: e146f201acf941732a2ecb16f6754f28a34ea136021713cb3b3a053b89620284
+      sha256: 0766b33bc3216558726001b7c6ac37dd71f94afac763d848a2a5367b4f77bf13
       task: T-007
     - id: IF-CTRL
-      sha256: 17ab94e466e5cee6cc04ca200c280fc9074ddc41a9496a3e8a12f78a5142fc61
+      sha256: b1381fa0f590e052f9049d8572d423bcb36c542ab2532c7f9b9674984126bdfb
       task: T-008
