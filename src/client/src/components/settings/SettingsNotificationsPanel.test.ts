@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { BrowserNotificationAvailability, BrowserNotificationControllerSnapshot } from "../../browserNotifications/controller";
+import { BrowserNotificationController, type BrowserNotificationAvailability, type BrowserNotificationControllerSnapshot, type BrowserNotificationHandle } from "../../browserNotifications/controller";
+import { BrowserNotificationCandidates } from "../../browserNotifications/completionCandidates";
+import { createBrowserNotificationPreferenceStore, type BrowserNotificationStorage } from "../../browserNotifications/preferences";
+import type { BrowserNotificationClaimStore } from "../../browserNotifications/claimStore";
 import { SettingsNotificationsPanel } from "./SettingsNotificationsPanel";
 
 const SEPARATION = "Browser notifications are separate from the session notification inbox shown in chat.";
@@ -206,6 +209,72 @@ describe("settings-notifications-panel", () => {
     expect(disabledTest).not.toHaveBeenCalled();
   });
 
+  it("retries_a_failed_disable_through_the_panel_after_storage_recovers", async () => {
+    let stored = '{"version":1,"enabled":true}';
+    let failWrite = true;
+    const write = vi.fn((_key: string, value: string) => {
+      if (failWrite) throw new Error("storage unavailable");
+      stored = value;
+    });
+    const fixture = await mountControllerPanel({ getItem: () => stored, setItem: write });
+    const toggle = fixture.panel.shadowRoot?.querySelector<HTMLInputElement>("input[role='switch']");
+    if (toggle === null || toggle === undefined) throw new Error("Notification switch is unavailable");
+    expect(toggle.checked).toBe(true);
+    toggle.click();
+    await fixture.panel.updateComplete;
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(stored).toBe('{"version":1,"enabled":true}');
+    expect(fixture.controller.snapshot.preference.enabled).toBe(false);
+    expect(fixture.controller.snapshot.availability.preferenceStorage).toEqual({ state: "unavailable", reason: "write-failed" });
+
+    failWrite = false;
+    await fixture.controller.refreshAvailability();
+    await fixture.panel.updateComplete;
+    expect(fixture.controller.snapshot.preference.enabled).toBe(false);
+    const panelRoot = fixture.panel.shadowRoot;
+    if (panelRoot === null) throw new Error("Notification panel shadow root is unavailable");
+    const retry = [...panelRoot.querySelectorAll<HTMLButtonElement>("button")]
+      .find((button) => button.textContent.includes("Retry disabling notifications"));
+    expect(retry).toBeDefined();
+    retry?.click();
+    await fixture.panel.updateComplete;
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(stored).toBe('{"version":1,"enabled":false}');
+    expect(fixture.controller.snapshot.preference.enabled).toBe(false);
+    expect(fixture.controller.snapshot.availability.preferenceStorage).toEqual({ state: "available" });
+    expect(toggle.disabled).toBe(false);
+    fixture.controller.dispose();
+  });
+
+  it("shows_late_test_notification_errors_instead_of_success", async () => {
+    const fixture = await mountControllerPanel({
+      getItem: () => '{"version":1,"enabled":true}',
+      setItem: () => undefined,
+    });
+    const button = fixture.panel.shadowRoot?.querySelector<HTMLButtonElement>("button");
+    if (button === null || button === undefined) throw new Error("Test button is unavailable");
+    button.click();
+    await vi.waitFor(async () => { expect(await renderedPanelText(fixture.panel)).toContain("Test notification created."); });
+    fixture.handle.onerror?.(new Event("error"));
+    const text = await renderedPanelText(fixture.panel);
+    expect(text).toContain("The browser could not create the test notification.");
+    expect(text).not.toContain("Test notification created.");
+    fixture.controller.dispose();
+  });
+
+  it("reports_a_rejected_test_callback_until_the_controller_reports_a_new_result", async () => {
+    const panel = await mount(snapshot({ testResult: "constructed" }), () => Promise.reject(new Error("test action failed")));
+    panel.shadowRoot?.querySelector<HTMLButtonElement>("button")?.click();
+    await Promise.resolve();
+    let text = await renderedPanelText(panel);
+    expect(text).toContain("The browser could not create the test notification.");
+    expect(text).not.toContain("Test notification created.");
+    panel.state = snapshot({ testResult: "blocked" });
+    text = await renderedPanelText(panel);
+    expect(text).toContain("Enable browser notifications and allow browser permission before testing.");
+    expect(text).not.toContain("The browser could not create the test notification.");
+  });
+
   it("panel_disable_is_available_for_previously_enabled_unavailable_state", async () => {
     const onSetEnabled = vi.fn(() => Promise.resolve());
     const panel = await mount(snapshot({
@@ -223,6 +292,56 @@ describe("settings-notifications-panel", () => {
     expect(onSetEnabled).toHaveBeenCalledWith(false);
   });
 });
+
+async function mountControllerPanel(storage: BrowserNotificationStorage): Promise<{
+  panel: SettingsNotificationsPanel;
+  controller: BrowserNotificationController;
+  handle: BrowserNotificationHandle;
+}> {
+  const panel = new SettingsNotificationsPanel();
+  const handle: BrowserNotificationHandle = { onclick: null, onclose: null, onerror: null, close: () => undefined };
+  const claims: BrowserNotificationClaimStore = {
+    coordination: { state: "available" },
+    open: () => Promise.resolve({ state: "available" }),
+    prune: () => Promise.resolve({ ok: true, removed: 0 }),
+    tryClaim: () => { throw new Error("Unexpected claim"); },
+    markBlocked: () => { throw new Error("Unexpected blocked claim"); },
+    close: () => undefined,
+  };
+  const controller = new BrowserNotificationController({
+    preferences: createBrowserNotificationPreferenceStore(storage),
+    candidates: new BrowserNotificationCandidates(),
+    claims,
+    createViewerChannel: () => ({
+      availability: "available",
+      query: () => Promise.resolve("not-viewing"),
+      setClosing: () => undefined,
+      publishPreferenceChanged: () => undefined,
+      close: () => undefined,
+    }),
+    notification: {
+      permission: () => "granted",
+      requestPermission: () => Promise.resolve("granted"),
+      create: () => handle,
+    },
+    isSecureContext: () => true,
+    document,
+    pageEvents: window,
+    clock: { now: () => Date.now(), setTimeout: (callback, delay) => window.setTimeout(callback, delay), clearTimeout: (id) => { window.clearTimeout(id); } },
+    isActiveChat: () => false,
+    resolveNames: () => ({ sessionName: undefined, projectName: undefined }),
+    focusWindow: () => undefined,
+    navigate: () => Promise.resolve(),
+    onChange: (state) => { panel.state = state; },
+  });
+  panel.onSetEnabled = (enabled) => controller.setEnabled(enabled);
+  panel.onTest = () => controller.sendTestNotification();
+  document.body.append(panel);
+  controller.connect();
+  await controller.refreshAvailability();
+  await panel.updateComplete;
+  return { panel, controller, handle };
+}
 
 async function renderedPanelText(panel: SettingsNotificationsPanel): Promise<string> {
   await panel.updateComplete;

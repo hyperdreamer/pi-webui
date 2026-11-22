@@ -1,3 +1,4 @@
+// @vitest-environment jsdom
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { AppState } from "../appState";
 import { initialAppState } from "../appState";
@@ -14,59 +15,133 @@ import type { BrowserRealtimeEvent } from "../sessionSocket";
 import { readRoute } from "../route";
 import { isTemplateResult, templateValueAfterMarker } from "../templateInspection.testSupport";
 import { PiWebUiApp, type PiWebUiAppDependencies } from "./PiWebUiApp";
+import type { ActionPalette } from "./ActionPalette";
+import type { SettingsDialog } from "./SettingsDialog";
 
 afterEach(() => {
-  vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  document.body.replaceChildren();
+  vi.restoreAllMocks();
+  window.history.replaceState({}, "", "/");
 });
 
 describe("PiWebUiApp browser notifications", () => {
   it("settings_receives_origin_scoped_controller_state", async () => {
-    const recording = createRecordingControllerFactory();
-    const app = createApp({ createBrowserNotificationController: recording.factory }).app;
-    if (!Reflect.set(app, "getBoundingClientRect", () => ({ width: 0 }))) throw new Error("Could not stub app layout measurement");
+    const recording = createRecordingControllerFactory({
+      ...unavailableAvailability(),
+      notificationApi: "supported",
+      secureContext: true,
+      permission: "granted",
+      coordination: { state: "available" },
+    });
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: false, media: query, addEventListener: () => undefined, removeEventListener: () => undefined,
+    }));
+    vi.stubGlobal("requestAnimationFrame", () => 1);
+    vi.stubGlobal("fetch", () => Promise.reject(new Error("settings loader unavailable")));
+    const app = new PiWebUiApp({ createBrowserNotificationController: recording.factory });
     const local = machine("local", "Local");
     const remote = machine("remote", "Remote");
-    if (!Reflect.set(app, "state", { ...initialAppState(), machines: [local, remote], selectedMachine: local })) {
-      throw new Error("Could not install app machine state");
-    }
+    setAppState(app, { ...initialAppState(), machines: [local, remote], selectedMachine: local });
     if (!Reflect.set(app, "unreadConnected", true)) throw new Error("Could not connect unread state");
     invokePrivateVoid(app, "connectBrowserNotifications");
     const record = recording.controllers[0];
     if (record === undefined) throw new Error("Browser notification controller was not recorded");
-    const originalController: unknown = Reflect.get(app, "browserNotifications");
-    const expectedSnapshot = record.controller.snapshot;
+    document.body.append(app);
+    await app.updateComplete;
 
-    const settingsActions = () => {
-      if (!Reflect.set(app, "settingsSection", "notifications")) throw new Error("Could not open notification settings");
-      const rendered = app.render();
-      if (!isTemplateResult(rendered)) throw new Error("PiWebUiApp did not render a template");
-      expect(templateValueAfterMarker(rendered, ".browserNotificationState=")).toBe(expectedSnapshot);
-      const setEnabled: unknown = templateValueAfterMarker(rendered, ".onSetBrowserNotificationsEnabled=");
-      const sendTest: unknown = templateValueAfterMarker(rendered, ".onTestBrowserNotification=");
-      if (typeof setEnabled !== "function" || typeof sendTest !== "function") {
-        throw new Error("Browser notification settings actions were not bound");
-      }
-      return { setEnabled, sendTest };
+    const openNotifications = async () => {
+      updateAppState(app, { actionPaletteOpen: true });
+      await app.updateComplete;
+      const palette = app.renderRoot.querySelector<ActionPalette>("action-palette");
+      if (palette === null) throw new Error("Action palette was not mounted");
+      await palette.updateComplete;
+      const paletteRoot = palette.shadowRoot;
+      if (paletteRoot === null) throw new Error("Action palette shadow root was not mounted");
+      const open = [...paletteRoot.querySelectorAll<HTMLButtonElement>("button")]
+        .find((button) => button.textContent.includes("Open Settings"));
+      if (open === undefined) throw new Error("Open Settings action was not rendered");
+      open.click();
+      await Promise.resolve();
+      await app.updateComplete;
+      const dialog = app.renderRoot.querySelector<SettingsDialog>("settings-dialog");
+      if (dialog === null) throw new Error("Settings dialog was not mounted");
+      await dialog.updateComplete;
+      const dialogRoot = dialog.shadowRoot;
+      if (dialogRoot === null) throw new Error("Settings shadow root was not mounted");
+      const notifications = [...dialogRoot.querySelectorAll<HTMLButtonElement>("nav button")]
+        .find((button) => button.textContent.includes("Notifications"));
+      if (notifications === undefined) throw new Error("Notifications navigation was not rendered");
+      notifications.click();
+      await app.updateComplete;
+      await dialog.updateComplete;
+      const panel = dialog.shadowRoot?.querySelector("settings-notifications-panel");
+      if (panel === null || panel === undefined) throw new Error("Notifications panel was not mounted");
+      await panel.updateComplete;
+      return { dialog, panel };
     };
 
-    const localActions = settingsActions();
-    await Reflect.apply(localActions.setEnabled, undefined, [true]);
-    await Reflect.apply(localActions.sendTest, undefined, []);
-    if (!Reflect.set(app, "settingsSection", undefined)) throw new Error("Could not close notification settings");
-    if (!Reflect.set(app, "state", { ...appState(app), selectedMachine: remote })) throw new Error("Could not select remote machine");
-    const remoteActions = settingsActions();
-    const remoteRender = app.render();
-    if (!isTemplateResult(remoteRender)) throw new Error("PiWebUiApp did not render a template");
-    expect(templateValueAfterMarker(remoteRender, ".browserNotificationState=")).toBe(expectedSnapshot);
-    await Reflect.apply(remoteActions.setEnabled, undefined, [false]);
-    await Reflect.apply(remoteActions.sendTest, undefined, []);
+    const first = await openNotifications();
+    expect(first.dialog.machine).toEqual(local);
+    expect(first.panel.state).toEqual(record.controller.snapshot);
+    const firstToggle = first.panel.shadowRoot?.querySelector<HTMLInputElement>("input[role='switch']");
+    if (firstToggle === null || firstToggle === undefined) throw new Error("Notification switch was not rendered");
+    firstToggle.click();
+    await app.updateComplete;
+    await first.dialog.updateComplete;
+    await first.panel.updateComplete;
+    expect(record.controller.snapshot.preference.enabled).toBe(true);
+    expect(first.panel.state?.preference.enabled).toBe(true);
+    first.panel.shadowRoot?.querySelector<HTMLButtonElement>("button")?.click();
+    const close = first.dialog.shadowRoot?.querySelector<HTMLButtonElement>("button[aria-label='Close settings']");
+    if (close === null || close === undefined) throw new Error("Settings close action was not rendered");
+    close.click();
+    await app.updateComplete;
+    expect(app.renderRoot.querySelector("settings-dialog")).toBeNull();
+    expect(first.dialog.isConnected).toBe(false);
+    expect(record.controller.snapshot.preference.enabled).toBe(true);
+    expect(record.events).not.toContainEqual(["dispose"]);
 
-    expect(Reflect.get(app, "browserNotifications")).toBe(originalController);
+    const machines: unknown = Reflect.get(app, "machines");
+    const projects: unknown = Reflect.get(app, "projects");
+    if (typeof machines !== "object" || machines === null || typeof projects !== "object" || projects === null) {
+      throw new Error("Machine or project controller is unavailable");
+    }
+    if (!Reflect.set(projects, "loadProjects", () => Promise.resolve(false))) throw new Error("Could not stub project loading");
+    if (!Reflect.set(machines, "refreshMachineHealth", () => Promise.resolve())) throw new Error("Could not stub machine health");
+    if (!Reflect.set(machines, "refreshMachineRuntime", () => Promise.resolve())) throw new Error("Could not stub machine runtime");
+    const selectMachine: unknown = Reflect.get(machines, "selectMachine");
+    if (typeof selectMachine !== "function") throw new Error("Machine selection is unavailable");
+    await Reflect.apply(selectMachine, machines, [remote]);
+    await app.updateComplete;
+    const second = await openNotifications();
+    expect(second.dialog).not.toBe(first.dialog);
+    expect(second.dialog.machine).toEqual(remote);
+    expect(second.panel.state).toEqual(record.controller.snapshot);
+    expect(second.panel.state?.preference.enabled).toBe(true);
+    expect(second.panel.shadowRoot?.querySelector<HTMLInputElement>("input[role='switch']")?.checked).toBe(true);
+    expect(Reflect.get(app, "browserNotifications")).toBe(record.controller);
+    expect(recording.controllers).toHaveLength(1);
+    second.panel.shadowRoot?.querySelector<HTMLButtonElement>("button")?.click();
     expect(record.events).toContainEqual(["enabled", true]);
-    expect(record.events).toContainEqual(["enabled", false]);
     expect(record.events.filter((event) => event[0] === "test")).toHaveLength(2);
-    expect(record.events.some((event) => event[0] === "permission")).toBe(false);
+    invokePrivateVoid(app, "disconnectBrowserNotifications");
+  });
+
+  it("notification_names_are_scoped_to_the_candidates_machine_and_workspace", () => {
+    const recording = createRecordingControllerFactory();
+    const app = createApp({ createBrowserNotificationController: recording.factory }).app;
+    const localSession = session("same-id", "/repo", { name: "Local session" });
+    const localProject = { ...projectRecord("project", "/repo"), name: "Local project" };
+    installSelectedState(app, localSession, localProject, workspaceRecord("workspace", localProject.id, "/repo"), "chat");
+    if (!Reflect.set(app, "unreadConnected", true)) throw new Error("Could not connect unread state");
+    invokePrivateVoid(app, "connectBrowserNotifications");
+    const resolveNames = recording.options[0]?.resolveNames;
+    if (resolveNames === undefined) throw new Error("Browser notification name resolver was not captured");
+
+    expect(resolveNames(alertIdentity("local", localSession))).toEqual({ sessionName: "Local session", projectName: "Local project" });
+    expect(resolveNames(alertIdentity("remote", localSession))).toEqual({ sessionName: undefined, projectName: undefined });
+    expect(resolveNames({ machineId: "local", sessionId: localSession.id, workspacePath: "/other" })).toEqual({ sessionName: undefined, projectName: undefined });
     invokePrivateVoid(app, "disconnectBrowserNotifications");
   });
 
@@ -424,7 +499,7 @@ interface ActivationCalls {
   targetSession: SessionInfo;
 }
 
-function createRecordingControllerFactory(): {
+function createRecordingControllerFactory(availability = unavailableAvailability()): {
   factory: NonNullable<PiWebUiAppDependencies["createBrowserNotificationController"]>;
   controllers: RecordingController[];
   options: Parameters<NonNullable<PiWebUiAppDependencies["createBrowserNotificationController"]>>[0][];
@@ -433,9 +508,9 @@ function createRecordingControllerFactory(): {
   const options: Parameters<NonNullable<PiWebUiAppDependencies["createBrowserNotificationController"]>>[0][] = [];
   const factory: NonNullable<PiWebUiAppDependencies["createBrowserNotificationController"]> = (controllerOptions) => {
     const events: unknown[][] = [];
-    const snapshot: BrowserNotificationControllerSnapshot = {
+    let snapshot: BrowserNotificationControllerSnapshot = {
       preference: { version: 1, enabled: false },
-      availability: unavailableAvailability(),
+      availability,
       enabling: false,
       testing: false,
       testResult: "idle",
@@ -447,7 +522,12 @@ function createRecordingControllerFactory(): {
       acceptSnapshot: (epoch) => { events.push(["snapshot", epoch.machineId, epoch.catalogId, epoch.catalogRevision]); },
       setCapability: (machineId, capability) => { events.push(["capability", machineId, capability]); },
       retainMachines: (machineIds) => { events.push(["retain", [...machineIds]]); },
-      setEnabled: (enabled) => { events.push(["enabled", enabled]); return Promise.resolve(); },
+      setEnabled: (enabled) => {
+        events.push(["enabled", enabled]);
+        snapshot = { ...snapshot, preference: { version: 1, enabled } };
+        controllerOptions.onChange(snapshot);
+        return Promise.resolve();
+      },
       refreshAvailability: () => Promise.resolve(),
       sendTestNotification: () => { events.push(["test"]); return Promise.resolve("constructed" as const); },
       dispose: () => { events.push(["dispose"]); },

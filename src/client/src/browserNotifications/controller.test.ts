@@ -767,6 +767,42 @@ describe("BrowserNotificationController", () => {
     }
   });
 
+  it("pagehide_closes_viewer_channel_and_persisted_pageshow_recreates_it", async () => {
+    const channels: TestBroadcastChannel[] = [];
+    const clock = new TestClock();
+    const harness = createController({
+      clock,
+      isActiveChat: () => true,
+      createViewerChannel: (isViewing, onPreferenceChanged) => createBrowserNotificationViewerChannel({
+        origin: "https://pi.example",
+        createBroadcastChannel: () => {
+          const channel = new TestBroadcastChannel();
+          channels.push(channel);
+          return channel;
+        },
+        clock,
+        createQueryId: () => "local-query",
+        isViewing,
+        onPreferenceChanged,
+      }),
+    });
+    await prepare(harness);
+    const first = channels[0];
+    if (first === undefined) throw new Error("Initial viewer channel was not created");
+    harness.pageEvents.dispatch("pagehide");
+    expect(first.close).toHaveBeenCalledOnce();
+    const restored = new Event("pageshow");
+    Object.defineProperty(restored, "persisted", { value: true });
+    harness.pageEvents.dispatch("pageshow", restored);
+    expect(channels).toHaveLength(2);
+    const second = channels[1];
+    if (second === undefined) throw new Error("Restored viewer channel was not created");
+    second.receive({ kind: "viewer-query", queryId: "restored", identity: '["local","catalog-a","session-1","/repo",1]' });
+    expect(second.posted).toEqual([{ kind: "viewer-reply", queryId: "restored", viewing: true }]);
+    harness.controller.dispose();
+    await flush();
+  });
+
   it("closing_and_bfcache_viewer_lifecycle_is_current", async () => {
     const channel = new TestBroadcastChannel();
     const clock = new TestClock();

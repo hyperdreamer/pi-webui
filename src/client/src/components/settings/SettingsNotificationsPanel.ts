@@ -21,7 +21,7 @@ export class SettingsNotificationsPanel extends LitElement {
   @property({ attribute: false }) onSetEnabled?: (enabled: boolean) => Promise<void>;
   @property({ attribute: false }) onTest?: () => Promise<BrowserNotificationTestResult>;
   @state() private testPending = false;
-  @state() private testResult: BrowserNotificationTestResult | undefined;
+  @state() private testResult: { value: BrowserNotificationTestResult; controllerResult: BrowserNotificationControllerSnapshot["testResult"] | undefined } | undefined;
 
   override render(): TemplateResult {
     return html`
@@ -48,6 +48,9 @@ export class SettingsNotificationsPanel extends LitElement {
           </dl>
           <div class="test-control">
             <button type="button" ?disabled=${this.testDisabled()} @click=${() => { void this.sendTest(); }}>Send test notification</button>
+            ${this.state?.availability.preferenceStorage.state === "unavailable" ? html`
+              <button type="button" ?disabled=${this.onSetEnabled === undefined} @click=${() => { void this.onSetEnabled?.(false); }}>Retry disabling notifications</button>
+            ` : null}
           </div>
           <section class="information" aria-label="Browser notification conditions">
             <h3>When alerts appear</h3>
@@ -115,10 +118,15 @@ export class SettingsNotificationsPanel extends LitElement {
     if (onTest === undefined) return;
     this.testPending = true;
     this.testResult = undefined;
+    const previousControllerResult = this.state?.testResult;
     try {
-      this.testResult = await onTest();
+      const value = await onTest();
+      const controllerResult = this.state?.testResult;
+      if (controllerResult === previousControllerResult || controllerResult === "idle" || controllerResult === undefined) {
+        this.testResult = { value, controllerResult };
+      }
     } catch {
-      this.testResult = "failed";
+      this.testResult = { value: "failed", controllerResult: this.state?.testResult };
     } finally {
       this.testPending = false;
     }
@@ -168,7 +176,9 @@ export class SettingsNotificationsPanel extends LitElement {
     if (this.testPending || state.testing) {
       notices.push({ type: "availability", role: "status", content: "Creating test notification…" });
     } else {
-      const result = this.testResult ?? state.testResult;
+      const result = this.testResult?.controllerResult === state.testResult
+        ? this.testResult.value
+        : state.testResult;
       if (result === "constructed") notices.push({ type: "success", role: "status", content: "Test notification created." });
       else if (result === "blocked") notices.push({ type: "info", role: "status", content: "Enable browser notifications and allow browser permission before testing." });
       else if (result === "failed") notices.push({ type: "error", content: "The browser could not create the test notification." });

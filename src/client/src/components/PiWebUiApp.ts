@@ -902,6 +902,9 @@ export class PiWebUiApp extends LitElement {
   }
 
   private browserNotificationNames(identity: BrowserAlertSessionIdentity): BrowserNotificationNames {
+    if (selectedMachineId(this.state) !== identity.machineId) {
+      return { sessionName: undefined, projectName: undefined };
+    }
     const session = [...this.state.sessions, ...this.state.projectSessions].find((candidate) => (
       candidate.id === identity.sessionId && candidate.cwd === identity.workspacePath
     ));
