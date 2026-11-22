@@ -3,8 +3,9 @@ import {
   canonicalSessionLinkTarget,
   extractSessionLinks,
   projectLiveEvent,
-  projectVisibleParts,
+  projectLiveVisibleParts,
   type SessionLinkLiveAccumulator,
+  type SessionLinkVisiblePart,
 } from "../../../shared/sessionLinks";
 import type {
   PluginSessionArtifactErrorCode,
@@ -20,6 +21,8 @@ import type { SelectedSessionObserver } from "./sessionController";
 const MAX_LIVE_JOURNAL_EVENTS = 2_000;
 const MAX_LIVE_JOURNAL_BYTES = 4 * 1024 * 1024;
 const MAX_LINK_ROWS = 400;
+const MAX_PROJECTED_MESSAGE_BYTES = 256 * 1024;
+const MAX_PROJECTED_PARTS = 1_000;
 const DEFAULT_PROBE_BYTES = 8_192;
 const MAX_ARTIFACT_BYTES = 2 * 1024 * 1024;
 const LIVE_MESSAGE_SENTINEL = 2_147_483_647;
@@ -40,11 +43,11 @@ interface LiveJournalEntry {
   sequence: number | undefined;
   pendingIndex: number;
   bytes: number;
+  truncated: boolean;
 }
 
 interface LiveCompletion {
-  text: string;
-  source: PluginSessionLink["source"];
+  parts: readonly SessionLinkVisiblePart[];
   sequence: number | undefined;
   event: SessionUiEvent;
 }
@@ -100,13 +103,16 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
   private readonly featureOperations = new Set<FeatureOperation>();
   private readonly readRevisions = new Map<string, number>();
   private readonly seenEventKeys = new Set<string>();
-  private readonly completedToolCallIds = new Set<string>();
   private readonly liveAccumulator: SessionLinkLiveAccumulator = {};
+  private branchEpochCounter = 0;
+  private featureGeneration = 0;
+  private shellBytes = 0;
   private active: ActiveSession | undefined;
   private snapshotValue: PluginSessionLinkSnapshot = IDLE_SNAPSHOT;
   private readOperation: ReadOperation | undefined;
   private readOperationRevision = 0;
   private latestSocketIncarnation: number | undefined;
+  private subscribedIncarnation: number | undefined;
   private currentReadRevision = -1;
   private authoritativeSeq: number | undefined;
   private journal: LiveJournalEntry[] = [];
@@ -127,7 +133,7 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
 
   selected(target: { machineId: string; sessionId: string; cwd: string; selectionSeq: number }): void {
     this.abortAllWork();
-    const branchEpoch = this.snapshotValue.branchEpoch + 1;
+    const branchEpoch = ++this.branchEpochCounter;
     this.latestSocketIncarnation = undefined;
     this.currentReadRevision = -1;
     this.authoritativeSeq = undefined;
@@ -176,7 +182,7 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
     this.abortAllWork();
     const active = this.active;
     if (active === undefined) return;
-    const branchEpoch = active.branchEpoch + 1;
+    const branchEpoch = ++this.branchEpochCounter;
     this.active = { ...active, branchEpoch };
     this.latestSocketIncarnation = undefined;
     this.currentReadRevision = -1;
@@ -208,74 +214,81 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
     if (!isLinkLiveEvent(event)) return;
 
     const eventKey = context.seq === undefined ? undefined : `${String(context.socketIncarnation)}:${String(context.seq)}`;
-    if (eventKey !== undefined && this.seenEventKeys.has(eventKey)) return;
-    if (eventKey !== undefined) this.seenEventKeys.add(eventKey);
-
-    let completion: LiveCompletion | undefined;
-    if (event.type === "message.end" && isToolResultMessage(event.message)) {
-      const toolCallId = stringProperty(event.message, "toolCallId");
-      if (toolCallId !== undefined && this.completedToolCallIds.has(toolCallId)) return;
-      if (toolCallId !== undefined) this.completedToolCallIds.add(toolCallId);
-      const toolName = stringProperty(event.message, "toolName");
-      const text = projectVisibleParts(event.message).map((part) => part.text).join("\n");
-      if (text !== "") completion = { text, source: { kind: "tool", ...(toolName === undefined ? {} : { toolName }) }, sequence: context.seq, event };
-    } else {
-      const projected = projectLiveEvent(event, this.liveAccumulator);
-      if (projected !== undefined) {
-        completion = {
-          text: projected.completedText,
-          source: liveSourceForEvent(event),
-          sequence: context.seq,
-          event,
-        };
-        if (event.type === "tool.end") this.completedToolCallIds.add(event.toolCallId);
+    if (eventKey !== undefined && (this.seenEventKeys.has(eventKey) || this.journal.some((entry) => entry.sequence === context.seq))) return;
+    if (eventKey !== undefined) {
+      this.seenEventKeys.add(eventKey);
+      if (this.seenEventKeys.size > MAX_LIVE_JOURNAL_EVENTS) {
+        const oldest = this.seenEventKeys.values().next().value;
+        if (oldest !== undefined) this.seenEventKeys.delete(oldest);
       }
     }
-    if (completion === undefined) return;
-    if (this.authoritativeSeq !== undefined && completion.sequence !== undefined && completion.sequence <= this.authoritativeSeq) return;
-    this.recordCompletion(completion);
+
+    if (event.type === "shell.start") {
+      this.shellBytes = new TextEncoder().encode(event.command).byteLength;
+      if (this.shellBytes > MAX_LIVE_JOURNAL_BYTES) {
+        this.recoverDroppedJournal();
+        return;
+      }
+      projectLiveEvent(event, this.liveAccumulator);
+      return;
+    }
+    if (event.type === "shell.chunk") {
+      if (this.liveAccumulator.shell === undefined) return;
+      this.shellBytes += new TextEncoder().encode(event.chunk).byteLength;
+      if (this.shellBytes > MAX_LIVE_JOURNAL_BYTES) {
+        this.recoverDroppedJournal();
+        return;
+      }
+      projectLiveEvent(event, this.liveAccumulator);
+      return;
+    }
+    if (event.type === "shell.end" && this.liveAccumulator.shell === undefined) {
+      void this.refresh();
+      return;
+    }
+    const parts = projectLiveVisibleParts(event, this.liveAccumulator);
+    if (event.type === "shell.end") this.shellBytes = 0;
+    if (parts === undefined || parts.length === 0) return;
+    if (this.authoritativeSeq !== undefined && context.seq !== undefined && context.seq <= this.authoritativeSeq) return;
+    this.recordCompletion({ parts, sequence: context.seq, event });
   }
 
   subscribed(target: { machineId: string; sessionId: string }): void {
     if (!this.matchesTarget(target.machineId, target.sessionId)) return;
+    if (this.latestSocketIncarnation !== undefined && this.subscribedIncarnation !== this.latestSocketIncarnation) {
+      this.subscribedIncarnation = this.latestSocketIncarnation;
+      this.readRevisions.set(this.readIdentity(), -1);
+      this.currentReadRevision = -1;
+      this.authoritativeSeq = undefined;
+    }
     void this.refresh();
   }
 
   joinOverflow(target: { machineId: string; sessionId: string }): void {
     if (!this.matchesTarget(target.machineId, target.sessionId)) return;
-    this.dropJournal();
-    void this.refresh();
+    this.retireFeatureOperations();
+    this.recoverDroppedJournal();
   }
 
   reconnected(target: { machineId: string; sessionId: string; socketIncarnation: number }): void {
     if (!this.matchesTarget(target.machineId, target.sessionId)) return;
-    this.setSocketIncarnation(target);
-    if (this.snapshotValue.status !== "loading") void this.refresh();
+    if (this.setSocketIncarnation(target)) void this.startRead(true);
+    else this.retireFeatureOperations();
   }
 
   sessionLinksIncarnation(target: { machineId: string; sessionId: string; socketIncarnation: number }): void {
     if (!this.matchesTarget(target.machineId, target.sessionId)) return;
-    const hadIncarnation = this.latestSocketIncarnation !== undefined;
-    const changed = this.setSocketIncarnation(target);
-    if (changed && hadIncarnation) {
-      this.readOperation?.controller.abort();
-      void this.refresh();
-      return;
-    }
-    if (this.snapshotValue.status !== "loading") void this.refresh();
+    if (this.setSocketIncarnation(target)) void this.startRead(true);
   }
 
   discarded(target: { machineId: string; sessionId: string }): void {
     if (!this.matchesTarget(target.machineId, target.sessionId)) return;
-    this.dropJournal();
-    void this.refresh();
+    this.retireFeatureOperations();
+    this.recoverDroppedJournal();
   }
 
   async refresh(): Promise<void> {
     if (this.active === undefined) return;
-    if (this.snapshotValue.status !== "loading") {
-      this.publish({ status: "loading", error: undefined, incompleteReason: undefined });
-    }
     await this.startRead(true);
   }
 
@@ -286,11 +299,18 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
     }
     if (!this.isCurrentLink(link)) return probeError(link, "stale", "This session link is stale.");
     const operation = this.createFeatureOperation(options?.signal);
+    const generation = this.featureGeneration;
     try {
       const result = link.kind === "url"
         ? await this.dependencies.urlProbe(link, maxBytes, operation.controller.signal)
         : await this.dependencies.artifactProbe(link, maxBytes, operation.controller.signal);
-      return this.isCurrentLink(link) ? result : probeError(link, "stale", "This session link is stale.");
+      options?.signal?.throwIfAborted();
+      return !operation.controller.signal.aborted && generation === this.featureGeneration && this.isCurrentLink(link)
+        ? result : probeError(link, "stale", "This session link is stale.");
+    } catch (error) {
+      options?.signal?.throwIfAborted();
+      if (operation.controller.signal.aborted || generation !== this.featureGeneration) return probeError(link, "stale", "This session link is stale.");
+      throw error;
     } finally {
       operation.cleanup();
     }
@@ -299,12 +319,19 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
   async read(link: PluginSessionLink, options?: { bypassCache?: boolean; signal?: AbortSignal }): Promise<PluginSessionArtifactResult> {
     if (!this.isCurrentLink(link)) return artifactError(link, "stale", "This session link is stale.");
     const operation = this.createFeatureOperation(options?.signal);
+    const generation = this.featureGeneration;
     try {
       const bypassCache = options?.bypassCache === true;
       const result = link.kind === "url"
         ? await this.dependencies.urlRead(link, bypassCache, operation.controller.signal)
         : await this.dependencies.artifactRead(link, bypassCache, operation.controller.signal);
-      return this.isCurrentLink(link) ? result : artifactError(link, "stale", "This session link is stale.");
+      options?.signal?.throwIfAborted();
+      return !operation.controller.signal.aborted && generation === this.featureGeneration && this.isCurrentLink(link)
+        ? result : artifactError(link, "stale", "This session link is stale.");
+    } catch (error) {
+      options?.signal?.throwIfAborted();
+      if (operation.controller.signal.aborted || generation !== this.featureGeneration) return artifactError(link, "stale", "This session link is stale.");
+      throw error;
     } finally {
       operation.cleanup();
     }
@@ -352,17 +379,18 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
       this.journalBytes = replay.reduce((total, entry) => total + entry.bytes, 0);
       this.nextPendingIndex = replay.length;
       this.journalOverflowed = false;
+      const truncated = response.truncated || replay.some((entry) => entry.truncated);
       this.publish({
-        status: response.truncated ? "incomplete" : "ready",
+        status: truncated ? "incomplete" : "ready",
         machineId: active.machineId,
         sessionId: active.sessionId,
         sessionCwd: response.cwd,
         messageCount: response.messageCount,
         branchEpoch: active.branchEpoch,
         links,
-        truncated: response.truncated,
+        truncated,
         error: undefined,
-        incompleteReason: response.truncated ? "scan-budget" : undefined,
+        incompleteReason: truncated ? "scan-budget" : undefined,
       });
     } catch (error) {
       if (!this.isCurrentRead(operation, active) || isAbortError(error)) return;
@@ -378,24 +406,26 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
   private recordCompletion(completion: LiveCompletion): void {
     const active = this.active;
     if (active === undefined) return;
-    const pendingIndex = this.nextPendingIndex;
-    this.nextPendingIndex += 1;
-    const rows = liveRows(completion, active.sessionId, active.branchEpoch);
     const bytes = serializedEventBytes(completion.event);
     if (this.journal.length >= MAX_LIVE_JOURNAL_EVENTS || this.journalBytes + bytes > MAX_LIVE_JOURNAL_BYTES) {
-      this.journalOverflowed = true;
-      this.dropJournal();
-      this.publish({ status: "incomplete", truncated: true, incompleteReason: "journal-overflow", error: undefined });
-      void this.startRead(true);
+      this.recoverDroppedJournal();
       return;
     }
-    const entry: LiveJournalEntry = { event: completion.event, rows, sequence: completion.sequence, pendingIndex, bytes };
+    const pendingIndex = this.nextPendingIndex;
+    this.nextPendingIndex += 1;
+    const projected = liveRows(completion, active.sessionId, active.branchEpoch);
+    const rows = projected.rows;
+    const entry: LiveJournalEntry = { event: completion.event, rows, sequence: completion.sequence, pendingIndex, bytes, truncated: projected.truncated };
     this.journal.push(entry);
     this.journalBytes += bytes;
     if (this.snapshotValue.status === "ready" || this.snapshotValue.status === "incomplete") {
       const materialized = rebaseRows(rows, this.snapshotValue.messageCount, pendingIndex);
       const links = mergeLinkRows(this.snapshotValue.links, materialized);
-      this.publish({ links });
+      this.publish({
+        links,
+        ...(projected.truncated && this.snapshotValue.incompleteReason !== "journal-overflow"
+          ? { status: "incomplete" as const, truncated: true, incompleteReason: "scan-budget" as const } : {}),
+      });
     }
   }
 
@@ -440,17 +470,14 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
 
   private setSocketIncarnation(target: { machineId: string; sessionId: string; socketIncarnation: number }): boolean {
     if (this.latestSocketIncarnation === target.socketIncarnation) return false;
-    const previous = this.latestSocketIncarnation;
     this.latestSocketIncarnation = target.socketIncarnation;
-    if (previous !== undefined) {
-      this.authoritativeSeq = undefined;
-      this.resetLiveState();
-    }
-    const pendingRead = this.readOperation;
-    if (previous === undefined && pendingRead?.incarnationAtStart === undefined) {
-      if (pendingRead !== undefined) pendingRead.incarnationAtStart = target.socketIncarnation;
-    }
+    this.subscribedIncarnation = undefined;
+    this.readOperation?.controller.abort();
+    this.retireFeatureOperations();
+    this.authoritativeSeq = undefined;
+    this.resetLiveState();
     this.currentReadRevision = -1;
+    this.readRevisions.clear();
     this.readRevisions.set(this.readIdentity(), -1);
     return true;
   }
@@ -461,7 +488,7 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
     this.nextPendingIndex = 0;
     this.journalOverflowed = false;
     this.seenEventKeys.clear();
-    this.completedToolCallIds.clear();
+    this.shellBytes = 0;
     delete this.liveAccumulator.assistantMessage;
     delete this.liveAccumulator.shell;
   }
@@ -471,13 +498,28 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
     this.journalBytes = 0;
     this.nextPendingIndex = 0;
     this.journalOverflowed = false;
+    this.seenEventKeys.clear();
+    this.shellBytes = 0;
+    delete this.liveAccumulator.assistantMessage;
+    delete this.liveAccumulator.shell;
+  }
+
+  private recoverDroppedJournal(): void {
+    this.dropJournal();
+    this.publish({ status: "incomplete", truncated: true, incompleteReason: "journal-overflow", error: undefined });
+    void this.startRead(true);
+  }
+
+  private retireFeatureOperations(): void {
+    this.featureGeneration += 1;
+    for (const operation of this.featureOperations) operation.controller.abort();
+    this.featureOperations.clear();
   }
 
   private abortAllWork(): void {
     this.readOperation?.controller.abort();
     this.readOperation = undefined;
-    for (const operation of this.featureOperations) operation.controller.abort();
-    this.featureOperations.clear();
+    this.retireFeatureOperations();
   }
 
   private isCurrentRead(operation: ReadOperation, active: ActiveSession): boolean {
@@ -487,7 +529,8 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
       && this.active.sessionId === active.sessionId
       && this.active.branchEpoch === active.branchEpoch
       && this.active.selectionSeq === active.selectionSeq
-      && (operation.incarnationAtStart === undefined || operation.incarnationAtStart === this.latestSocketIncarnation);
+      && !operation.controller.signal.aborted
+      && operation.incarnationAtStart === this.latestSocketIncarnation;
   }
 
   private matchesTarget(machineId: string, sessionId: string): boolean {
@@ -498,7 +541,7 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
     const active = this.active;
     if (active === undefined) return false;
     if (link.sessionId !== active.sessionId || link.branchEpoch !== active.branchEpoch) return false;
-    return this.snapshotValue.links.some((candidate) => candidate.id === link.id && candidate.target === link.target);
+    return this.snapshotValue.links.some((candidate) => linkIdentity(candidate) === linkIdentity(link));
   }
 
   private readIdentity(): string {
@@ -537,17 +580,21 @@ export async function probeSessionLinkUrl(link: PluginSessionLink, maxBytes: num
   try {
     external = await fetchExternal(link.target, signal, "default");
   } catch {
+    signal?.throwIfAborted();
     return probeError(link, "network", "The URL could not be fetched.");
   }
   try {
-    const mediaType = supportedMediaType(external.response);
-    if (mediaType === undefined) return probeError(link, "unsupported", "The artifact media type is unsupported.");
+    signal?.throwIfAborted();
     if (!isHttpUrl(external.response.url || link.target)) return probeError(link, "unsupported", "The artifact redirect target is unsupported.");
     if (!external.response.ok) return probeError(link, "status", `The URL returned HTTP ${String(external.response.status)}.`, external.response.status);
+    const mediaType = supportedMediaType(external.response);
+    if (mediaType === undefined) return probeError(link, "unsupported", "The artifact media type is unsupported.");
     const body = await readResponseBody(external.response, maxBytes);
+    signal?.throwIfAborted();
     const text = decodeBody(body.bytes, body.overflowed ? maxBytes : undefined);
     return { ok: true, link, text, bytes: body.observedBytes, truncated: body.overflowed, mediaType };
   } catch (error) {
+    signal?.throwIfAborted();
     return probeError(link, errorCodeForUrlBody(error), messageForUrlBody(error));
   } finally {
     external.cleanup();
@@ -560,9 +607,11 @@ export async function readSessionLinkUrl(link: PluginSessionLink, bypassCache: b
   try {
     external = await fetchExternal(link.target, signal, bypassCache ? "no-store" : "default");
   } catch {
+    signal?.throwIfAborted();
     return artifactError(link, "network", "The URL could not be fetched.");
   }
   try {
+    signal?.throwIfAborted();
     if (!isHttpUrl(external.response.url || link.target)) return artifactError(link, "unsupported", "The artifact redirect target is unsupported.");
     if (!external.response.ok) return artifactError(link, "status", `The URL returned HTTP ${String(external.response.status)}.`, external.response.status);
     const mediaType = supportedMediaType(external.response);
@@ -573,9 +622,11 @@ export async function readSessionLinkUrl(link: PluginSessionLink, bypassCache: b
       return artifactError(link, "too-large", "The artifact is larger than the supported limit.");
     }
     const body = await readResponseBody(external.response, MAX_ARTIFACT_BYTES);
+    signal?.throwIfAborted();
     if (body.overflowed) return artifactError(link, "too-large", "The artifact is larger than the supported limit.");
     const text = decodeBody(body.bytes);
     const sha256 = await sha256Hex(body.bytes);
+    signal?.throwIfAborted();
     const modifiedAt = external.response.headers.get("last-modified") ?? undefined;
     return {
       ok: true,
@@ -588,6 +639,7 @@ export async function readSessionLinkUrl(link: PluginSessionLink, bypassCache: b
       fetchedAt: new Date().toISOString(),
     };
   } catch (error) {
+    signal?.throwIfAborted();
     return artifactError(link, errorCodeForUrlBody(error), messageForUrlBody(error));
   } finally {
     external.cleanup();
@@ -717,32 +769,79 @@ function isLinkLiveEvent(event: SessionUiEvent): boolean {
     || event.type === "shell.end";
 }
 
-function liveSourceForEvent(event: SessionUiEvent): PluginSessionLink["source"] {
-  if (event.type === "tool.end") return { kind: "tool", toolName: event.toolName };
-  if (event.type === "shell.end") return { kind: "bash" };
-  return { kind: "assistant" };
+function liveRows(completion: LiveCompletion, sessionId: string, branchEpoch: number): { rows: PluginSessionLink[]; truncated: boolean } {
+  const rows: PluginSessionLink[] = [];
+  const evidence: { index: number; path: string; start: number }[] = [];
+  const assistantParts: string[] = [];
+  const encoder = new TextEncoder();
+  let assistantLength = 0;
+  let remaining = MAX_PROJECTED_MESSAGE_BYTES;
+  let truncated = completion.parts.length > MAX_PROJECTED_PARTS;
+  for (const [partIndex, part] of completion.parts.slice(0, MAX_PROJECTED_PARTS).entries()) {
+    if (remaining <= 0) {
+      truncated = true;
+      break;
+    }
+    const bytes = encoder.encode(part.text);
+    const limited = bytes.byteLength > remaining;
+    const text = limited ? new TextDecoder("utf-8", { fatal: true }).decode(bytes.slice(0, remaining), { stream: true }) : part.text;
+    remaining -= encoder.encode(text).byteLength;
+    const offset = assistantLength;
+    if (part.source.kind === "assistant") {
+      assistantParts.push(text);
+      assistantLength += text.length;
+    }
+    const matches = extractSessionLinks(text);
+    for (const [matchIndex, match] of matches.entries()) {
+      const canonical = canonicalSessionLinkTarget(match.target);
+      if (canonical === undefined) continue;
+      const ordinal = { message: LIVE_MESSAGE_SENTINEL, part: partIndex, match: matchIndex };
+      const row: PluginSessionLink = {
+        id: canonical.identity,
+        target: canonical.target,
+        ...(match.label === undefined ? {} : { label: match.label }),
+        kind: canonical.kind,
+        occurrences: 1,
+        firstOrdinal: ordinal,
+        lastOrdinal: ordinal,
+        sessionId,
+        branchEpoch,
+        pending: true,
+        ...(completion.sequence === undefined ? {} : { liveSeq: completion.sequence }),
+        source: { ...part.source, ...(part.toolName === undefined ? {} : { toolName: part.toolName }) },
+      };
+      if (part.source.kind === "assistant") evidence.push({ index: rows.length, path: canonical.path, start: offset + match.start });
+      rows.push(row);
+    }
+    const lastMatch = matches.at(-1);
+    if (matches.length === 1_000 && lastMatch !== undefined && extractSessionLinks(text.slice(lastMatch.end)).length > 0) truncated = true;
+    if (limited) {
+      truncated = true;
+      break;
+    }
+  }
+  const assistantText = assistantParts.join("");
+  for (const candidate of evidence) {
+    const row = rows[candidate.index];
+    if (row === undefined) continue;
+    const verification = liveVerification(candidate.path, assistantText, candidate.start, row.lastOrdinal);
+    if (verification !== undefined) row.verification = verification;
+  }
+  return { rows, truncated };
 }
 
-function liveRows(completion: LiveCompletion, sessionId: string, branchEpoch: number): PluginSessionLink[] {
-  return extractSessionLinks(completion.text).flatMap((match) => {
-    const canonical = canonicalSessionLinkTarget(match.target);
-    if (canonical === undefined) return [];
-    const ordinal = sentinelOrdinal(match.start);
-    return [{
-      id: canonical.identity,
-      target: match.target,
-      ...(match.label === undefined ? {} : { label: match.label }),
-      kind: canonical.kind,
-      occurrences: 1,
-      firstOrdinal: ordinal,
-      lastOrdinal: ordinal,
-      sessionId,
-      branchEpoch,
-      pending: true as const,
-      ...(completion.sequence === undefined ? {} : { liveSeq: completion.sequence }),
-      source: completion.source,
-    }];
-  });
+function liveVerification(path: string, text: string, matchStart: number, ordinal: SessionLinkOrdinal): PluginSessionLink["verification"] {
+  const basename = /^https?:/iu.test(path) ? new URL(path).pathname.split("/").at(-1) ?? "" : path.split(/[\\/]/u).at(-1) ?? "";
+  const digest = basename.match(/[0-9a-f]{64}/giu)?.at(-1)?.toLowerCase();
+  if (digest === undefined) return undefined;
+  const lineStart = text.lastIndexOf("\n", Math.max(0, matchStart - 1)) + 1;
+  const lineEnd = text.indexOf("\n", matchStart);
+  const ownLine = text.slice(lineStart, lineEnd < 0 ? text.length : lineEnd);
+  const nextLine = lineEnd < 0 ? undefined : text.slice(lineEnd + 1).split("\n").find((line) => line.trim() !== "");
+  const fingerprint = [ownLine, nextLine]
+    .map((line) => line === undefined ? undefined : /^\s*Fingerprint:\s*sha256:([0-9a-f]{64})\s*$/iu.exec(line)?.[1]?.toLowerCase())
+    .find((value) => value !== undefined);
+  return { digest, ...(fingerprint === undefined ? {} : { fingerprint }), ordinal };
 }
 
 function linkFromRecord(record: SessionLinkRecord, branchEpoch: number): PluginSessionLink {
@@ -763,8 +862,13 @@ function linkFromRecord(record: SessionLinkRecord, branchEpoch: number): PluginS
 
 function rebaseRows(rows: readonly PluginSessionLink[], messageCount: number, pendingIndex: number): PluginSessionLink[] {
   return rows.map((row) => {
-    const ordinal = { message: messageCount + pendingIndex, part: 0, match: row.lastOrdinal.match };
-    return { ...row, firstOrdinal: ordinal, lastOrdinal: ordinal };
+    const ordinal = { message: messageCount + pendingIndex, part: row.lastOrdinal.part, match: row.lastOrdinal.match };
+    return {
+      ...row,
+      firstOrdinal: ordinal,
+      lastOrdinal: ordinal,
+      ...(row.verification === undefined ? {} : { verification: { ...row.verification, ordinal: { ...row.verification.ordinal, message: messageCount + pendingIndex } } }),
+    };
   });
 }
 
@@ -836,10 +940,6 @@ function compareOrdinal(left: SessionLinkOrdinal, right: SessionLinkOrdinal): nu
   return left.message - right.message || left.part - right.part || left.match - right.match;
 }
 
-function sentinelOrdinal(match: number): SessionLinkOrdinal {
-  return { message: LIVE_MESSAGE_SENTINEL, part: 0, match };
-}
-
 function freezeSnapshot(snapshot: PluginSessionLinkSnapshot): PluginSessionLinkSnapshot {
   const links = Object.freeze(snapshot.links.map((link) => Object.freeze({
     ...link,
@@ -856,20 +956,6 @@ function freezeSnapshot(snapshot: PluginSessionLinkSnapshot): PluginSessionLinkS
 
 function serializedEventBytes(event: SessionUiEvent): number {
   return new TextEncoder().encode(JSON.stringify(event)).byteLength;
-}
-
-function isToolResultMessage(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && stringProperty(value, "role") === "toolResult";
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-function stringProperty(value: unknown, key: string): string | undefined {
-  if (!isRecord(value)) return undefined;
-  const property = value[key];
-  return typeof property === "string" ? property : undefined;
 }
 
 function probeError(link: PluginSessionLink, code: PluginSessionArtifactErrorCode, message: string, status?: number): PluginSessionProbeResult {

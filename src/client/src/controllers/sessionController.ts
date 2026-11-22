@@ -398,6 +398,8 @@ export class SessionController {
     this.socket.close();
     this.clearPendingUpdates();
     this.starterModelPolicySubstitutionChecks.clear();
+    this.latestSocketIncarnation = 0;
+    this.selectedSessionObserver?.deselected();
   }
 
   clearActiveSession() {
@@ -665,7 +667,11 @@ export class SessionController {
       // reconnect/trailing path is what restores the dropped events, since the
       // refresh this would otherwise resync through has just failed.
       if (buffered !== undefined) {
-        if (!buffered.overflowed) for (const event of buffered.drain()) this.applyEvent(event);
+        if (buffered.overflowed) {
+          this.selectedSessionObserver?.joinOverflow({ machineId, sessionId: session.id });
+        } else {
+          for (const event of buffered.drain()) this.applyEvent(event);
+        }
         this.socket.setHandler((event, socketIncarnation) => { routeSelectedEvent(event, socketIncarnation, (forwarded: SessionUiEvent) => { this.applyEvent(forwarded, socketIncarnation); }); });
       }
       this.setState({ error: String(error) });
@@ -1351,6 +1357,7 @@ export class SessionController {
       clientQueuedSessionMessages: omitKey(state.clientQueuedSessionMessages, session.id),
     });
     if (this.getState().selectedSession?.id !== session.id) return;
+    this.selectedSessionObserver?.discarded({ machineId: selectedMachineId(this.getState()), sessionId: session.id });
     const next = sessions.find((candidate) => candidate.archived !== true) ?? sessions[0];
     if (next !== undefined) await this.selectSession(next);
     else {
@@ -2086,6 +2093,8 @@ export class SessionController {
   }
 
   private selectClientPendingStartSession(session: ClientPendingStartSessionInfo, options?: { updateUrl?: boolean | undefined; activity?: SessionActivity | undefined; sessions?: SessionInfo[] | undefined }): void {
+    this.selectedSessionObserver?.deselected();
+    this.latestSocketIncarnation = 0;
     this.sessionSelection.rememberSession({ ...session, cwd: this.workspaceSelectionKey(session.cwd) });
     this.selectionSeq += 1;
     this.selectionLoad.abort();

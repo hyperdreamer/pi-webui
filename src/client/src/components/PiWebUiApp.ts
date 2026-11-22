@@ -3,6 +3,7 @@ import { repeat } from "lit/directives/repeat.js";
 import { keyed } from "lit/directives/keyed.js";
 import { customElement, query, state } from "lit/decorators.js";
 import { configApi, effectiveWorkspaceUploadFolder, modelTiersApi, projectsApi, sessionsApi, speechInputApi, terminalsApi, workspacesApi, workspaceEffectiveUploadFolder, type GitStatusResponse, type Machine, type MachineHealth, type PiWebUiConfigValues, type PiWebUiShortcutConfig, type Project, type RecentProjectEntry, type SessionCleanupExecuteResponse, type SessionCleanupPreviewResponse, type SessionCleanupRequest, type SessionInfo, type SessionReorderRequest, type SessionTreeNavigateResult, type SessionTreeSummaryChoice, type SpeechInputSettingsResponse, type TerminalCommandRun, type TerminalUiEvent, type Workspace } from "../api";
+import { HttpRequestError } from "../api/http";
 import type { AppAction } from "../actions";
 import { closesActionPaletteAfterRun } from "../actions";
 import type { SessionDefaultsResponse, SessionDefaultsUpdate, SessionDefaultsV2Response, StarterModelPolicyPreference } from "../api";
@@ -300,8 +301,10 @@ export class PiWebUiApp extends LitElement {
         const locator = await sessionsApi.locator({ id: link.sessionId, cwd: snapshot.sessionCwd }, snapshot.machineId, signal);
         if (locator.sessionId !== link.sessionId) return { ok: false, link, text: "", bytes: 0, truncated: false, error: { code: "session-mismatch" as const, message: "The session identity changed." } };
         return await sessionsApi.artifactProbe(link, snapshot.machineId, locator.cwd, maxBytes, signal);
-      } catch {
-        return { ok: false, link, text: "", bytes: 0, truncated: false, error: { code: "unavailable" as const, message: "The session or file service is unavailable." } };
+      } catch (error) {
+        signal?.throwIfAborted();
+        const code = error instanceof HttpRequestError && error.status === 409 ? "session-mismatch" : error instanceof HttpRequestError && error.status === 404 ? "not-found" : "unavailable";
+        return { ok: false, link, text: "", bytes: 0, truncated: false, error: { code, message: code === "session-mismatch" ? "The session identity changed." : code === "not-found" ? "The session was not found." : "The session or file service is unavailable." } };
       }
     },
     artifactRead: async (link, bypassCache, signal) => {
@@ -310,8 +313,10 @@ export class PiWebUiApp extends LitElement {
         const locator = await sessionsApi.locator({ id: link.sessionId, cwd: snapshot.sessionCwd }, snapshot.machineId, signal);
         if (locator.sessionId !== link.sessionId) return { ok: false, link, error: { code: "session-mismatch" as const, message: "The session identity changed." } };
         return await sessionsApi.artifactRead(link, snapshot.machineId, locator.cwd, bypassCache, signal);
-      } catch {
-        return { ok: false, link, error: { code: "unavailable" as const, message: "The session or file service is unavailable." } };
+      } catch (error) {
+        signal?.throwIfAborted();
+        const code = error instanceof HttpRequestError && error.status === 409 ? "session-mismatch" : error instanceof HttpRequestError && error.status === 404 ? "not-found" : "unavailable";
+        return { ok: false, link, error: { code, message: code === "session-mismatch" ? "The session identity changed." : code === "not-found" ? "The session was not found." : "The session or file service is unavailable." } };
       }
     },
     urlProbe: probeSessionLinkUrl,
