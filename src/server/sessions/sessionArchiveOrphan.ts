@@ -329,15 +329,15 @@ function inspectArchiveBinding(
   metadata: ArchiveOrphanMetadata,
   bytes: Buffer,
 ): { reason: ArchiveOrphanRejectionReason; error?: unknown } | undefined {
-  let text: string;
+  const firstLineEnd = bytes.indexOf(0x0a);
+  const firstLineBytes = firstLineEnd === -1 ? bytes : bytes.subarray(0, firstLineEnd);
+  let firstLine: string;
   try {
-    text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    firstLine = decodeArchiveRecord(firstLineBytes);
   } catch (error: unknown) {
     return { reason: "archive-header-invalid", error };
   }
-  const lines = text.split("\n").map((line) => line.endsWith("\r") ? line.slice(0, -1) : line);
-  const firstLine = lines[0];
-  if (firstLine === undefined || firstLine.length === 0) return { reason: "archive-header-invalid" };
+  if (firstLine.length === 0) return { reason: "archive-header-invalid" };
 
   let header: unknown;
   try {
@@ -351,19 +351,34 @@ function inspectArchiveBinding(
   if (header["id"] !== record.sessionId) return { reason: "archive-session-id-mismatch" };
 
   if (metadata.parentId !== null) {
-    const ids = new Set<string>();
-    for (const line of lines) {
-      if (line.length === 0) continue;
-      try {
-        const value: unknown = JSON.parse(line);
-        if (isObject(value) && !Array.isArray(value) && typeof value["id"] === "string") ids.add(value["id"]);
-      } catch {
-        // Later malformed records do not invalidate the archive or contribute an ID.
+    const ids = new Set<string>([header["id"]]);
+    let lineStart = firstLineEnd === -1 ? bytes.length : firstLineEnd + 1;
+    while (lineStart < bytes.length) {
+      const lineEnd = bytes.indexOf(0x0a, lineStart);
+      const end = lineEnd === -1 ? bytes.length : lineEnd;
+      const lineBytes = bytes.subarray(lineStart, end);
+      if (lineBytes.length > 0) {
+        try {
+          const line = decodeArchiveRecord(lineBytes);
+          if (line.length > 0) {
+            const value: unknown = JSON.parse(line);
+            if (isObject(value) && !Array.isArray(value) && typeof value["id"] === "string") ids.add(value["id"]);
+          }
+        } catch {
+          // Later malformed records do not invalidate the archive or contribute an ID.
+        }
       }
+      if (lineEnd === -1) break;
+      lineStart = lineEnd + 1;
     }
     if (!ids.has(metadata.parentId)) return { reason: "archive-parent-id-mismatch" };
   }
   return undefined;
+}
+
+function decodeArchiveRecord(bytes: Uint8Array): string {
+  const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  return text.endsWith("\r") ? text.slice(0, -1) : text;
 }
 
 async function readSnapshotForInspection(path: string): Promise<SessionFileReadResult> {

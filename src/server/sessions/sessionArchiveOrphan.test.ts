@@ -444,6 +444,19 @@ describe("archive orphan inspection", () => {
     }
   });
 
+  it("accepts a valid parent before an undecodable later archive record", async () => {
+    await writeCandidateMetadata({ parentId: "user-entry" });
+    const validPrefix = Buffer.from([
+      JSON.stringify({ type: "session", id: record.sessionId }),
+      JSON.stringify({ type: "message", id: "user-entry" }),
+    ].join("\n") + "\n", "utf8");
+    await actualFs.writeFile(archivePath, Buffer.concat([validPrefix, Buffer.from([0xff, 0x0a])]));
+
+    const result = await inspectArchiveOrphan(record, candidatePath);
+
+    expect(result).toMatchObject({ status: "match", candidate: { metadata: { parentId: "user-entry" } } });
+  });
+
   it("rejects an archived header for another session", async () => {
     await actualFs.writeFile(archivePath, Buffer.from(`${JSON.stringify({ type: "session", id: "other" })}\n`, "utf8"));
     await expectRejection("archive-session-id-mismatch");
