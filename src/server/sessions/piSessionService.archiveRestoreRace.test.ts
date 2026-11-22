@@ -1044,7 +1044,7 @@ describe("PiSessionService archive and restore lifecycle races", () => {
       })).toEqual({ status: "suppressed", reason: "retired" });
       finishPending.resolve();
       expect(await opening).toMatchObject([
-        { status: "rejected", reason: { message: "Session runtime is retired. Open the session again to continue." } },
+        { status: "fulfilled", value: { sessionId: pendingFake.session.sessionId } },
       ]);
       await disposing;
       expect(pendingFake.calls.dispose).toBe(1);

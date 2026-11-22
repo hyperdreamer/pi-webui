@@ -774,6 +774,8 @@ type NotificationClosePolicy =
   | { kind: "clear"; reason: SessionNotificationClearReason }
   | { kind: "defer" };
 
+type SessionRetirementCause = "close" | "archive" | "disposal";
+
 const CLEAR_RUNTIME_NOTIFICATIONS: NotificationClosePolicy = {
   kind: "clear",
   reason: "runtime-close",
@@ -1243,6 +1245,10 @@ interface ModelPolicyRuntimeBlock {
 export class PiSessionService implements SessionRouteService {
   private readonly active = new Map<string, ActiveSession<PiSessionRuntime>>();
   private readonly retiredSessions = new WeakSet<PiAgentSession>();
+  private readonly sessionRetirementCauses = new WeakMap<
+    PiAgentSession,
+    SessionRetirementCause
+  >();
   private readonly archivingSessionIds = new Map<string, number>();
   private readonly closingSessionIds = new Map<string, number>();
   private readonly registeredSessionsById = new Map<string, Set<PiAgentSession>>();
@@ -1452,8 +1458,14 @@ export class PiSessionService implements SessionRouteService {
           this.serviceDisposing ||
           this.closingSessionIds.has(session.sessionId) ||
           this.archivingSessionIds.has(session.sessionId)
-        )
-          this.retireSession(session);
+        ) {
+          const cause = this.archivingSessionIds.has(session.sessionId)
+            ? "archive"
+            : this.closingSessionIds.has(session.sessionId)
+              ? "close"
+              : "disposal";
+          this.retireSession(session, cause);
+        }
       },
     };
     this.archiveStore =
@@ -1660,8 +1672,14 @@ export class PiSessionService implements SessionRouteService {
     decrementMapCount(this.closingSessionIds, sessionId);
   }
 
-  private retireSession(session: PiAgentSession): void {
+  private retireSession(
+    session: PiAgentSession,
+    cause: SessionRetirementCause = "close"
+  ): void {
     this.retiredSessions.add(session);
+    const previousCause = this.sessionRetirementCauses.get(session);
+    if (cause !== "disposal" || previousCause === undefined)
+      this.sessionRetirementCauses.set(session, cause);
     const registered = this.registeredSessionsById.get(session.sessionId);
     registered?.delete(session);
     if (registered?.size === 0) this.registeredSessionsById.delete(session.sessionId);
@@ -1698,7 +1716,10 @@ export class PiSessionService implements SessionRouteService {
 
   private assertSessionWritable(session: PiAgentSession): void {
     const reason = this.metadataWriteSuppressionReason(session);
-    if (reason === "retired")
+    if (
+      reason === "retired" &&
+      this.sessionRetirementCauses.get(session) !== "disposal"
+    )
       throw new Error("Session runtime is retired. Open the session again to continue.");
     if (reason === "archiving")
       throw new Error("Session archive or restore is in progress. Try again when it finishes.");
@@ -2009,12 +2030,13 @@ export class PiSessionService implements SessionRouteService {
     this.clearCompactionDrainTimers();
     const pendingOpens = this.pendingSessionOpenPromises();
     for (const sessions of this.registeredSessionsById.values())
-      for (const session of sessions) this.retireSession(session);
+      for (const session of sessions) this.retireSession(session, "disposal");
     for (const active of new Set(this.active.values()))
-      this.retireSession(active.runtime.session);
+      this.retireSession(active.runtime.session, "disposal");
     if (pendingOpens.length > 0) await Promise.allSettled(pendingOpens);
     const activeSessions = Array.from(new Set(this.active.values()));
-    for (const active of activeSessions) this.retireSession(active.runtime.session);
+    for (const active of activeSessions)
+      this.retireSession(active.runtime.session, "disposal");
     for (const active of activeSessions)
       this.forgetUnreadActivity(active.runtime.session);
     this.active.clear();
@@ -4697,15 +4719,19 @@ export class PiSessionService implements SessionRouteService {
     notificationPolicy: NotificationClosePolicy = CLEAR_RUNTIME_NOTIFICATIONS
   ): Promise<void> {
     this.beginClosing(sessionId);
+    const retirementCause: SessionRetirementCause =
+      this.archivingSessionIds.has(sessionId) ? "archive" : "close";
     try {
       const pendingOpens = this.pendingSessionOpenPromises(sessionId);
       for (const session of this.registeredSessionsById.get(sessionId) ?? [])
-        this.retireSession(session);
+        this.retireSession(session, retirementCause);
       const current = this.active.get(sessionId);
-      if (current !== undefined) this.retireSession(current.runtime.session);
+      if (current !== undefined)
+        this.retireSession(current.runtime.session, retirementCause);
       if (pendingOpens.length > 0) await Promise.allSettled(pendingOpens);
       const active = this.active.get(sessionId);
-      if (active !== undefined) this.retireSession(active.runtime.session);
+      if (active !== undefined)
+        this.retireSession(active.runtime.session, retirementCause);
       const archiveAdmissionError =
         active !== undefined &&
         notificationPolicy.kind === "clear" &&
