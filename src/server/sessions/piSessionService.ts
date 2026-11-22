@@ -1848,7 +1848,6 @@ export class PiSessionService implements SessionRouteService {
         code: "orphan-reclaim-failed",
         sessionId: record.sessionId,
         ...(record.originalPath === undefined ? {} : { originalPath: record.originalPath }),
-        ...(record.archivePath === undefined ? {} : { quarantinePath: record.archivePath }),
         error,
       });
     }

@@ -1170,8 +1170,7 @@ describe("PiSessionService archive and restore lifecycle races", () => {
     await service.archive(ref);
     const record = await fixture.archiveStore.get(ref.id);
     if (record?.archivePath === undefined) throw new Error("Expected committed archive");
-    expect(logger.info).toHaveBeenCalledWith({ sessionId: ref.id, originalPath: fixture.sessionFile,
-      quarantinePath: record.archivePath, err: failure }, "could not reclaim archived session metadata orphan");
+    expect(logger.info).toHaveBeenCalledWith({ sessionId: ref.id, originalPath: fixture.sessionFile, err: failure }, "could not reclaim archived session metadata orphan");
     expect(logger.info.mock.contexts.every((receiver) => receiver === logger)).toBe(true);
     expect(privateService(service).archivingSessionIds.size).toBe(0);
     await expectArchivedTranscriptRestorable(fixture, service, ref.id, fixture.sessionFile, bytes);
