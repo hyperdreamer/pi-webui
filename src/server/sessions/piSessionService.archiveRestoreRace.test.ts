@@ -13,7 +13,6 @@ import {
   DefaultResourceLoader,
   SessionManager,
   createAgentSessionFromServices,
-  createAgentSessionRuntime,
   type CreateAgentSessionRuntimeFactory,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -163,11 +162,11 @@ function serviceFor(
     agentDir: join(fixture.root, "agent"),
     modelRuntime: testModelRuntime,
     archiveStore: fixture.archiveStore,
-    createAgentRuntime:
-      overrides.createAgentRuntime ??
-      (() => runtime === undefined
-        ? Promise.reject(new Error("No fixture runtime was supplied"))
-        : Promise.resolve(runtime)),
+    ...(overrides.createAgentRuntime !== undefined
+      ? { createAgentRuntime: overrides.createAgentRuntime }
+      : runtime === undefined
+        ? {}
+        : { createAgentRuntime: () => Promise.resolve(runtime) }),
     sessionManager: fixture.gateway,
     utilityModelResolver: utilityResolverFor(),
     heartbeatIntervalMs: 60_000,
@@ -264,11 +263,15 @@ function makeRealSdkService(
   } = {}
 ): {
   service: PiSessionService;
-  runtime: { current?: PiSessionRuntime };
+  runtime: { readonly current?: PiSessionRuntime | undefined };
   observedManagers: SessionManager[];
 } {
   const observedManagers: SessionManager[] = [];
-  const runtimeRef: { current?: PiSessionRuntime } = {};
+  const runtimeRef: { readonly current?: PiSessionRuntime | undefined } = {
+    get current() {
+      return [...privateService(service).active.values()].at(-1)?.runtime;
+    },
+  };
   const createRuntime: CreateAgentSessionRuntimeFactory = async (runtimeOptions) => {
     const manager = runtimeOptions.sessionManager;
     observedManagers.push(manager);
@@ -281,19 +284,8 @@ function makeRealSdkService(
     });
     return { ...created, services, diagnostics: [] };
   };
-  const createAgentRuntime: NonNullable<PiSessionServiceDependencies["createAgentRuntime"]> =
-    async (factory, runtimeOptions) => {
-      const runtime = await createAgentSessionRuntime(factory, {
-        cwd: runtimeOptions.cwd,
-        agentDir: runtimeOptions.agentDir,
-        sessionManager: requireSessionManager(runtimeOptions.sessionManager),
-      });
-      runtimeRef.current = runtime;
-      return runtime;
-    };
   const service = serviceFor(fixture, undefined, {
     createRuntime,
-    createAgentRuntime,
     ...options.dependencies,
   });
   return { service, runtime: runtimeRef, observedManagers };
@@ -2509,17 +2501,49 @@ describe("PiSessionService archive and restore lifecycle races", () => {
 
   it("guards initial and SDK-created replacement managers before their first append", async () => {
     const fixture = await makeFixture();
-    const { service, runtime, observedManagers } = makeRealSdkService(fixture, {
-      appendDuringFactory: true,
-    });
+    const factorySnapshots: { manager: SessionManager; before: Buffer; after: Buffer }[] = [];
+    const createRuntime: CreateAgentSessionRuntimeFactory = async (runtimeOptions) => {
+      const manager = requireSessionManager(runtimeOptions.sessionManager);
+      const sessionFile = manager.getSessionFile();
+      if (sessionFile === undefined) throw new Error("Expected a persisted session file");
+      const surface = privateService(service);
+      surface.beginArchive(manager.getSessionId());
+      try {
+        const before = await readFile(sessionFile);
+        manager.appendSessionInfo("factory append");
+        const after = await readFile(sessionFile);
+        factorySnapshots.push({ manager, before, after });
+      } finally {
+        surface.endArchive(manager.getSessionId());
+      }
+      const services = { ...fakeAgentSessionServices(), cwd: runtimeOptions.cwd };
+      const created = await createAgentSessionFromServices({
+        services,
+        sessionManager: manager,
+        model: testModel(),
+      });
+      return { ...created, services, diagnostics: [] };
+    };
+    const service = serviceFor(fixture, undefined, { createRuntime });
     await service.status({ id: fixture.manager.getSessionId(), cwd: fixture.cwd });
-    if (runtime.current === undefined) throw new Error("Expected real SDK runtime");
-    await runtime.current.fork(fixture.userEntryId);
+    const active = privateService(service).active.get(fixture.manager.getSessionId());
+    if (active === undefined) throw new Error("Expected an active runtime");
 
-    expect(observedManagers.length).toBeGreaterThanOrEqual(2);
-    for (const manager of observedManagers)
-      expect(Object.hasOwn(manager, "_appendEntry")).toBe(true);
-    expect((await readFile(fixture.sessionFile, "utf8")).includes("factory append")).toBe(true);
+    const initialManager = requireSessionManager(active.runtime.session.sessionManager);
+
+    await active.runtime.fork(fixture.userEntryId, { position: "at" });
+
+    expect(factorySnapshots).toHaveLength(2);
+    const initialSnapshot = factorySnapshots[0];
+    const replacementSnapshot = factorySnapshots[1];
+    if (initialSnapshot === undefined || replacementSnapshot === undefined) throw new Error("Expected initial and replacement snapshots");
+    expect(initialSnapshot.manager).toBe(initialManager);
+    expect(replacementSnapshot.manager).not.toBe(initialManager);
+    expect(replacementSnapshot.manager).toBeInstanceOf(SessionManager);
+    for (const snapshot of factorySnapshots) {
+      expect(snapshot.after).toEqual(snapshot.before);
+      expect(snapshot.after.toString("utf8")).not.toContain("factory append");
+    }
   });
 
   it("guards a manager created by the real SDK fork path", async () => {
