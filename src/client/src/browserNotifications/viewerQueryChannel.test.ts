@@ -304,12 +304,18 @@ describe("browser notification viewer query channel", () => {
 
   it("closing_channel_never_replies", () => {
     const subject = createTestChannel({ isViewing: () => true });
+    const messageHandler = subject.broadcast.onmessage;
+    expect(messageHandler).toBeTypeOf("function");
 
     subject.channel.setClosing(true);
+    expect(subject.broadcast.closed).toBe(false);
     subject.broadcast.emit(viewerQuery("foreign-1"));
+    // A message queued when closing begins still observes the closing flag.
+    messageHandler?.(new MessageEvent<unknown>("message", { data: viewerQuery("already-queued") }));
     expect(subject.broadcast.messages).toEqual([]);
 
     subject.channel.setClosing(false);
+    expect(subject.broadcast.onmessage).toBe(messageHandler);
     subject.broadcast.emit(viewerQuery("foreign-2"));
     expect(subject.broadcast.messages).toEqual([viewerReply("foreign-2")]);
     subject.channel.close();

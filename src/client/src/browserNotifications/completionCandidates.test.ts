@@ -114,9 +114,13 @@ describe("browser notification completion candidates", () => {
     expect(exact.takeReady(MACHINE, NOW + CANDIDATE_LIFETIME_MS)).toEqual([]);
   });
 
+  it("queue_capacity_constant_is_exactly_thirty_two", () => {
+    expect(MAX_QUEUED_CANDIDATES_PER_MACHINE).toBe(32);
+  });
+
   it("queue_is_fifo_bounded_to_thirty_two", () => {
     const candidates = new BrowserNotificationCandidates();
-    const queued = Array.from({ length: MAX_QUEUED_CANDIDATES_PER_MACHINE + 1 }, (_, index) => (
+    const queued = Array.from({ length: 33 }, (_, index) => (
       completion({ sessionId: `session-${String(index + 1)}`, completionOrder: index + 1 }, NOW + index)
     ));
 
@@ -127,7 +131,10 @@ describe("browser notification completion candidates", () => {
     if (lastCandidate === undefined) throw new Error("Expected the 33rd candidate");
     expect(candidates.admit(lastCandidate, NOW)).toEqual({ kind: "queued", evicted: queued[0] });
     candidates.acceptSnapshot(EPOCH_A);
-    expect(candidates.takeReady(MACHINE, NOW)).toEqual(queued.slice(1));
+    const retained = candidates.takeReady(MACHINE, NOW);
+    expect(retained).toHaveLength(32);
+    expect(retained).not.toContain(queued[0]);
+    expect(retained).toEqual(queued.slice(1));
   });
 
   it("admission_expires_queued_candidates_before_capacity_eviction", () => {

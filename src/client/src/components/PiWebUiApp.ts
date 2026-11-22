@@ -1,7 +1,7 @@
 import { LitElement, html, type TemplateResult } from "lit";
 import { keyed } from "lit/directives/keyed.js";
 import { customElement, query, state } from "lit/decorators.js";
-import { configApi, effectiveWorkspaceUploadFolder, modelTiersApi, projectsApi, sessionsApi, speechInputApi, terminalsApi, workspacesApi, workspaceEffectiveUploadFolder, type GitStatusResponse, type Machine, type MachineHealth, type PiWebUiConfigValues, type PiWebUiShortcutConfig, type Project, type RecentProjectEntry, type SessionCleanupExecuteResponse, type SessionCleanupPreviewResponse, type SessionCleanupRequest, type SessionInfo, type SessionReorderRequest, type SessionTreeNavigateResult, type SessionTreeSummaryChoice, type SpeechInputSettingsResponse, type TerminalCommandRun, type TerminalUiEvent, type Workspace } from "../api";
+import { configApi, effectiveWorkspaceUploadFolder, modelTiersApi, projectsApi, sessionsApi, speechInputApi, terminalsApi, workspacesApi, workspaceEffectiveUploadFolder, type GitStatusResponse, type Machine, type MachineHealth, type MachineRuntime, type PiWebUiConfigValues, type PiWebUiShortcutConfig, type Project, type RecentProjectEntry, type SessionCleanupExecuteResponse, type SessionCleanupPreviewResponse, type SessionCleanupRequest, type SessionInfo, type SessionReorderRequest, type SessionTreeNavigateResult, type SessionTreeSummaryChoice, type SpeechInputSettingsResponse, type TerminalCommandRun, type TerminalUiEvent, type Workspace } from "../api";
 import type { AppAction } from "../actions";
 import { closesActionPaletteAfterRun } from "../actions";
 import type { SessionDefaultsResponse, SessionDefaultsUpdate, SessionDefaultsV2Response, StarterModelPolicyPreference } from "../api";
@@ -409,7 +409,7 @@ export class PiWebUiApp extends LitElement {
   private readonly keyboard = new KeyboardShortcutDispatcher();
   private readonly realtime = new RealtimeSocket();
   private readonly machineRealtimeSockets = new Map<string, RealtimeSocket>();
-  private readonly unreadRuntimeRefreshes = new Map<string, Promise<void>>();
+  private readonly unreadRuntimeRefreshes = new Map<string, Promise<MachineRuntime | undefined>>();
   private readonly activeTerminalIds = new Set<string>();
   private readonly machineNavigation = new SessionStorageMachineNavigationMemory();
   private readonly terminalSelection = new SessionStorageTerminalSelectionMemory();
@@ -1448,6 +1448,12 @@ export class PiWebUiApp extends LitElement {
     const isCurrent = (): boolean => this.browserNotificationRouteDeferral === owner
       && this.navigationSelectionSeq === navigationSeq
       && this.routeRestoreSeq === routeRestoreSeq;
+    const refreshRuntime = async (machineId: string): Promise<MachineRuntime | undefined> => {
+      let runtime = await this.renegotiateUnreadMachine(machineId);
+      // Machine selection can supersede a runtime read started by socket negotiation.
+      if (runtime === undefined && isCurrent()) runtime = await this.renegotiateUnreadMachine(machineId);
+      return runtime;
+    };
     const catalog: BrowserAlertTargetCatalog = {
       prepareMachine: async (machineId) => {
         if (!isCurrent()) return false;
@@ -1455,7 +1461,7 @@ export class PiWebUiApp extends LitElement {
         if (machine === undefined) return false;
         await this.machines.selectMachine(machine, { updateUrl: false });
         if (!isCurrent()) return false;
-        const runtime = await this.machines.refreshMachineRuntime(machineId);
+        const runtime = await refreshRuntime(machineId);
         if (!isCurrent() || runtime?.machineId !== machineId || !runtime.ok) return false;
         if (!isCurrent() || selectedMachineId(this.state) !== machineId || !this.state.machines.some((candidate) => candidate.id === machineId)) return false;
         const loaded = await this.projects.loadProjects();
@@ -1507,7 +1513,7 @@ export class PiWebUiApp extends LitElement {
       if (selectedMachineId(this.state) !== target.machineId) {
         await this.machines.selectMachine(machine, { updateUrl: false });
         if (!isCurrent()) return;
-        const runtime = await this.machines.refreshMachineRuntime(target.machineId);
+        const runtime = await refreshRuntime(target.machineId);
         if (!isCurrent() || runtime?.machineId !== target.machineId || !runtime.ok) {
           this.reportBrowserNotificationTargetFailure("machine-unavailable");
           return;
@@ -1911,23 +1917,20 @@ export class PiWebUiApp extends LitElement {
     await Promise.all([...machineIds].map(async (machineId) => { await this.renegotiateUnreadMachine(machineId); }));
   }
 
-  private renegotiateUnreadMachine(machineId: string): Promise<void> {
+  private renegotiateUnreadMachine(machineId: string): Promise<MachineRuntime | undefined> {
     const existing = this.unreadRuntimeRefreshes.get(machineId);
     if (existing !== undefined) return existing;
     this.sessionUnread.setCapability(machineId, "unknown");
     try { this.browserNotifications?.setCapability(machineId, "unknown"); } catch (error) {
       console.warn("Failed to mirror browser notification capability", error);
     }
-    let refreshed = false;
-    const refresh = Promise.resolve().then(async () => {
-      refreshed = await this.machines.refreshMachineRuntime(machineId) !== undefined;
-    });
+    const refresh = Promise.resolve().then(() => this.machines.refreshMachineRuntime(machineId));
     this.unreadRuntimeRefreshes.set(machineId, refresh);
-    const finishRefresh = () => {
+    const finishRefresh = (runtime: MachineRuntime | undefined) => {
       if (this.unreadRuntimeRefreshes.get(machineId) !== refresh) return;
       this.unreadRuntimeRefreshes.delete(machineId);
       if (!this.unreadConnected) return;
-      if (refreshed) this.syncSessionUnreadMachines();
+      if (runtime !== undefined) this.syncSessionUnreadMachines();
       else {
         this.sessionUnread.setCapability(machineId, "unknown");
         try { this.browserNotifications?.setCapability(machineId, "unknown"); } catch (error) {
@@ -1935,7 +1938,7 @@ export class PiWebUiApp extends LitElement {
         }
       }
     };
-    void refresh.then(finishRefresh, finishRefresh);
+    void refresh.then(finishRefresh, () => { finishRefresh(undefined); });
     return refresh;
   }
 

@@ -117,7 +117,7 @@ tasks:
       - id: IF-VIEWER
         sha256: bfc6c8509ebd80fecc4a5eb5d9d78558c6aa70ffa2c7880274a30eb703802f7b
     validation:
-      - argv: ["npx", "vitest", "run", "src/client/src/browserNotifications/browserNotificationController.test.ts", "src/client/src/browserNotifications/payload.test.ts"]
+      - argv: ["npx", "vitest", "run", "src/client/src/browserNotifications/controller.test.ts", "src/client/src/browserNotifications/payload.test.ts"]
         cwd: .
         timeout_seconds: 900
   - id: T-006
@@ -138,7 +138,7 @@ tasks:
       - id: IF-CAND
         sha256: b252d5b00730dc7d5e50420bbe367f3f0089b4397485a963c9f260d825f6629f
     validation:
-      - argv: ["npx", "vitest", "run", "src/client/src/browserNotifications/alertNavigation.test.ts"]
+      - argv: ["npx", "vitest", "run", "src/client/src/browserNotifications/alertTarget.test.ts"]
         cwd: .
         timeout_seconds: 900
   - id: T-007
@@ -160,7 +160,7 @@ tasks:
       - id: IF-NAV
         sha256: 0766b33bc3216558726001b7c6ac37dd71f94afac763d848a2a5367b4f77bf13
     validation:
-      - argv: ["npx", "vitest", "run", "src/client/src/components/PiWebUiApp.browserAlerts.test.ts"]
+      - argv: ["npx", "vitest", "run", "src/client/src/components/PiWebUiApp.browserNotifications.test.ts"]
         cwd: .
         timeout_seconds: 900
   - id: T-008
@@ -178,7 +178,6 @@ tasks:
       - src/client/src/components/SettingsDialog.notifications.test.ts
       - docs/faq.html
       - .changeset/idle-session-browser-notifications.md
-      - scripts/verify-browser-notifications.mjs
     exclusive_resources: []
     produces:
       []

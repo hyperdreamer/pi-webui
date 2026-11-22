@@ -296,6 +296,32 @@ describe("PiWebUiApp browser notifications", () => {
     expect(calls.routeWrites.filter((route) => route.includes("project=")).length).toBe(1);
   });
 
+  it.each([false, true])("click_activation_waits_for_inflight_runtime_negotiation (superseded: %s)", async (superseded) => {
+    const fixture = activationFixture("https://pi.example.test/nested/pi-webui/");
+    const pendingRuntime = deferred<MachineRuntime | undefined>();
+    const refreshes: unknown = Reflect.get(fixture.app, "unreadRuntimeRefreshes");
+    if (!(refreshes instanceof Map)) throw new Error("Runtime negotiation map is unavailable");
+    refreshes.set("remote", pendingRuntime.promise);
+    void pendingRuntime.promise.then(() => { refreshes.delete("remote"); });
+    const machines: unknown = Reflect.get(fixture.app, "machines");
+    if (typeof machines !== "object" || machines === null) throw new Error("Machine controller is unavailable");
+    const refreshRuntime = vi.fn().mockResolvedValue(supportedRuntime("remote"));
+    if (!Reflect.set(machines, "refreshMachineRuntime", refreshRuntime)) throw new Error("Could not observe runtime refresh");
+    const navigate = fixture.recording.options[0]?.navigate;
+    if (navigate === undefined) throw new Error("Browser notification navigation was not captured");
+
+    const activation = navigate(alertIdentity("remote", fixture.calls.targetSession));
+    await vi.waitFor(() => { expect(appState(fixture.app).selectedMachine?.id).toBe("remote"); });
+    expect(refreshRuntime).not.toHaveBeenCalled();
+    expect(fixture.calls.routeWrites).toEqual([]);
+    pendingRuntime.resolve(superseded ? undefined : supportedRuntime("remote"));
+    await activation;
+
+    expect(appState(fixture.app).error).toBe("");
+    expect(readRoute()).toMatchObject({ machineId: "remote", workspaceId: fixture.calls.workspace.id, sessionId: fixture.calls.targetSession.id, view: "chat" });
+    expect(refreshRuntime).toHaveBeenCalledTimes(superseded ? 1 : 0);
+  });
+
   it("click_activation_reports_each_unavailable_target", async () => {
     const cases: { reason: "machine-unavailable" | "workspace-missing" | "session-missing"; expected: string }[] = [
       { reason: "machine-unavailable", expected: "The machine for this browser notification is unavailable." },
@@ -335,31 +361,75 @@ describe("PiWebUiApp browser notifications", () => {
   it("click_activation_supersession_cannot_write_stale_route", async () => {
     const fixture = activationFixture("https://pi.example.test/nested/pi-webui/");
     const firstSessions = deferred<SessionInfo[]>();
-    const second = session("second", "/repo-second");
-    const secondWorkspace = workspaceRecord("workspace-second", fixture.calls.project.id, second.cwd);
-    const sessionsSpy = vi.spyOn(sessionsApi, "sessions").mockImplementation((_cwd: string) => (
-      _cwd === fixture.calls.workspace.path ? firstSessions.promise : Promise.resolve([second])
+    const secondSessions = deferred<SessionInfo[]>();
+    const firstTarget = fixture.calls.targetSession;
+    const secondTarget = session("second", "/repo-second");
+    const firstWorkspace = fixture.calls.workspace;
+    const secondWorkspace = workspaceRecord("workspace-second", fixture.calls.project.id, secondTarget.cwd);
+    const sessionsSpy = vi.spyOn(sessionsApi, "sessions").mockImplementation((cwd: string) => (
+      cwd === firstTarget.cwd ? firstSessions.promise : secondSessions.promise
     ));
-    const workspacesValue: unknown = Reflect.get(fixture.app, "workspaces");
-    if (typeof workspacesValue !== "object" || workspacesValue === null) throw new Error("Workspace controller is unavailable");
-    const workspaces = workspacesValue;
-    updateAppState(fixture.app, { workspaces: [fixture.calls.workspace, secondWorkspace] });
-    if (!Reflect.set(workspaces, "selectProject", (project: Project) => {
-      fixture.calls.order.push(`project:${project.id}`);
-      if (project.id === fixture.calls.project.id) {
-        updateAppState(fixture.app, { selectedProject: project, selectedWorkspace: secondWorkspace, sessions: [second], selectedSession: second });
-      }
-    })) throw new Error("Could not stub project selection");
+    const workspaces: unknown = Reflect.get(fixture.app, "workspaces");
+    if (typeof workspaces !== "object" || workspaces === null) throw new Error("Workspace controller is unavailable");
+    updateAppState(fixture.app, { workspaces: [firstWorkspace, secondWorkspace] });
+    const selectProject = vi.fn((project: Project, options: { workspaceId: string }) => {
+      const workspace = options.workspaceId === firstWorkspace.id ? firstWorkspace : secondWorkspace;
+      const target = workspace.id === firstWorkspace.id ? firstTarget : secondTarget;
+      updateAppState(fixture.app, { selectedProject: project, selectedWorkspace: workspace, sessions: [target], selectedSession: target });
+    });
+    const selectWorkspace = vi.fn();
+    if (!Reflect.set(workspaces, "selectProject", selectProject)) throw new Error("Could not stub project selection");
+    if (!Reflect.set(workspaces, "selectWorkspace", selectWorkspace)) throw new Error("Could not stub workspace selection");
+
+    const observeAppMethod = (name: string) => {
+      const method: unknown = Reflect.get(fixture.app, name);
+      if (typeof method !== "function") throw new Error(`PiWebUiApp.${name} is unavailable`);
+      const spy = vi.fn((...args: unknown[]): unknown => Reflect.apply(method, fixture.app, args));
+      if (!Reflect.set(fixture.app, name, spy)) throw new Error(`Could not observe ${name}`);
+      return spy;
+    };
+    const dismissOverlays = observeAppMethod("dismissBrowserNotificationOverlays");
+    const reportFailure = observeAppMethod("reportBrowserNotificationTargetFailure");
+    const writeRoute = observeAppMethod("replaceRouteAndClearWorkspaceQuery");
+    const setState = observeAppMethod("setState");
     const navigate = fixture.recording.options[0]?.navigate;
     if (navigate === undefined) throw new Error("Browser notification navigation was not captured");
-    const first = navigate(alertIdentity("remote", fixture.calls.targetSession));
-    await Promise.resolve();
-    const secondActivation = navigate({ machineId: "remote", sessionId: second.id, workspacePath: second.cwd });
-    firstSessions.resolve([fixture.calls.targetSession]);
-    await Promise.all([first, secondActivation]);
-    expect(fixture.calls.routeWrites.filter((route) => route.includes("session=second")).length).toBe(1);
-    expect(fixture.calls.routeWrites.filter((route) => route.includes(`session=${encodeURIComponent(fixture.calls.targetSession.id)}`)).length).toBe(0);
-    expect(sessionsSpy).toHaveBeenCalled();
+
+    const first = navigate(alertIdentity("remote", firstTarget));
+    await vi.waitFor(() => { expect(sessionsSpy).toHaveBeenCalledWith(firstTarget.cwd, "remote"); });
+    const second = navigate(alertIdentity("remote", secondTarget));
+    await vi.waitFor(() => { expect(sessionsSpy).toHaveBeenCalledWith(secondTarget.cwd, "remote"); });
+    secondSessions.resolve([secondTarget]);
+    await second;
+    expect(selectProject).toHaveBeenCalledExactlyOnceWith(fixture.calls.project, {
+      workspaceId: secondWorkspace.id, sessionId: secondTarget.id, updateUrl: false,
+    });
+    expect(writeRoute).toHaveBeenCalledOnce();
+    expect(readRoute()).toMatchObject({ workspaceId: secondWorkspace.id, sessionId: secondTarget.id });
+    expect(appState(fixture.app).selectedSession).toEqual(secondTarget);
+
+    selectProject.mockClear();
+    selectWorkspace.mockClear();
+    dismissOverlays.mockClear();
+    reportFailure.mockClear();
+    writeRoute.mockClear();
+    setState.mockClear();
+    fixture.calls.routeWrites.length = 0;
+    fixture.calls.order.length = 0;
+
+    firstSessions.resolve([firstTarget]);
+    await first;
+    expect(selectProject).not.toHaveBeenCalled();
+    expect(selectWorkspace).not.toHaveBeenCalled();
+    expect(dismissOverlays).not.toHaveBeenCalled();
+    expect(reportFailure).not.toHaveBeenCalled();
+    expect(writeRoute).not.toHaveBeenCalled();
+    expect(setState).not.toHaveBeenCalled();
+    expect(fixture.calls.order).toEqual([]);
+    expect(fixture.calls.routeWrites).toEqual([]);
+    expect(appState(fixture.app).selectedWorkspace).toEqual(secondWorkspace);
+    expect(appState(fixture.app).selectedSession).toEqual(secondTarget);
+    expect(readRoute()).toMatchObject({ workspaceId: secondWorkspace.id, sessionId: secondTarget.id });
   });
 
   it.each([

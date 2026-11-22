@@ -789,17 +789,29 @@ describe("BrowserNotificationController", () => {
     await prepare(harness);
     const first = channels[0];
     if (first === undefined) throw new Error("Initial viewer channel was not created");
+    const messageHandler = first.onmessage;
+    expect(messageHandler).toBeTypeOf("function");
     harness.pageEvents.dispatch("pagehide");
     expect(first.close).toHaveBeenCalledOnce();
+    expect(first.onmessage).toBeNull();
+    first.receive({ kind: "viewer-query", queryId: "hidden", identity: '["local","catalog-a","session-1","/repo",1]' });
+    messageHandler?.(new MessageEvent<unknown>("message", {
+      data: { kind: "viewer-query", queryId: "already-queued", identity: '["local","catalog-a","session-1","/repo",1]' },
+    }));
+    expect(first.posted).toEqual([]);
     const restored = new Event("pageshow");
     Object.defineProperty(restored, "persisted", { value: true });
     harness.pageEvents.dispatch("pageshow", restored);
     expect(channels).toHaveLength(2);
     const second = channels[1];
     if (second === undefined) throw new Error("Restored viewer channel was not created");
+    expect(second).not.toBe(first);
     second.receive({ kind: "viewer-query", queryId: "restored", identity: '["local","catalog-a","session-1","/repo",1]' });
     expect(second.posted).toEqual([{ kind: "viewer-reply", queryId: "restored", viewing: true }]);
     harness.controller.dispose();
+    expect(first.close).toHaveBeenCalledOnce();
+    expect(second.close).toHaveBeenCalledOnce();
+    expect(second.onmessage).toBeNull();
     await flush();
   });
 
