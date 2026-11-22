@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { SessionArchiveStore } from "./sessionArchiveStore.js";
 import { agentSessionDirEnvKeys } from "../../config.js";
 import { createPiSessionManagerGateway, defaultPiSessionDir, defaultPiSessionsRoot, filterSessionsForCwd, SessionDirResolver } from "./piSessionManagerGateway.js";
 import type { PiSessionListEntry } from "./piSessionService.js";
@@ -303,6 +304,86 @@ describe("Pi session manager gateway", () => {
         expect.objectContaining({ id: "healthy-session", cwd }),
       ])
     );
+  });
+});
+
+describe("Pi session manager gateway orphan recovery", () => {
+  it("omits the exact headerless metadata stub on repeated listings without modifying it", async () => {
+    const sessionDir = defaultPiSessionDir(cwd, agentDir);
+    const stubPath = join(sessionDir, "headerless-stub.jsonl");
+    const stubBytes = Buffer.from('{"type":"session_info","id":"orphan","parentId":null,"timestamp":"2026-01-01T00:00:00.000Z","name":"Orphan title"}\n');
+    await writeSessionFile(sessionDir, "healthy-session", cwd);
+    await mkdir(sessionDir, { recursive: true });
+    await writeFile(stubPath, stubBytes);
+    const gateway = createPiSessionManagerGateway(piProfileOptions());
+
+    for (let listing = 0; listing < 2; listing += 1) {
+      const sessions = await gateway.list(cwd);
+      expect(sessions).toEqual(
+        expect.arrayContaining([expect.objectContaining({ id: "healthy-session" })]),
+      );
+      expect(sessions).not.toEqual(
+        expect.arrayContaining([expect.objectContaining({ id: "orphan" })]),
+      );
+    }
+    await expect(readFile(stubPath)).resolves.toEqual(stubBytes);
+  });
+
+  it("lists a historically recovered session after restore and after a second listing", async () => {
+    const sessionDir = defaultPiSessionDir(cwd, agentDir);
+    const sessionId = "historically-recovered";
+    const originalPath = join(sessionDir, `${sessionId}.jsonl`);
+    const archiveIndex = join(tempDir, "archive", "archived-sessions.json");
+    const archiveDir = join(tempDir, "archive", "archived-sessions");
+    const archiveStore = new SessionArchiveStore(archiveIndex, archiveDir);
+    const created = "2026-01-01T00:00:00.000Z";
+    const modified = "2026-01-01T00:00:01.000Z";
+    const sessionBytes = [
+      JSON.stringify({ type: "session", version: 3, id: sessionId, timestamp: created, cwd }),
+      JSON.stringify({ type: "message", id: "message-1", parentId: null, timestamp: modified, message: { role: "user", content: "Recovered" } }),
+      "",
+    ].join("\n");
+    const stubBytes = Buffer.from('{"type":"session_info","id":"orphan","parentId":null,"timestamp":"2026-01-01T00:00:02.000Z","name":"Orphan title"}\n');
+    await mkdir(sessionDir, { recursive: true });
+    await writeFile(originalPath, sessionBytes, "utf8");
+    await archiveStore.archive({
+      sessionId,
+      cwd,
+      path: originalPath,
+      created,
+      modified,
+      messageCount: 1,
+      firstMessage: "Recovered",
+    });
+    await writeFile(originalPath, stubBytes);
+
+    await archiveStore.restore(sessionId);
+    const gateway = createPiSessionManagerGateway(piProfileOptions());
+    await expect(gateway.list(cwd)).resolves.toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: sessionId, firstMessage: "Recovered" })]),
+    );
+    await expect(gateway.list(cwd)).resolves.toEqual(
+      expect.arrayContaining([expect.objectContaining({ id: sessionId, firstMessage: "Recovered" })]),
+    );
+    await expect(readFile(originalPath, "utf8")).resolves.toBe(sessionBytes);
+  });
+
+  it("preserves unrelated invalid files while listing healthy sessions", async () => {
+    const sessionDir = defaultPiSessionDir(cwd, agentDir);
+    const invalidPath = join(sessionDir, "unrelated-invalid.jsonl");
+    const invalidBytes = "unrelated invalid content\n";
+    await writeSessionFile(sessionDir, "healthy-session", cwd);
+    await mkdir(sessionDir, { recursive: true });
+    await writeFile(invalidPath, invalidBytes, "utf8");
+    const gateway = createPiSessionManagerGateway(piProfileOptions());
+
+    for (let listing = 0; listing < 2; listing += 1) {
+      const sessions = await gateway.list(cwd);
+      expect(sessions).toEqual(
+        expect.arrayContaining([expect.objectContaining({ id: "healthy-session" })]),
+      );
+    }
+    await expect(readFile(invalidPath, "utf8")).resolves.toBe(invalidBytes);
   });
 });
 

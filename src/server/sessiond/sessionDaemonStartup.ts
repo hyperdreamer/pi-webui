@@ -1,4 +1,9 @@
 import {
+  defaultSessionArchiveFilePath,
+  SessionArchiveStore,
+} from "../sessions/sessionArchiveStore.js";
+import type { ArchiveOrphanReclaimResult } from "../sessions/sessionArchiveOrphan.js";
+import {
   migrateLegacySessionArchive,
   type LegacySessionArchiveMigrationResult,
 } from "../sessions/sessionArchiveMigration.js";
@@ -16,6 +21,7 @@ export interface SessionDaemonStartupSteps<Runtime> {
   registerRoutes(runtime: Runtime): void;
   listen(runtime: Runtime): Promise<void>;
   migrateArchive?: () => Promise<LegacySessionArchiveMigrationResult>;
+  reclaimArchiveOrphans?: () => Promise<ArchiveOrphanReclaimResult>;
 }
 
 /**
@@ -36,10 +42,64 @@ export async function runSessionDaemonStartup<Runtime>(
     );
   }
 
+  const reclaimArchiveOrphans = steps.reclaimArchiveOrphans
+    ?? (() => new SessionArchiveStore().reclaimOrphans());
+  try {
+    reportArchiveOrphanReclaimResult(
+      await reclaimArchiveOrphans(),
+      steps.logger,
+    );
+  } catch (err: unknown) {
+    steps.logger.warn(
+      { err, archiveIndexPath: defaultSessionArchiveFilePath() },
+      "could not reclaim archived session metadata orphans; continuing session daemon startup",
+    );
+  }
+
   const runtime = await steps.createRuntime();
   steps.registerRoutes(runtime);
   await steps.listen(runtime);
   return runtime;
+}
+
+function reportArchiveOrphanReclaimResult(
+  result: ArchiveOrphanReclaimResult,
+  logger: SessionDaemonStartupLogger,
+): void {
+  for (const outcome of result.outcomes) {
+    if (outcome.status === "absent") continue;
+
+    if (outcome.status === "quarantined") {
+      logger.info(
+        { ...outcome.orphan },
+        "quarantined archived session metadata orphan",
+      );
+      continue;
+    }
+
+    if (outcome.status === "preserved") {
+      if (outcome.reason === "legacy-record") continue;
+      logger.warn(
+        {
+          sessionId: outcome.sessionId,
+          ...(outcome.originalPath === undefined ? {} : { originalPath: outcome.originalPath }),
+          reason: outcome.reason,
+        },
+        "preserved file blocking archived session restore",
+      );
+      continue;
+    }
+
+    logger.warn(
+      {
+        sessionId: outcome.sessionId,
+        ...(outcome.originalPath === undefined ? {} : { originalPath: outcome.originalPath }),
+        ...(outcome.quarantinePath === undefined ? {} : { quarantinePath: outcome.quarantinePath }),
+        err: outcome.error,
+      },
+      "could not reclaim archived session metadata orphan",
+    );
+  }
 }
 
 function reportMigrationResult(
