@@ -3,6 +3,7 @@ import { existsSync } from "node:fs";
 import type { SessionUiEvent } from "../../shared/apiTypes.js";
 import type { ClientCommandResult, ClientSession, ClientSessionTreeSnapshot } from "../types.js";
 import { isBuiltinCommand } from "./builtinCommands.js";
+import type { MetadataWriteResult } from "./sessionManagerWriteGuard.js";
 
 export interface CommandSession {
   sessionId: string;
@@ -58,8 +59,9 @@ export interface SessionCommandLifecycle<TSession extends CommandSession = Comma
   runSessionReplacement?: <T extends { cancelled: boolean }>(session: TSession, operation: () => Promise<T>) => Promise<T>;
 }
 
-export interface SessionCommandNaming {
+export interface SessionCommandNaming<TSession extends CommandSession = CommandSession> {
   listSessionNames?: (cwd: string) => Promise<readonly string[]>;
+  writeSessionName?: (session: TSession, name: string, description: "command session name" | "related session name") => MetadataWriteResult;
 }
 
 type RelatedSessionKind = "fork" | "copy";
@@ -82,7 +84,7 @@ export class SessionCommandService<TSession extends CommandSession = CommandSess
     private readonly prompt: (sessionId: string, text: string) => Promise<void>,
     private readonly events: CommandEventPublisher,
     private readonly lifecycle: SessionCommandLifecycle<TSession> = {},
-    private readonly naming: SessionCommandNaming = {},
+    private readonly naming: SessionCommandNaming<TSession> = {},
   ) {}
 
   async run(sessionId: string, text: string): Promise<ClientCommandResult> {
@@ -143,7 +145,8 @@ export class SessionCommandService<TSession extends CommandSession = CommandSess
 
   private nameSession(active: CommandActiveSession<TSession>, name: string): ClientCommandResult {
     if (name === "") return { type: "unsupported", message: "Usage: /name <session name>" };
-    active.runtime.session.setSessionName(name);
+    const result = this.writeSessionName(active.runtime.session, name, "command session name");
+    if (result.status === "suppressed") return { type: "done" };
     this.publishSessionName(active.runtime.session);
     return { type: "done", message: `Session named: ${name}`, session: clientSessionFromRuntime(active.runtime) };
   }
@@ -290,9 +293,16 @@ export class SessionCommandService<TSession extends CommandSession = CommandSess
     return uniqueRelatedSessionName(sourceTitle, kind, sourceName === undefined ? existingNames : [...existingNames, sourceName]);
   }
 
+  private writeSessionName(session: TSession, name: string, description: "command session name" | "related session name"): MetadataWriteResult {
+    if (this.naming.writeSessionName !== undefined) return this.naming.writeSessionName(session, name, description);
+    session.setSessionName(name);
+    return { status: "written" };
+  }
+
   private tryNameRelatedSession(session: TSession, name: string): void {
     try {
-      session.setSessionName(name);
+      const result = this.writeSessionName(session, name, "related session name");
+      if (result.status === "suppressed") return;
       this.publishSessionName(session);
     } catch (error: unknown) {
       const message = error instanceof Error ? error.message : String(error);

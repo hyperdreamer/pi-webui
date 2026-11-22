@@ -85,6 +85,75 @@ describe("SessionCommandService", () => {
     expect(events.publish).toHaveBeenCalledWith("s1", { type: "session.name", sessionId: "s1", name: "Useful name" });
   });
 
+  it("routes direct and related names through the injected metadata writer", async () => {
+    const active = activeSession();
+    const events = { ...eventPublisher(), publishGlobal: vi.fn() };
+    const writeSessionName = vi.fn((session: CommandSession, name: string) => {
+      session.setSessionName(name);
+      return { status: "written" as const };
+    });
+    const service = new SessionCommandService(() => getActive(active), vi.fn(), events, {}, { writeSessionName });
+
+    await expect(service.run("s1", "/name Original")).resolves.toMatchObject({ type: "done", session: { name: "Original" } });
+    await expect(service.run("s1", "/clone")).resolves.toMatchObject({ type: "done", session: { name: "Original — Copy 1" } });
+    expect(writeSessionName).toHaveBeenNthCalledWith(1, active.runtime.session, "Original", "command session name");
+    expect(writeSessionName).toHaveBeenNthCalledWith(2, active.runtime.session, "Original — Copy 1", "related session name");
+    expect(active.runtime.session.setSessionName).toHaveBeenCalledTimes(2);
+    expect(events.publishGlobal).toHaveBeenCalledTimes(2);
+  });
+
+  it("returns bare done and publishes no name when direct naming is suppressed", async () => {
+    const active = activeSession();
+    const events = { ...eventPublisher(), publishGlobal: vi.fn() };
+    const writeSessionName = vi.fn(() => ({ status: "suppressed" as const, reason: "retired" as const }));
+    const service = new SessionCommandService(() => getActive(active), vi.fn(), events, {}, { writeSessionName });
+
+    await expect(service.run("s1", "/name Hidden")).resolves.toEqual({ type: "done" });
+    expect(writeSessionName).toHaveBeenCalledWith(active.runtime.session, "Hidden", "command session name");
+    expect(active.runtime.session.setSessionName).not.toHaveBeenCalled();
+    expect(events.publish).not.toHaveBeenCalled();
+    expect(events.publishGlobal).not.toHaveBeenCalled();
+  });
+
+  it("publishes no related name when the metadata writer suppresses it", async () => {
+    const active = activeSession({ sessionName: "Original" });
+    const events = { ...eventPublisher(), publishGlobal: vi.fn() };
+    const writeSessionName = vi.fn(() => ({ status: "suppressed" as const, reason: "archiving" as const }));
+    const service = new SessionCommandService(() => getActive(active), vi.fn(), events, {}, { writeSessionName });
+
+    await expect(service.run("s1", "/clone")).resolves.toMatchObject({ type: "done", message: "Session cloned" });
+    expect(writeSessionName).toHaveBeenCalledWith(active.runtime.session, "Original — Copy 1", "related session name");
+    expect(active.runtime.session.setSessionName).not.toHaveBeenCalled();
+    expect(events.publish).not.toHaveBeenCalled();
+    expect(events.publishGlobal).not.toHaveBeenCalled();
+  });
+
+  it("propagates a direct naming persistence failure unchanged", async () => {
+    const active = activeSession();
+    const events = eventPublisher();
+    const failure = new Error("disk failure");
+    const writeSessionName = vi.fn((): never => { throw failure; });
+    const service = new SessionCommandService(() => getActive(active), vi.fn(), events, {}, { writeSessionName });
+
+    await expect(service.run("s1", "/name Hidden")).rejects.toBe(failure);
+    expect(events.publish).not.toHaveBeenCalled();
+    expect(active.runtime.session.setSessionName).not.toHaveBeenCalled();
+  });
+
+  it("preserves related naming failure output for a genuine persistence exception", async () => {
+    const active = activeSession({ sessionName: "Original" });
+    const events = { ...eventPublisher(), publishGlobal: vi.fn() };
+    const writeSessionName = vi.fn((): never => { throw new Error("disk failure"); });
+    const service = new SessionCommandService(() => getActive(active), vi.fn(), events, {}, { writeSessionName });
+
+    await expect(service.run("s1", "/clone")).resolves.toMatchObject({ type: "done", message: "Session cloned" });
+    expect(events.publish).toHaveBeenCalledExactlyOnceWith("s1", {
+      type: "command.output", level: "error", message: "Session created, but naming failed: disk failure",
+    });
+    expect(events.publishGlobal).not.toHaveBeenCalled();
+    expect(active.runtime.session.setSessionName).not.toHaveBeenCalled();
+  });
+
   it("formats session stats", async () => {
     const active = activeSession();
     const service = new SessionCommandService(() => getActive(active), vi.fn(), eventPublisher());
