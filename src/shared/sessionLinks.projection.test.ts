@@ -73,12 +73,24 @@ describe("session link projection", () => {
     expect(projectLiveEvent({ type: "message.end" }, accumulator)).toBeUndefined();
   });
 
+  it("keeps assistant delta state through unrelated message events", () => {
+    const accumulator = {};
+    projectLiveEvent({ type: "assistant.delta", text: "[file](/tmp/preserved.txt)" }, accumulator);
+    expect(projectLiveEvent({ type: "message.append", message: { role: "user", content: "unrelated" } }, accumulator)).toBeUndefined();
+    expect(projectLiveEvent({ type: "message.end" }, accumulator)).toEqual({
+      completedText: "[file](/tmp/preserved.txt)",
+      ordinalUnit: "message",
+    });
+  });
+
   it("preserves empty-output shell completion fields", () => {
     const accumulator = {};
     projectLiveEvent({ type: "shell.start", command: "true", excludeFromContext: false }, accumulator);
     const live = projectLiveEvent({ type: "shell.end", output: "", exitCode: 0, cancelled: false, truncated: true, fullOutputPath: "/tmp/output.log" }, accumulator);
     expect(live?.completedText).toBe(projectVisibleText({ role: "bashExecution", command: "true", output: "", exitCode: 0, cancelled: false, truncated: true, fullOutputPath: "/tmp/output.log" }));
   });
+
+
   it("projects toolResult string and array content while excluding details and non-text parts", () => {
     expect(projectVisibleParts(rawToolResultString)).toEqual([
       { text: "See [graph](/tmp/graph.txt)", source: { kind: "tool" }, toolName: "read" },

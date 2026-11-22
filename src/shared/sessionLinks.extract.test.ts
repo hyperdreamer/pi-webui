@@ -55,12 +55,39 @@ describe("session link extraction", () => {
     expect(extractSessionLinks(afterFence).map(({ start, end }) => afterFence.slice(start, end))).toEqual(["[inside](/tmp/inside.txt)", "[outside](/tmp/outside.txt)"]);
   });
 
+  it("consumes nested and escaped Markdown labels without fabricating targets", () => {
+    expect(extractSessionLinks("[outer [inner]](ftp://example.test/a.txt)")).toEqual([]);
+    const text = "[foo\\[bar](https://example.test/a)";
+    expect(extractSessionLinks(text)).toEqual([
+      { target: "https://example.test/a", label: "foo\\[bar", kind: "url", start: 0, end: text.length },
+    ]);
+  });
+
+  it("preserves encoded file delimiters as path bytes", () => {
+    for (const encoded of ["%23", "%3F"]) {
+      const text = `file:///tmp/name${encoded}suffix.txt`;
+      expect(extractSessionLinks(text)).toEqual([{ target: text, kind: "file", start: 0, end: text.length }]);
+      expect(canonicalSessionLinkTarget(text)?.path).toBe(`/tmp/name${encoded}suffix.txt`);
+    }
+  });
+
+  it("preserves drive authorities in accepted file URLs", () => {
+    for (const target of ["file://C:/work/a.txt", "file://C:\\work\\a.txt"]) {
+      expect(canonicalSessionLinkTarget(target)).toMatchObject({
+        kind: "file",
+        path: "/C:/work/a.txt",
+        identity: "file\u0000/C:/work/a.txt",
+      });
+    }
+  });
+
   it("preserves URL ports, file URL suffixes, and balanced Markdown parentheses", () => {
     const text = "[service](http://localhost:8080) [file](file:///tmp/build:123) [wiki](https://example.test/a_(b))";
     const matches = extractSessionLinks(text);
     expect(matches.map((match) => match.target)).toEqual(["http://localhost:8080", "file:///tmp/build:123", "https://example.test/a_(b)"]);
     expect(matches.map(({ start, end }) => text.slice(start, end))).toEqual(["[service](http://localhost:8080)", "[file](file:///tmp/build:123)", "[wiki](https://example.test/a_(b))"]);
   });
+
 
   it("does not reinterpret unsupported Markdown destinations", () => {
     expect(extractSessionLinks("[private](file://other-host/tmp/a.txt) [ftp](ftp://example.test/a.txt) [link](mailto:user@example.test)")).toEqual([]);
@@ -86,10 +113,18 @@ describe("session link extraction", () => {
     expect(performance.now() - start).toBeLessThan(600);
   });
 
+  it("handles long runs of unmatched Markdown and autolink openers", () => {
+    const start = performance.now();
+    expect(extractSessionLinks("[](".repeat(8_000))).toEqual([]);
+    expect(extractSessionLinks("<".repeat(240_000))).toEqual([]);
+    expect(performance.now() - start).toBeLessThan(1_000);
+  });
+
   it("retains exactly 1,000 matches", () => {
     const text = Array.from({ length: 1001 }, (_, index) => `/tmp/${String(index)}.txt`).join(" ");
     expect(extractSessionLinks(text)).toHaveLength(1000);
   });
+
 
   it("canonicalizes file localhost, fragments, and the one-pass encoded path", () => {
     expect(canonicalSessionLinkTarget("file://localhost/tmp/a%20b.txt#section")).toEqual({
