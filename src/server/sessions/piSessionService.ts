@@ -1257,7 +1257,6 @@ export class PiSessionService implements SessionRouteService {
   private readonly closingSessionIds = new Map<string, number>();
   private readonly registeredSessionsById = new Map<string, Set<PiAgentSession>>();
   private serviceDisposing = false;
-  private readonly synchronousTeardownAppendPermits = new WeakSet<PiAgentSession>();
   private readonly sessionManagerOwners = new WeakMap<
     PiSessionManager,
     PiAgentSession
@@ -1443,7 +1442,6 @@ export class PiSessionService implements SessionRouteService {
           () => {
             const owner = this.sessionManagerOwners.get(manager);
             if (owner !== undefined) {
-              if (this.synchronousTeardownAppendPermits.has(owner)) return undefined;
               return this.metadataWriteSuppressionReason(owner);
             }
             const sessionId = manager.getSessionId();
@@ -1689,18 +1687,6 @@ export class PiSessionService implements SessionRouteService {
     const registered = this.registeredSessionsById.get(session.sessionId);
     registered?.delete(session);
     if (registered?.size === 0) this.registeredSessionsById.delete(session.sessionId);
-  }
-
-  private withSynchronousTeardownAppendPermit<T>(
-    session: PiAgentSession,
-    operation: () => T
-  ): T {
-    this.synchronousTeardownAppendPermits.add(session);
-    try {
-      return operation();
-    } finally {
-      this.synchronousTeardownAppendPermits.delete(session);
-    }
   }
 
   private metadataWriteSuppressionReason(
@@ -2119,11 +2105,7 @@ export class PiSessionService implements SessionRouteService {
         try {
           await this.abortSessionOperations(active.runtime.session);
         } finally {
-          const disposal = this.withSynchronousTeardownAppendPermit(
-            active.runtime.session,
-            () => active.runtime.dispose()
-          );
-          await disposal;
+          await active.runtime.dispose();
         }
       })
     );
@@ -4863,11 +4845,7 @@ export class PiSessionService implements SessionRouteService {
         try {
           await this.abortSessionOperations(active.runtime.session);
         } finally {
-          const disposal = this.withSynchronousTeardownAppendPermit(
-            active.runtime.session,
-            () => active.runtime.dispose()
-          );
-          await disposal;
+          await active.runtime.dispose();
         }
       } finally {
         // Removing published memory-only membership changes the catalog even if

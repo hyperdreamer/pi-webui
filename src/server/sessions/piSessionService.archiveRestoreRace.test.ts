@@ -10,6 +10,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import {
+  DefaultResourceLoader,
   SessionManager,
   createAgentSessionFromServices,
   createAgentSessionRuntime,
@@ -2003,6 +2004,110 @@ describe("PiSessionService archive and restore lifecycle races", () => {
       title.complete("release title");
       navigation.resolve({ cancelled: false });
       if (navigating !== undefined) await navigating;
+    }
+  });
+
+  it.each([
+    { operation: "archive", timing: "synchronous" },
+    { operation: "archive", timing: "deferred" },
+    { operation: "restore", timing: "synchronous" },
+    { operation: "restore", timing: "deferred" },
+    { operation: "stop", timing: "synchronous" },
+    { operation: "stop", timing: "deferred" },
+    { operation: "dispose", timing: "synchronous" },
+    { operation: "dispose", timing: "deferred" },
+  ] as const)("suppresses a $timing SDK shutdown handler during $operation", async ({ operation, timing }) => {
+    const fixture = await makeFixture();
+    fixture.manager.appendThinkingLevelChange("off");
+    const ref = { id: fixture.manager.getSessionId(), cwd: fixture.cwd };
+    let sourcePath = fixture.sessionFile;
+    if (operation === "restore") {
+      const record = await fixture.archiveStore.archive({
+        sessionId: ref.id,
+        cwd: ref.cwd,
+        path: sourcePath,
+        created: "2026-11-21T12:00:00.000Z",
+        modified: "2026-11-21T12:00:01.000Z",
+        messageCount: 1,
+        firstMessage: "Please fix the login bug",
+      });
+      if (record.archivePath === undefined) throw new Error("Expected archived transcript");
+      sourcePath = record.archivePath;
+    }
+    const shutdownStarted = deferred();
+    const releaseAppend = deferred();
+    const appendAttempted = deferred();
+    const finishShutdown = deferred();
+    const logger = { info: vi.fn() };
+    const hub = new CapturingSessionEventHub();
+    const service = new PiSessionService(hub, {
+      agentDir: join(fixture.root, "agent"),
+      sessionManager: fixture.gateway,
+      archiveStore: fixture.archiveStore,
+      modelRuntime: testModelRuntime,
+      heartbeatIntervalMs: 60_000,
+      logger,
+      createRuntime: async (options) => {
+        const baseServices = fakeAgentSessionServices();
+        const resourceLoader = new DefaultResourceLoader({
+          cwd: options.cwd,
+          agentDir: options.agentDir,
+          settingsManager: baseServices.settingsManager,
+          noExtensions: true,
+          noSkills: true,
+          noPromptTemplates: true,
+          noThemes: true,
+          noContextFiles: true,
+          extensionFactories: [(api) => {
+            api.on("session_shutdown", async () => {
+              shutdownStarted.resolve();
+              if (timing === "deferred") await releaseAppend.promise;
+              api.setSessionName("shutdown metadata must be suppressed");
+              appendAttempted.resolve();
+              await finishShutdown.promise;
+            });
+          }],
+        });
+        await resourceLoader.reload();
+        const services = { ...baseServices, cwd: options.cwd, resourceLoader };
+        const created = await createAgentSessionFromServices({
+          services,
+          sessionManager: options.sessionManager,
+          model: testModel(),
+        });
+        return { ...created, services, diagnostics: [] };
+      },
+    });
+    services.push(service);
+    await service.status(ref);
+    const bytes = await readFile(sourcePath);
+    const closing = operation === "dispose" ? service.dispose() : service[operation](ref);
+    try {
+      await shutdownStarted.promise;
+      releaseAppend.resolve();
+      await appendAttempted.promise;
+      expect(await readFile(sourcePath)).toEqual(bytes);
+      expect(logger.info).toHaveBeenCalledExactlyOnceWith(
+        { sessionId: ref.id, reason: "retired", description: "SDK append session_info" },
+        "suppressed session metadata write"
+      );
+      expect(hub.sessionEvents.some(({ event }) => event.type === "session.error")).toBe(false);
+      finishShutdown.resolve();
+      await closing;
+      if (operation === "archive") {
+        await expectArchivedTranscriptRestorable(fixture, service, ref.id, fixture.sessionFile, bytes);
+        expect(await readFile(fixture.sessionFile)).toEqual(bytes);
+      } else {
+        expect(await readFile(fixture.sessionFile)).toEqual(bytes);
+        if (operation === "restore") {
+          await expectPathMissing(sourcePath);
+          expect(await fixture.archiveStore.get(ref.id)).toBeUndefined();
+        }
+      }
+    } finally {
+      releaseAppend.resolve();
+      finishShutdown.resolve();
+      await closing;
     }
   });
 
