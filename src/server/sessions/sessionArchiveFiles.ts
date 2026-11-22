@@ -77,6 +77,30 @@ function integrityError(path: string, reason: SessionFileIntegrityReason): Sessi
   return new SessionFileIntegrityError(path, reason);
 }
 
+interface FailureState {
+  failed: boolean;
+  error?: unknown;
+}
+
+function recordFailure(state: FailureState, error: unknown): void {
+  if (!state.failed) {
+    state.failed = true;
+    state.error = error;
+  }
+}
+
+function throwFailure(state: FailureState): void {
+  if (state.failed) throw state.error;
+}
+
+async function closeCapturingFailure(handle: FileHandle, state: FailureState): Promise<void> {
+  try {
+    await handle.close();
+  } catch (error) {
+    recordFailure(state, error);
+  }
+}
+
 export async function readSessionFileSnapshot(path: string): Promise<SessionFileReadResult> {
   let inspected;
   try {
@@ -88,7 +112,8 @@ export async function readSessionFileSnapshot(path: string): Promise<SessionFile
   if (!inspected.isFile()) return unavailable("not-regular", integrityError(path, "source-identity-changed"));
 
   let handle: FileHandle | undefined;
-  let result: SessionFileReadResult;
+  let result: SessionFileReadResult | undefined;
+  const failure: FailureState = { failed: false };
   try {
     try {
       handle = await open(path, FILE_READ_FLAGS);
@@ -98,45 +123,65 @@ export async function readSessionFileSnapshot(path: string): Promise<SessionFile
       } else {
         result = unavailable("open-failed", error);
       }
-      return result;
     }
 
-    let measured;
-    try {
-      measured = await handle.stat({ bigint: true });
-    } catch (error) {
-      result = unavailable("fstat-failed", error);
-      return result;
-    }
+    if (result === undefined) {
+      const openedHandle = handle;
+      if (openedHandle === undefined) throw new Error(`Session file handle was not opened: ${path}`);
 
-    const measuredIdentity = identityOf(measured);
-    if (!measured.isFile() || !sameIdentity(identityOf(inspected), measuredIdentity)) {
-      result = unavailable("identity-changed", integrityError(path, "source-identity-changed"));
-      return result;
-    }
+      let measured;
+      try {
+        measured = await openedHandle.stat({ bigint: true });
+      } catch (error) {
+        result = unavailable("fstat-failed", error);
+      }
 
-    let bytes: Buffer;
-    try {
-      bytes = Buffer.from(await handle.readFile());
-    } catch (error) {
-      result = unavailable("read-failed", error);
-      return result;
-    }
+      if (result === undefined) {
+        if (measured === undefined) throw new Error(`Session file descriptor was not measured: ${path}`);
+        const measuredIdentity = identityOf(measured);
+        if (!measured.isFile() || !sameIdentity(identityOf(inspected), measuredIdentity)) {
+          result = unavailable("identity-changed", integrityError(path, "source-identity-changed"));
+        } else {
+          let bytes: Buffer | undefined;
+          try {
+            bytes = Buffer.from(await openedHandle.readFile());
+          } catch (error) {
+            result = unavailable("read-failed", error);
+          }
 
-    result = {
-      status: "read",
-      snapshot: {
-        path,
-        identity: measuredIdentity,
-        bytes,
-        byteLength: bytes.length,
-        sha256: hashBytes(bytes),
-      },
-    };
-    return result;
+          if (result === undefined) {
+            if (bytes === undefined) throw new Error(`Session file bytes were not read: ${path}`);
+            result = {
+              status: "read",
+              snapshot: {
+                path,
+                identity: measuredIdentity,
+                bytes,
+                byteLength: bytes.length,
+                sha256: hashBytes(bytes),
+              },
+            };
+          }
+        }
+      }
+    }
+  } catch (error) {
+    recordFailure(failure, error);
   } finally {
-    if (handle !== undefined) await handle.close();
+    if (handle !== undefined) {
+      try {
+        await handle.close();
+      } catch (error) {
+        if (!failure.failed && !(result?.status === "unavailable" && result.error !== undefined)) {
+          recordFailure(failure, error);
+        }
+      }
+    }
   }
+
+  throwFailure(failure);
+  if (result === undefined) throw new Error(`Unable to read session file: ${path}`);
+  return result;
 }
 
 function requireSnapshot(result: SessionFileReadResult): SessionFileSnapshot {
@@ -160,11 +205,14 @@ function verifyPublishedIdentity(actual: SessionFileSnapshot, expected: SessionF
 
 async function syncFile(path: string, flags: number): Promise<void> {
   const handle = await open(path, flags);
+  const failure: FailureState = { failed: false };
   try {
     await handle.sync();
-  } finally {
-    await handle.close();
+  } catch (error) {
+    recordFailure(failure, error);
   }
+  await closeCapturingFailure(handle, failure);
+  throwFailure(failure);
 }
 
 export async function publishSessionFile(
@@ -174,17 +222,19 @@ export async function publishSessionFile(
 ): Promise<SessionFileSnapshot> {
   const tempPath = `${destinationPath}.pi-webui-${randomUUID()}.tmp`;
   let ownsTemp = false;
-  let handle: FileHandle | undefined;
+  let publishedSnapshot: SessionFileSnapshot | undefined;
+  const failure: FailureState = { failed: false };
   try {
-    handle = await open(tempPath, "wx");
+    const tempHandle = await open(tempPath, "wx");
     ownsTemp = true;
     try {
-      await handle.writeFile(snapshot.bytes);
-      await handle.sync();
-    } finally {
-      await handle.close();
-      handle = undefined;
+      await tempHandle.writeFile(snapshot.bytes);
+      await tempHandle.sync();
+    } catch (error) {
+      recordFailure(failure, error);
     }
+    await closeCapturingFailure(tempHandle, failure);
+    throwFailure(failure);
 
     const tempResult = await readSessionFileSnapshot(tempPath);
     const tempSnapshot = requireSnapshot(tempResult);
@@ -199,16 +249,27 @@ export async function publishSessionFile(
     ownsTemp = false;
 
     const finalResult = await readSessionFileSnapshot(destinationPath);
-    const finalSnapshot = requireSnapshot(finalResult);
-    verifyPublishedBytes(finalSnapshot, snapshot, destinationPath);
-    verifyPublishedIdentity(finalSnapshot, tempSnapshot, destinationPath);
+    publishedSnapshot = requireSnapshot(finalResult);
+    verifyPublishedBytes(publishedSnapshot, snapshot, destinationPath);
+    verifyPublishedIdentity(publishedSnapshot, tempSnapshot, destinationPath);
     await syncFile(destinationPath, FILE_READ_FLAGS);
     await syncSessionDirectory(dirname(destinationPath));
-    return finalSnapshot;
+  } catch (error) {
+    recordFailure(failure, error);
   } finally {
-    if (handle !== undefined) await handle.close();
-    if (ownsTemp) await unlink(tempPath);
+    if (ownsTemp) {
+      try {
+        await unlink(tempPath);
+        ownsTemp = false;
+      } catch (error) {
+        recordFailure(failure, error);
+      }
+    }
   }
+
+  throwFailure(failure);
+  if (publishedSnapshot === undefined) throw new Error(`Unable to publish session file: ${destinationPath}`);
+  return publishedSnapshot;
 }
 
 export async function removeVerifiedSessionFile(snapshot: SessionFileSnapshot): Promise<void> {

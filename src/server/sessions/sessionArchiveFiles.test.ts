@@ -1,5 +1,5 @@
 import { createServer, type Server } from "node:net";
-import { constants as fsConstants, lstatSync, unlinkSync, writeFileSync } from "node:fs";
+import { constants as fsConstants, lstatSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
@@ -181,41 +181,167 @@ it("publishes through an exclusive sibling temp and a no-replace link", async ()
   const destination = join(root, "published", "archive.jsonl");
   await actualFs.mkdir(dirname(destination));
   const events: string[] = [];
-  const opened: { path: string; flags: string | number }[] = [];
-  installOpenObserver((handle, path, flags) => {
-    opened.push({ path, flags });
-    if (path === destination) vi.spyOn(handle, "sync").mockImplementation(() => { events.push("destination-sync"); return Promise.resolve(); });
-    if (path === dirname(destination)) vi.spyOn(handle, "sync").mockImplementation(() => { events.push("directory-sync"); return Promise.resolve(); });
+  vi.mocked(fs.open).mockImplementation(async (path, flags, mode) => {
+    if (flags === undefined) throw new Error("Expected file open flags");
+    const openedPath = String(path);
+    const handle = await actualFs.open(path, flags, mode);
+    if (openedPath.includes(".pi-webui-") && flags === "wx") {
+      events.push("temp-acquire");
+      const writeFile = handle.writeFile.bind(handle);
+      vi.spyOn(handle, "writeFile").mockImplementation(async (...args) => {
+        events.push("temp-write");
+        return writeFile(...args);
+      });
+      const sync = handle.sync.bind(handle);
+      vi.spyOn(handle, "sync").mockImplementation(async () => {
+        events.push("temp-sync");
+        return sync();
+      });
+      const close = handle.close.bind(handle);
+      vi.spyOn(handle, "close").mockImplementation(async () => {
+        events.push("temp-close");
+        return close();
+      });
+    } else if (openedPath.includes(".pi-webui-")) {
+      const close = handle.close.bind(handle);
+      vi.spyOn(handle, "close").mockImplementation(async () => {
+        events.push("pre-link-verification");
+        return close();
+      });
+    } else if (openedPath === destination && flags === (fsConstants.O_RDONLY | fsConstants.O_NOFOLLOW | fsConstants.O_NONBLOCK)) {
+      let syncCalled = false;
+      const close = handle.close.bind(handle);
+      vi.spyOn(handle, "close").mockImplementation(async () => {
+        if (!syncCalled) events.push("final-verification");
+        return close();
+      });
+      const sync = handle.sync.bind(handle);
+      vi.spyOn(handle, "sync").mockImplementation(async () => {
+        syncCalled = true;
+        events.push("destination-sync");
+        return sync();
+      });
+    } else if (openedPath === dirname(destination)) {
+      const sync = handle.sync.bind(handle);
+      vi.spyOn(handle, "sync").mockImplementation(async () => {
+        events.push("directory-sync");
+        return sync();
+      });
+    }
+    return handle;
   });
   vi.mocked(fs.link).mockImplementation(async (from, to) => {
     events.push("link");
     await actualFs.link(from, to);
   });
   vi.mocked(fs.unlink).mockImplementation(async (path) => {
-    events.push(`unlink:${String(path)}`);
+    if (String(path).includes(".pi-webui-")) events.push("temp-unlink");
     await actualFs.unlink(path);
   });
-  let callbackObserved = false;
 
   const published = await publishSessionFile(snapshot, destination, () => {
-    callbackObserved = true;
+    events.push("published");
     expect(lstatSync(destination).isFile()).toBe(true);
   });
 
-  expect(callbackObserved).toBe(true);
+  expect(events).toEqual([
+    "temp-acquire",
+    "temp-write",
+    "temp-sync",
+    "temp-close",
+    "pre-link-verification",
+    "link",
+    "published",
+    "temp-unlink",
+    "final-verification",
+    "destination-sync",
+    "directory-sync",
+  ]);
   expect(await actualFs.readFile(destination)).toEqual(bytes);
   expect(published).toMatchObject({ path: destination, bytes, byteLength: bytes.length, sha256: hash(bytes) });
   expect(published.identity).toEqual({
     dev: (await actualFs.lstat(destination, { bigint: true })).dev,
     ino: (await actualFs.lstat(destination, { bigint: true })).ino,
   });
-  expect(opened.some(({ path, flags }) => path.endsWith(".pi-webui-") || (typeof path === "string" && path.includes(".pi-webui-") && flags === "wx"))).toBe(true);
-  expect(opened.some(({ path, flags }) => path.includes(".pi-webui-") && flags === "wx")).toBe(true);
-  expect(events).toContain("link");
-  expect(events).toContain("destination-sync");
-  expect(events).toContain("directory-sync");
-  expect(events.indexOf("link")).toBeLessThan(events.indexOf("destination-sync"));
   expect(await tempPaths(destination)).toEqual([]);
+});
+
+it("cleans up an owned temp when temp close fails", async () => {
+  const source = await writeSource(Buffer.from("source\n"));
+  const snapshot = await readSnapshot(source);
+  const destination = join(root, "destination.jsonl");
+  const closeFailure = new Error("temp close failed");
+  installOpenObserver((handle, _path, flags) => {
+    if (flags === "wx") {
+      const close = handle.close.bind(handle);
+      vi.spyOn(handle, "close").mockImplementation(async () => {
+        await close();
+        throw closeFailure;
+      });
+    }
+  });
+
+  await expect(publishSessionFile(snapshot, destination)).rejects.toBe(closeFailure);
+
+  expect(await actualFs.readFile(source)).toEqual(Buffer.from("source\n"));
+  await expect(actualFs.lstat(destination)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await tempPaths(destination)).toEqual([]);
+});
+
+it("preserves a publication failure when owned-temp cleanup also fails", async () => {
+  const source = await writeSource(Buffer.from("source\n"));
+  const snapshot = await readSnapshot(source);
+  const destination = join(root, "destination.jsonl");
+  const writeFailure = new Error("write failed");
+  const cleanupFailure = new Error("cleanup failed");
+  installOpenObserver((handle, _path, flags) => {
+    if (flags === "wx") vi.spyOn(handle, "writeFile").mockRejectedValue(writeFailure);
+  });
+  vi.mocked(fs.unlink).mockImplementation(async (path) => {
+    if (String(path).includes(".pi-webui-")) throw cleanupFailure;
+    await actualFs.unlink(path);
+  });
+
+  await expect(publishSessionFile(snapshot, destination)).rejects.toBe(writeFailure);
+  expect(await actualFs.readFile(source)).toEqual(Buffer.from("source\n"));
+  await expect(actualFs.lstat(destination)).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("preserves a read failure when descriptor close also fails", async () => {
+  const source = await writeSource(Buffer.from("source\n"));
+  const readFailure = new Error("read failed");
+  const closeFailure = new Error("close failed");
+  installOpenObserver((handle, path) => {
+    if (path === source) {
+      vi.spyOn(handle, "readFile").mockRejectedValue(readFailure);
+      const close = handle.close.bind(handle);
+      vi.spyOn(handle, "close").mockImplementation(async () => {
+        await close();
+        throw closeFailure;
+      });
+    }
+  });
+
+  const result = await readSessionFileSnapshot(source);
+
+  expect(result).toEqual({ status: "unavailable", reason: "read-failed", error: readFailure });
+});
+
+it("preserves a synchronization failure when directory close also fails", async () => {
+  const syncFailure = new Error("sync failed");
+  const closeFailure = new Error("close failed");
+  installOpenObserver((handle, path, flags) => {
+    if (path === root && flags === (fsConstants.O_RDONLY | fsConstants.O_DIRECTORY)) {
+      vi.spyOn(handle, "sync").mockRejectedValue(syncFailure);
+      const close = handle.close.bind(handle);
+      vi.spyOn(handle, "close").mockImplementation(async () => {
+        await close();
+        throw closeFailure;
+      });
+    }
+  });
+
+  await expect(syncSessionDirectory(root)).rejects.toBe(syncFailure);
 });
 
 it("preserves an occupied publication destination including a broken symlink", async () => {
@@ -306,11 +432,21 @@ it("preserves a published destination when later verification or synchronization
   const source = await writeSource(Buffer.from("source\n"));
   const snapshot = await readSnapshot(source);
   const verificationDestination = join(root, "verification.jsonl");
+  let publishedIdentity: { dev: bigint; ino: bigint } | undefined;
   await expect(publishSessionFile(snapshot, verificationDestination, () => {
+    const [tempPath] = tempPathsSync(verificationDestination);
+    if (tempPath === undefined) throw new Error("Expected the owned temp link");
+    publishedIdentity = lstatSync(tempPath, { bigint: true });
     unlinkSync(verificationDestination);
-    writeFileSync(verificationDestination, "replacement\n");
-  })).rejects.toBeInstanceOf(SessionFileIntegrityError);
-  expect(await actualFs.readFile(verificationDestination)).toEqual(Buffer.from("replacement\n"));
+    writeFileSync(verificationDestination, "source\n");
+  })).rejects.toMatchObject({
+    path: verificationDestination,
+    reason: "publication-bytes-mismatch",
+  });
+  if (publishedIdentity === undefined) throw new Error("Expected the published identity");
+  const replacementIdentity = await actualFs.lstat(verificationDestination, { bigint: true });
+  expect(replacementIdentity).not.toEqual(publishedIdentity);
+  expect(await actualFs.readFile(verificationDestination)).toEqual(Buffer.from("source\n"));
   expect(await actualFs.readFile(source)).toEqual(Buffer.from("source\n"));
   expect(await tempPaths(verificationDestination)).toEqual([]);
 
@@ -326,6 +462,13 @@ it("preserves a published destination when later verification or synchronization
   expect(await actualFs.readFile(source)).toEqual(Buffer.from("source\n"));
   expect(await tempPaths(syncDestination)).toEqual([]);
 });
+
+function tempPathsSync(destinationPath: string): string[] {
+  return readdirSync(dirname(destinationPath)).filter((name) =>
+    name.startsWith(`${basename(destinationPath)}.pi-webui-`) && name.endsWith(".tmp"),
+  ).map((name) => join(dirname(destinationPath), name));
+}
+
 
 it("removes a source only after rechecking its inspected device and inode", async () => {
   const originalBytes = Buffer.from("original\n");
