@@ -292,6 +292,25 @@ function makeRealSdkService(
   return { service, runtime: runtimeRef, observedManagers };
 }
 
+async function expectBackfillSessionDirectory(
+  fixture: Awaited<ReturnType<typeof makeFixture>>,
+  expectedSessionId?: string
+): Promise<void> {
+  const activeSessionIds: string[] = [];
+  for (const name of await readdir(fixture.sessionDirectory)) {
+    if (!name.endsWith(".jsonl")) continue;
+    const path = join(fixture.sessionDirectory, name);
+    const firstLine = (await readFile(path, "utf8")).split("\n", 1)[0] ?? "";
+    const header: unknown = JSON.parse(firstLine);
+    if (!isRecord(header)) throw new Error(`Invalid active session header in ${path}`);
+    const id = header["id"];
+    expect(header["type"]).toBe("session");
+    if (typeof id !== "string") throw new Error(`Invalid active session header in ${path}`);
+    activeSessionIds.push(id);
+  }
+  if (expectedSessionId !== undefined) expect(activeSessionIds).toContain(expectedSessionId);
+}
+
 async function expectArchivedTranscriptRestorable(
   fixture: Awaited<ReturnType<typeof makeFixture>>,
   service: PiSessionService,
@@ -300,6 +319,7 @@ async function expectArchivedTranscriptRestorable(
   originalBytes: Buffer
 ): Promise<void> {
   await expectPathMissing(sessionFile);
+  await expectBackfillSessionDirectory(fixture);
   const record = await fixture.archiveStore.get(sessionId);
   if (record?.archivePath === undefined) throw new Error("Expected archived transcript");
   expect(await readFile(record.archivePath)).toEqual(originalBytes);
@@ -307,6 +327,7 @@ async function expectArchivedTranscriptRestorable(
   const restored = await readFile(sessionFile, "utf8");
   expect(JSON.parse(restored.split("\n")[0] ?? "{}")).toMatchObject({ type: "session", id: sessionId });
   expect(SessionManager.open(sessionFile).getSessionId()).toBe(sessionId);
+  await expectBackfillSessionDirectory(fixture, sessionId);
   expect((await fixture.gateway.list(fixture.cwd)).map((session) => session.id)).toContain(sessionId);
 }
 
@@ -1147,6 +1168,120 @@ describe("PiSessionService archive and restore lifecycle races", () => {
     expect(logger.info.mock.contexts.every((receiver) => receiver === logger)).toBe(true);
     expect(privateService(service).archivingSessionIds.size).toBe(0);
     await expectArchivedTranscriptRestorable(fixture, service, ref.id, fixture.sessionFile, bytes);
+  });
+
+  it("rejects a stale writable lookup after archive marker release", async () => {
+    const fixture = await makeFixture();
+    const { service } = makeRealSdkService(fixture);
+    const sessionId = fixture.manager.getSessionId();
+    const ref = { id: sessionId, cwd: fixture.cwd };
+    await service.status(ref);
+    const originalBytes = await readFile(fixture.sessionFile);
+    const lookupStarted = deferred();
+    const releaseLookup = deferred();
+    vi.spyOn(fixture.archiveStore, "get").mockImplementationOnce(async () => {
+      lookupStarted.resolve();
+      await releaseLookup.promise;
+      return undefined;
+    });
+
+    const staleCommand = service.runCommand(ref, "/name stale archive lookup");
+    try {
+      await lookupStarted.promise;
+      await service.archive(ref);
+      expect(privateService(service).archivingSessionIds.size).toBe(0);
+      releaseLookup.resolve();
+      await expect(staleCommand).rejects.toThrow(
+        "Archived sessions are read-only. Restore the session to continue."
+      );
+      const record = await fixture.archiveStore.get(sessionId);
+      if (record?.archivePath === undefined) throw new Error("Expected archived transcript");
+      expect(await readFile(record.archivePath)).toEqual(originalBytes);
+      await expectPathMissing(fixture.sessionFile);
+    } finally {
+      releaseLookup.resolve();
+      await staleCommand.catch(() => undefined);
+    }
+  });
+
+  it("keeps tracked-child validation when a normal lookup shares its reservation", async () => {
+    const { fixture, service: setupService, parent, child, childFile } = await makeTrackedFixture();
+    const createRuntime = vi.fn<NonNullable<PiSessionServiceDependencies["createAgentRuntime"]>>(
+      (_factory, options) => {
+        const manager = requireSessionManager(options.sessionManager);
+        return Promise.resolve(
+          fakeRuntime(manager.getSessionId(), {
+            sessionManager: manager,
+            sessionFile: manager.getSessionFile(),
+          }).runtime
+        );
+      }
+    );
+    const service = serviceFor(fixture, undefined, { createAgentRuntime: createRuntime });
+    await service.status({ id: parent.session.sessionId, cwd: fixture.cwd });
+    await service.listSubsessions(parent.session.sessionId, fixture.sessionFile);
+
+    const copiedPath = join(fixture.sessionDirectory, "copied-child.jsonl");
+    await writeFile(copiedPath, await readFile(childFile));
+    const copiedManager = SessionManager.open(copiedPath);
+    copiedManager.appendMessage({ role: "user", content: "Copied transcript", timestamp: 3 });
+    const originalList = fixture.gateway.list.bind(fixture.gateway);
+    const lookupStarted = deferred();
+    const releaseLookup = deferred();
+    let held = false;
+    vi.spyOn(fixture.gateway, "list").mockImplementation(async (cwd) => {
+      const listed = await originalList(cwd);
+      if (!held) {
+        held = true;
+        lookupStarted.resolve();
+        await releaseLookup.promise;
+      }
+      const copiedEntry = listed.find((entry) => entry.id === child.session.sessionId);
+      if (copiedEntry === undefined) throw new Error("Expected copied child entry");
+      return [
+        ...listed.filter((entry) => entry.id !== child.session.sessionId),
+        { ...copiedEntry, path: copiedPath },
+        ...listed.filter((entry) => entry.id === child.session.sessionId),
+      ];
+    });
+
+    const normalLookup = service.status({ id: child.session.sessionId, cwd: fixture.cwd });
+    try {
+      await lookupStarted.promise;
+      const trackedLookup = service.checkSubsession(
+        parent.session.sessionId,
+        child.session.sessionId,
+        fixture.sessionFile
+      );
+      releaseLookup.resolve();
+      await normalLookup;
+      const checked = await trackedLookup;
+      expect(checked.messageCount).toBe(1);
+      const active = privateService(service).active.get(child.session.sessionId);
+      expect(active?.runtime.session.sessionFile).toBe(childFile);
+    } finally {
+      releaseLookup.resolve();
+      await Promise.allSettled([normalLookup, setupService.dispose()]);
+    }
+  });
+
+  it("preserves a post-archive full transcript during listing reconciliation", async () => {
+    const fixture = await makeFixture();
+    const { service } = makeRealSdkService(fixture);
+    const sessionId = fixture.manager.getSessionId();
+    const ref = { id: sessionId, cwd: fixture.cwd };
+    await service.status(ref);
+    const originalBytes = await readFile(fixture.sessionFile);
+    await service.archive(ref);
+    await mkdir(dirname(fixture.sessionFile), { recursive: true });
+    await writeFile(fixture.sessionFile, originalBytes);
+
+    await service.list(fixture.cwd);
+
+    expect(await readFile(fixture.sessionFile)).toEqual(originalBytes);
+    const record = await fixture.archiveStore.get(sessionId);
+    if (record?.archivePath === undefined) throw new Error("Expected archived transcript");
+    expect(await readFile(record.archivePath)).toEqual(originalBytes);
   });
 
   it("releases one archive marker reference without releasing another owner", async () => {
