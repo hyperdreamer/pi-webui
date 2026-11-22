@@ -59,7 +59,15 @@ import {
   SessionArchiveMutationError,
   type ArchivedSessionRecord,
   type ArchiveSessionInput,
+  type SessionArchiveDiagnostic,
 } from "./sessionArchiveStore.js";
+import type { ArchiveOrphanReclaimOutcome } from "./sessionArchiveOrphan.js";
+import {
+  guardSessionManagerWrites,
+  type MetadataWriteResult,
+  type MetadataWriteSuppressionReason,
+  type SessionManagerWriteLifecycle,
+} from "./sessionManagerWriteGuard.js";
 import { SessionMetadataStore, SessionMetadataOrderConflictError, type SessionMetadata } from "./sessionMetadataStore.js";
 import {
   findArchiveCandidateByIdOrPrefix,
@@ -238,6 +246,7 @@ import type { ModelRateLimitOwner } from "../rateLimits/modelRateLimitOwner.js";
  */
 export interface PiSessionLogger {
   info(details: Record<string, unknown>, message: string): void;
+  warn?(details: Record<string, unknown>, message: string): void;
 }
 
 const noopLogger: PiSessionLogger = {
@@ -499,6 +508,9 @@ type SessionArchiveRepository = Pick<
   ) => Promise<ArchivedSessionRecord[]>;
   deleteArchived?: (sessionId: string) => Promise<void>;
   deleteArchivedMany?: (sessionIds: readonly string[]) => Promise<string[]>;
+  reclaimOrphan?: (
+    sessionId: string
+  ) => Promise<ArchiveOrphanReclaimOutcome>;
 };
 
 export type PiSessionRef = SessionRouteRef;
@@ -926,6 +938,7 @@ interface CreateAgentRuntimeOptions {
   delegationToolsEnabled: boolean;
   initialModel?: AgentModel;
   initialThinkingLevel?: ClientThinkingLevel;
+  sessionWriteLifecycle: SessionManagerWriteLifecycle;
 }
 
 type PiWebUiRuntimeFactoryOptions =
@@ -964,7 +977,8 @@ function defaultCreateAgentRuntime(
     createRuntime,
     options.initialModel,
     options.initialThinkingLevel,
-    options.delegationToolsEnabled
+    options.delegationToolsEnabled,
+    options.sessionWriteLifecycle
   );
   return createAgentSessionRuntime(runtimeFactory, {
     cwd: options.cwd,
@@ -977,7 +991,8 @@ function createRuntimeWithOneShotSessionOptions(
   createRuntime: PiWebUiCreateAgentSessionRuntimeFactory,
   initialModel: AgentModel | undefined,
   initialThinkingLevel: ClientThinkingLevel | undefined,
-  delegationToolsEnabled: boolean
+  delegationToolsEnabled: boolean,
+  sessionWriteLifecycle: SessionManagerWriteLifecycle
 ): CreateAgentSessionRuntimeFactory {
   // These inputs belong only to the session being opened. A later runtime
   // replacement resolves its own model and delegation capability.
@@ -992,7 +1007,8 @@ function createRuntimeWithOneShotSessionOptions(
     pendingInitialModel = undefined;
     pendingInitialThinkingLevel = undefined;
     pendingDelegationToolsEnabled = undefined;
-    return createRuntime({
+    sessionWriteLifecycle.decorate(options.sessionManager);
+    const result = await createRuntime({
       ...options,
       ...(model === undefined ? {} : { initialModel: model }),
       ...(thinkingLevel === undefined
@@ -1002,6 +1018,8 @@ function createRuntimeWithOneShotSessionOptions(
         ? {}
         : { delegationToolsEnabled: toolsEnabled }),
     });
+    sessionWriteLifecycle.register(result.session);
+    return result;
   };
 }
 
@@ -1224,6 +1242,17 @@ interface ModelPolicyRuntimeBlock {
 
 export class PiSessionService implements SessionRouteService {
   private readonly active = new Map<string, ActiveSession<PiSessionRuntime>>();
+  private readonly retiredSessions = new WeakSet<PiAgentSession>();
+  private readonly archivingSessionIds = new Map<string, number>();
+  private readonly closingSessionIds = new Map<string, number>();
+  private readonly registeredSessionsById = new Map<string, Set<PiAgentSession>>();
+  private serviceDisposing = false;
+  private readonly synchronousTeardownAppendPermits = new WeakSet<PiAgentSession>();
+  private readonly sessionManagerOwners = new WeakMap<
+    PiSessionManager,
+    PiAgentSession
+  >();
+  private readonly sessionManagerWriteLifecycle: SessionManagerWriteLifecycle;
   // SDK starts may remain memory-only until the first message. Keep only
   // published creates visible in authoritative lists, not in-progress runtimes.
   private readonly transientCreatedSessions = new Map<string, ClientSession>();
@@ -1395,14 +1424,48 @@ export class PiSessionService implements SessionRouteService {
     private readonly events: SessionEventHub,
     deps: PiSessionServiceDependencies
   ) {
-    this.archiveStore = deps.archiveStore ?? new SessionArchiveStore();
+    this.logger = deps.logger ?? noopLogger;
+    this.sessionManagerWriteLifecycle = {
+      decorate: (manager) => {
+        guardSessionManagerWrites(
+          manager,
+          () => {
+            const owner = this.sessionManagerOwners.get(manager);
+            if (owner !== undefined) {
+              if (this.synchronousTeardownAppendPermits.has(owner)) return undefined;
+              return this.metadataWriteSuppressionReason(owner);
+            }
+            const sessionId = manager.getSessionId();
+            if (this.closingSessionIds.has(sessionId) || this.serviceDisposing)
+              return "retired";
+            return this.archivingSessionIds.has(sessionId) ? "archiving" : undefined;
+          },
+          this.logger
+        );
+      },
+      register: (session) => {
+        this.sessionManagerOwners.set(session.sessionManager, session);
+        const sessions = this.registeredSessionsById.get(session.sessionId) ?? new Set();
+        sessions.add(session);
+        this.registeredSessionsById.set(session.sessionId, sessions);
+        if (
+          this.closingSessionIds.has(session.sessionId) ||
+          this.archivingSessionIds.has(session.sessionId)
+        )
+          this.retireSession(session);
+      },
+    };
+    this.archiveStore =
+      deps.archiveStore ??
+      new SessionArchiveStore(undefined, undefined, {
+        onDiagnostic: (diagnostic) => { this.reportArchiveDiagnostic(diagnostic); },
+      });
     this.metadataStore = deps.metadataStore ?? new SessionMetadataStore();
     this.clearParentSessionFile = deps.clearParentSession ?? clearParentSession;
     this.agentDir = deps.agentDir;
     this.sessionManager = deps.sessionManager;
     this.modelRuntime = deps.modelRuntime;
     this.spawnTargets = deps.spawnTargets;
-    this.logger = deps.logger ?? noopLogger;
     this.utilityModelResolver =
       deps.utilityModelResolver ??
       createUtilityModelResolver({
@@ -1545,12 +1608,192 @@ export class PiSessionService implements SessionRouteService {
             () => this.runSessionFork(session, operation)
           ),
       },
-      { listSessionNames: (cwd) => this.listSessionNames(cwd) }
+      {
+        listSessionNames: (cwd) => this.listSessionNames(cwd),
+        writeSessionName: (session, name, description) =>
+          this.writeSessionName(session, name, description),
+      }
     );
   }
 
   activeCount(): number {
     return this.active.size;
+  }
+
+  private beginArchive(sessionId: string): void {
+    this.archivingSessionIds.set(
+      sessionId,
+      (this.archivingSessionIds.get(sessionId) ?? 0) + 1
+    );
+  }
+
+  private endArchive(sessionId: string): void {
+    const count = this.archivingSessionIds.get(sessionId);
+    if (count === undefined)
+      throw new Error(`No archive marker is active for session ${sessionId}`);
+    if (count <= 1) this.archivingSessionIds.delete(sessionId);
+    else this.archivingSessionIds.set(sessionId, count - 1);
+  }
+
+  private async withArchiveMarkers<T>(
+    sessionIds: readonly string[],
+    operation: () => Promise<T>
+  ): Promise<T> {
+    const uniqueIds = [...new Set(sessionIds)];
+    for (const sessionId of uniqueIds) this.beginArchive(sessionId);
+    try {
+      return await operation();
+    } finally {
+      for (const sessionId of uniqueIds) this.endArchive(sessionId);
+    }
+  }
+
+  private beginClosing(sessionId: string): void {
+    this.closingSessionIds.set(
+      sessionId,
+      (this.closingSessionIds.get(sessionId) ?? 0) + 1
+    );
+  }
+
+  private endClosing(sessionId: string): void {
+    decrementMapCount(this.closingSessionIds, sessionId);
+  }
+
+  private retireSession(session: PiAgentSession): void {
+    this.retiredSessions.add(session);
+    const registered = this.registeredSessionsById.get(session.sessionId);
+    registered?.delete(session);
+    if (registered?.size === 0) this.registeredSessionsById.delete(session.sessionId);
+  }
+
+  private withSynchronousTeardownAppendPermit<T>(
+    session: PiAgentSession,
+    operation: () => T
+  ): T {
+    this.synchronousTeardownAppendPermits.add(session);
+    try {
+      return operation();
+    } finally {
+      this.synchronousTeardownAppendPermits.delete(session);
+    }
+  }
+
+  private metadataWriteSuppressionReason(
+    session: PiAgentSession
+  ): MetadataWriteSuppressionReason | undefined {
+    if (this.retiredSessions.has(session)) return "retired";
+    return this.archivingSessionIds.has(session.sessionId)
+      ? "archiving"
+      : undefined;
+  }
+
+  private sessionWritable(session: PiAgentSession): boolean {
+    return this.metadataWriteSuppressionReason(session) === undefined;
+  }
+
+  private assertSessionManagerWritable(manager: PiSessionManager): void {
+    this.assertArchiveInactive(manager.getSessionId());
+  }
+
+  private assertSessionWritable(session: PiAgentSession): void {
+    const reason = this.metadataWriteSuppressionReason(session);
+    if (reason === "retired")
+      throw new Error("Session runtime is retired. Open the session again to continue.");
+    if (reason === "archiving")
+      throw new Error("Session archive or restore is in progress. Try again when it finishes.");
+  }
+
+  private writeSessionMetadata(
+    session: PiAgentSession,
+    description: string,
+    write: () => void
+  ): MetadataWriteResult {
+    const reason = this.metadataWriteSuppressionReason(session);
+    if (reason !== undefined) {
+      this.logger.info(
+        { sessionId: session.sessionId, reason, description },
+        "suppressed session metadata write"
+      );
+      return { status: "suppressed", reason };
+    }
+    write();
+    return { status: "written" };
+  }
+
+  private writeSessionName(
+    session: PiAgentSession,
+    name: string,
+    description: "command session name" | "related session name"
+  ): MetadataWriteResult {
+    return this.writeSessionMetadata(session, description, () => {
+      session.setSessionName(name);
+    });
+  }
+
+  private reportArchiveDiagnostic(diagnostic: SessionArchiveDiagnostic): void {
+    if (diagnostic.code === "orphan-quarantined") {
+      this.logger.info(
+        {
+          sessionId: diagnostic.sessionId,
+          originalPath: diagnostic.originalPath,
+          quarantinePath: diagnostic.quarantinePath,
+          byteLength: diagnostic.byteLength,
+          sha256: diagnostic.sha256,
+        },
+        "quarantined archived session metadata orphan"
+      );
+      return;
+    }
+    if (diagnostic.code === "orphan-preserved") {
+      const details = {
+        sessionId: diagnostic.sessionId,
+        ...(diagnostic.originalPath === undefined ? {} : { originalPath: diagnostic.originalPath }),
+        reason: diagnostic.reason,
+        ...(diagnostic.error === undefined ? {} : { err: diagnostic.error }),
+      };
+      if (this.logger.warn !== undefined)
+        this.logger.warn(details, "preserved file blocking archived session restore");
+      else this.logger.info(details, "preserved file blocking archived session restore");
+      return;
+    }
+    if (diagnostic.code === "orphan-reclaim-failed") {
+      const details = {
+        sessionId: diagnostic.sessionId,
+        ...(diagnostic.originalPath === undefined ? {} : { originalPath: diagnostic.originalPath }),
+        ...(diagnostic.quarantinePath === undefined ? {} : { quarantinePath: diagnostic.quarantinePath }),
+        err: diagnostic.error,
+      };
+      if (this.logger.warn !== undefined)
+        this.logger.warn(details, "could not reclaim archived session metadata orphan");
+      else this.logger.info(details, "could not reclaim archived session metadata orphan");
+      return;
+    }
+    const details = {
+      sessionId: diagnostic.sessionId,
+      originalPath: diagnostic.originalPath,
+      archivePath: diagnostic.archivePath,
+      err: diagnostic.error,
+    };
+    if (this.logger.warn !== undefined)
+      this.logger.warn(details, "restored session left an unreferenced archive file");
+    else this.logger.info(details, "restored session left an unreferenced archive file");
+  }
+
+  private async sweepArchivedSessionOrphan(
+    record: ArchivedSessionRecord
+  ): Promise<void> {
+    if (this.archiveStore.reclaimOrphan === undefined) return;
+    try {
+      await this.archiveStore.reclaimOrphan(record.sessionId);
+    } catch (error: unknown) {
+      this.reportArchiveDiagnostic({
+        code: "orphan-reclaim-failed",
+        sessionId: record.sessionId,
+        ...(record.originalPath === undefined ? {} : { originalPath: record.originalPath }),
+        ...(record.archivePath === undefined ? {} : { quarantinePath: record.archivePath }),
+        error,
+      });
+    }
   }
 
   notificationCatalog(): SessionNotificationCatalogSnapshot {
@@ -1633,43 +1876,61 @@ export class PiSessionService implements SessionRouteService {
       const deleteRecords: ArchivedSessionRecord[] = [];
       const readyDeleteRecords: ArchivedSessionRecord[] = [];
       const skippedBusySessionIds = new Set(plan.skippedBusySessionIds);
+      const archiveCandidates = plan.archiveInputs.filter((input) => {
+        const busy = this.activeSessionHasWork(input.sessionId);
+        if (busy) skippedBusySessionIds.add(input.sessionId);
+        return !busy;
+      });
+      const deleteCandidates = plan.deleteRecords.filter((record) => {
+        const busy = this.activeSessionHasWork(record.sessionId);
+        if (busy) skippedBusySessionIds.add(record.sessionId);
+        return !busy;
+      });
 
-      for (const input of plan.archiveInputs) {
-        if (this.activeSessionHasWork(input.sessionId)) {
-          skippedBusySessionIds.add(input.sessionId);
-          continue;
-        }
-        await this.closeActive(input.sessionId, {
-          kind: "clear",
-          reason: "archive",
-        });
-        readyArchiveInputs.push(input);
-      }
-      await this.archiveStoreArchiveMany(readyArchiveInputs);
-      archiveInputs.push(...readyArchiveInputs);
-      await this.forgetUnreadSessions(readyArchiveInputs);
+      await this.withArchiveMarkers(
+        [
+          ...archiveCandidates.map((input) => input.sessionId),
+          ...deleteCandidates.map((record) => record.sessionId),
+        ],
+        async () => {
+          for (const input of archiveCandidates) {
+            if (this.activeSessionHasWork(input.sessionId)) {
+              skippedBusySessionIds.add(input.sessionId);
+              continue;
+            }
+            await this.closeActive(input.sessionId, {
+              kind: "clear",
+              reason: "archive",
+            });
+            readyArchiveInputs.push(input);
+          }
+          await this.archiveStoreArchiveMany(readyArchiveInputs);
+          archiveInputs.push(...readyArchiveInputs);
+          await this.forgetUnreadSessions(readyArchiveInputs);
 
-      for (const record of plan.deleteRecords) {
-        if (this.activeSessionHasWork(record.sessionId)) {
-          skippedBusySessionIds.add(record.sessionId);
-          continue;
+          for (const record of deleteCandidates) {
+            if (this.activeSessionHasWork(record.sessionId)) {
+              skippedBusySessionIds.add(record.sessionId);
+              continue;
+            }
+            await this.closeActive(record.sessionId, {
+              kind: "clear",
+              reason: "delete",
+            });
+            readyDeleteRecords.push(record);
+          }
+          await this.ensureArchivedRecordsMoved(readyDeleteRecords);
+          const deletedSessionIds = new Set(
+            await this.archiveStoreDeleteArchivedMany(readyDeleteRecords)
+          );
+          deleteRecords.push(
+            ...readyDeleteRecords.filter((record) =>
+              deletedSessionIds.has(record.sessionId)
+            )
+          );
+          await this.forgetUnreadSessions(deleteRecords);
         }
-        await this.closeActive(record.sessionId, {
-          kind: "clear",
-          reason: "delete",
-        });
-        readyDeleteRecords.push(record);
-      }
-      await this.ensureArchivedRecordsMoved(readyDeleteRecords);
-      const deletedSessionIds = new Set(
-        await this.archiveStoreDeleteArchivedMany(readyDeleteRecords)
       );
-      deleteRecords.push(
-        ...readyDeleteRecords.filter((record) =>
-          deletedSessionIds.has(record.sessionId)
-        )
-      );
-      await this.forgetUnreadSessions(deleteRecords);
 
       return summarizeSessionCleanupExecution({
         archiveInputs,
@@ -1696,28 +1957,41 @@ export class PiSessionService implements SessionRouteService {
     });
 
     const readyDeleteRecords: ArchivedSessionRecord[] = [];
+    const deleteRecords: ArchivedSessionRecord[] = [];
     const skippedBusySessionIds = new Set(plan.skippedBusySessionIds);
+    const deleteCandidates = plan.deleteRecords.filter((record) => {
+      const busy = this.activeSessionHasWork(record.sessionId);
+      if (busy) skippedBusySessionIds.add(record.sessionId);
+      return !busy;
+    });
 
-    for (const record of plan.deleteRecords) {
-      if (this.activeSessionHasWork(record.sessionId)) {
-        skippedBusySessionIds.add(record.sessionId);
-        continue;
+    await this.withArchiveMarkers(
+      deleteCandidates.map((record) => record.sessionId),
+      async () => {
+        for (const record of deleteCandidates) {
+          if (this.activeSessionHasWork(record.sessionId)) {
+            skippedBusySessionIds.add(record.sessionId);
+            continue;
+          }
+          await this.closeActive(record.sessionId, {
+            kind: "clear",
+            reason: "delete",
+          });
+          readyDeleteRecords.push(record);
+        }
+
+        await this.ensureArchivedRecordsMoved(readyDeleteRecords);
+        const deletedSessionIds = new Set(
+          await this.archiveStoreDeleteArchivedMany(readyDeleteRecords)
+        );
+        deleteRecords.push(
+          ...readyDeleteRecords.filter((record) =>
+            deletedSessionIds.has(record.sessionId)
+          )
+        );
+        await this.forgetUnreadSessions(deleteRecords);
       }
-      await this.closeActive(record.sessionId, {
-        kind: "clear",
-        reason: "delete",
-      });
-      readyDeleteRecords.push(record);
-    }
-
-    await this.ensureArchivedRecordsMoved(readyDeleteRecords);
-    const deletedSessionIds = new Set(
-      await this.archiveStoreDeleteArchivedMany(readyDeleteRecords)
     );
-    const deleteRecords = readyDeleteRecords.filter((record) =>
-      deletedSessionIds.has(record.sessionId)
-    );
-    await this.forgetUnreadSessions(deleteRecords);
 
     return summarizeForceCleanupExecution({
       deleteRecords,
@@ -1728,12 +2002,18 @@ export class PiSessionService implements SessionRouteService {
 
   async dispose(): Promise<void> {
     this.unreadPublicationStopped = true;
+    this.serviceDisposing = true;
     this.clearUnreadPublicationRetry();
     clearInterval(this.heartbeat);
     this.clearCompactionDrainTimers();
     const pendingOpens = this.pendingSessionOpenPromises();
+    for (const sessions of this.registeredSessionsById.values())
+      for (const session of sessions) this.retireSession(session);
+    for (const active of new Set(this.active.values()))
+      this.retireSession(active.runtime.session);
     if (pendingOpens.length > 0) await Promise.allSettled(pendingOpens);
     const activeSessions = Array.from(new Set(this.active.values()));
+    for (const active of activeSessions) this.retireSession(active.runtime.session);
     for (const active of activeSessions)
       this.forgetUnreadActivity(active.runtime.session);
     this.active.clear();
@@ -1762,7 +2042,11 @@ export class PiSessionService implements SessionRouteService {
         try {
           await this.abortSessionOperations(active.runtime.session);
         } finally {
-          await active.runtime.dispose();
+          const disposal = this.withSynchronousTeardownAppendPermit(
+            active.runtime.session,
+            () => active.runtime.dispose()
+          );
+          await disposal;
         }
       })
     );
@@ -2307,10 +2591,12 @@ export class PiSessionService implements SessionRouteService {
     if (parent === undefined) return;
     if (parent.sessionManager.appendCustomEntry === undefined) return;
     try {
-      parent.sessionManager.appendCustomEntry(
-        SUBSESSION_LINK_CUSTOM_TYPE,
-        persistedParentSubsessionLinkData(link)
-      );
+      this.writeSessionMetadata(parent, "subsession parent link", () => {
+        parent.sessionManager.appendCustomEntry?.(
+          SUBSESSION_LINK_CUSTOM_TYPE,
+          persistedParentSubsessionLinkData(link)
+        );
+      });
     } catch (error: unknown) {
       this.logger.info(
         {
@@ -2331,10 +2617,12 @@ export class PiSessionService implements SessionRouteService {
     if (child === undefined) return;
     if (child.sessionManager.appendCustomEntry === undefined) return;
     try {
-      child.sessionManager.appendCustomEntry(
-        SUBSESSION_CHILD_LINK_CUSTOM_TYPE,
-        persistedChildSubsessionLinkData(parentSessionId, childSessionId)
-      );
+      this.writeSessionMetadata(child, "subsession child marker", () => {
+        child.sessionManager.appendCustomEntry?.(
+          SUBSESSION_CHILD_LINK_CUSTOM_TYPE,
+          persistedChildSubsessionLinkData(parentSessionId, childSessionId)
+        );
+      });
     } catch (error: unknown) {
       this.logger.info(
         {
@@ -2744,6 +3032,7 @@ export class PiSessionService implements SessionRouteService {
         },
       }
     );
+    if (policy === undefined) return this.modelPolicyResponseFromSession(session);
     const resolved = this.exactSelectionFromSession(session);
     this.publishActivity(
       session,
@@ -2753,6 +3042,19 @@ export class PiSessionService implements SessionRouteService {
     );
     this.publishStatus(session);
     return this.modelPolicy(ref);
+  }
+
+  private modelPolicyResponseFromSession(
+    session: PiAgentSession
+  ): SessionModelPolicyResponse {
+    const inspection = this.modelPolicyInspections.get(session);
+    return {
+      contractVersion: 1,
+      ...(inspection === undefined || inspection.kind === "invalid"
+        ? {}
+        : { policy: inspection.policy }),
+      session: this.statusFromSession(session),
+    };
   }
 
   async systemPrompt(ref: PiSessionLookup): Promise<ClientSessionSystemPrompt> {
@@ -2837,12 +3139,13 @@ export class PiSessionService implements SessionRouteService {
       ) ?? session.modelRuntime.getModel(provider, modelId);
     if (model === undefined)
       throw new Error(`Model not found: ${provider}/${modelId}`);
-    await this.runExactModelPolicyMutation(
+    const changed = await this.runExactModelPolicyMutation(
       session,
       "change models",
       currentPolicy,
-      () => session.setModel(model)
+      () => session.setModel(model).then(() => true)
     );
+    if (changed === undefined) return this.statusFromSession(session);
     this.publishActivity(session, `model: ${model.id}`, "idle", model.provider);
     this.publishStatus(session);
     return this.statusFromSession(session);
@@ -2874,6 +3177,7 @@ export class PiSessionService implements SessionRouteService {
         return cycled;
       }
     );
+    if (result === undefined) return this.statusFromSession(session);
     this.publishActivity(
       session,
       `model: ${result.model.id}`,
@@ -2907,15 +3211,16 @@ export class PiSessionService implements SessionRouteService {
     const match = available.find((candidate) => candidate === level);
     if (match === undefined)
       throw new Error(`Invalid thinking level: ${level}`);
-    await this.runExactModelPolicyMutation(
+    const changed = await this.runExactModelPolicyMutation(
       session,
       "change the thinking level",
       currentPolicy,
       () => {
         session.setThinkingLevel(match);
-        return Promise.resolve();
+        return Promise.resolve(true);
       }
     );
+    if (changed === undefined) return this.statusFromSession(session);
     this.publishActivity(session, `thinking: ${session.thinkingLevel}`, "idle");
     this.publishStatus(session);
     return this.statusFromSession(session);
@@ -2939,6 +3244,7 @@ export class PiSessionService implements SessionRouteService {
         return Promise.resolve(cycled);
       }
     );
+    if (level === undefined) return this.statusFromSession(session);
     this.publishActivity(session, `thinking: ${level}`, "idle");
     this.publishStatus(session);
     return this.statusFromSession(session);
@@ -3499,12 +3805,14 @@ export class PiSessionService implements SessionRouteService {
         "Stop current session activity before archiving",
         async () => {
           const archiveInput = await this.archiveInputForSession(session);
-          await this.closeActive(session.sessionId, {
-            kind: "clear",
-            reason: "archive",
+          await this.withArchiveMarkers([session.sessionId], async () => {
+            await this.closeActive(session.sessionId, {
+              kind: "clear",
+              reason: "archive",
+            });
+            await this.archiveStoreArchive(archiveInput);
+            await this.forgetUnreadSessions([archiveInput]);
           });
-          await this.archiveStoreArchive(archiveInput);
-          await this.forgetUnreadSessions([archiveInput]);
         }
       );
     });
@@ -3595,37 +3903,42 @@ export class PiSessionService implements SessionRouteService {
         })),
         "Stop current session activity before archiving",
         async () => {
-          for (const item of readyPlanItems) {
-            try {
-              await this.closeActive(item.input.sessionId, {
-                kind: "clear",
-                reason: "archive",
-              });
-              readyInputs.push(item.input);
-            } catch (error: unknown) {
-              failures.push({
-                sessionId: item.input.sessionId,
-                error: errorMessage(error),
-              });
-            }
-          }
+          await this.withArchiveMarkers(
+            readyPlanItems.map(({ input }) => input.sessionId),
+            async () => {
+              for (const item of readyPlanItems) {
+                try {
+                  await this.closeActive(item.input.sessionId, {
+                    kind: "clear",
+                    reason: "archive",
+                  });
+                  readyInputs.push(item.input);
+                } catch (error: unknown) {
+                  failures.push({
+                    sessionId: item.input.sessionId,
+                    error: errorMessage(error),
+                  });
+                }
+              }
 
-          try {
-            const archived = await this.archiveStoreArchiveMany(readyInputs);
-            archivedSessionIds.push(
-              ...archived.map((record) => record.sessionId)
-            );
-            unreadArchivedIdentities.push(...archived);
-          } catch (error: unknown) {
-            for (const input of readyInputs)
-              failures.push({
-                sessionId: input.sessionId,
-                error: errorMessage(error),
-              });
-          }
+              try {
+                const archived = await this.archiveStoreArchiveMany(readyInputs);
+                archivedSessionIds.push(
+                  ...archived.map((record) => record.sessionId)
+                );
+                unreadArchivedIdentities.push(...archived);
+              } catch (error: unknown) {
+                for (const input of readyInputs)
+                  failures.push({
+                    sessionId: input.sessionId,
+                    error: errorMessage(error),
+                  });
+              }
+              await this.forgetUnreadSessions(unreadArchivedIdentities);
+            }
+          );
         }
       );
-      await this.forgetUnreadSessions(unreadArchivedIdentities);
 
       return {
         archived: true,
@@ -3672,18 +3985,23 @@ export class PiSessionService implements SessionRouteService {
           session
         )}`,
         async () => {
-          for (const target of plan.targets) {
-            if (target.archived)
-              this.publishNotificationMutations(
-                this.notificationStore.clearSession(target.id, "archive")
-              );
-          }
-          for (const input of archiveInputs)
-            await this.closeActive(input.sessionId, {
-              kind: "clear",
-              reason: "archive",
-            });
-          await this.archiveStoreArchiveMany(archiveInputs);
+          await this.withArchiveMarkers(
+            archiveInputs.map((input) => input.sessionId),
+            async () => {
+              for (const target of plan.targets) {
+                if (target.archived)
+                  this.publishNotificationMutations(
+                    this.notificationStore.clearSession(target.id, "archive")
+                  );
+              }
+              for (const input of archiveInputs)
+                await this.closeActive(input.sessionId, {
+                  kind: "clear",
+                  reason: "archive",
+                });
+              await this.archiveStoreArchiveMany(archiveInputs);
+            }
+          );
         }
       );
       await this.forgetUnreadSessions(
@@ -3703,15 +4021,17 @@ export class PiSessionService implements SessionRouteService {
     await this.runSessionOrderMutation(async () => {
       const archived = await this.getArchived(ref);
       if (archived === undefined) throw new Error("Session not found");
-      await this.closeActive(archived.sessionId, {
-        kind: "clear",
-        reason: "restore",
+      await this.withArchiveMarkers([archived.sessionId], async () => {
+        await this.closeActive(archived.sessionId, {
+          kind: "clear",
+          reason: "restore",
+        });
+        await this.publishArchiveMutation(
+          () => this.archiveStore.restore(archived.sessionId),
+          () => [archived.cwd]
+        );
+        await this.forgetUnreadSessions([archived]);
       });
-      await this.publishArchiveMutation(
-        () => this.archiveStore.restore(archived.sessionId),
-        () => [archived.cwd]
-      );
-      await this.forgetUnreadSessions([archived]);
     });
   }
 
@@ -3721,14 +4041,16 @@ export class PiSessionService implements SessionRouteService {
     if (this.archiveStore.deleteArchived === undefined)
       throw new Error("Archive store does not support deletion");
 
-    await this.closeActive(record.sessionId, {
-      kind: "clear",
-      reason: "delete",
+    await this.withArchiveMarkers([record.sessionId], async () => {
+      await this.closeActive(record.sessionId, {
+        kind: "clear",
+        reason: "delete",
+      });
+      if (record.archivePath === undefined)
+        await this.ensureArchivedRecordMoved(record);
+      await this.archiveStoreDeleteArchivedMany([record]);
+      await this.forgetUnreadSessions([record]);
     });
-    if (record.archivePath === undefined)
-      await this.ensureArchivedRecordMoved(record);
-    await this.archiveStoreDeleteArchivedMany([record]);
-    await this.forgetUnreadSessions([record]);
   }
 
   async deleteArchivedMany(
@@ -3771,45 +4093,57 @@ export class PiSessionService implements SessionRouteService {
     }
 
     const readyRecords: ArchivedSessionRecord[] = [];
-    for (const item of planItems) {
-      try {
-        await this.closeActive(item.record.sessionId, {
-          kind: "clear",
-          reason: "delete",
-        });
-        readyRecords.push(item.record);
-      } catch (error: unknown) {
-        failures.push({
-          sessionId: item.record.sessionId,
-          error: errorMessage(error),
-        });
-      }
-    }
-
-    const moveFailures = await this.moveLegacyArchivedRecordsForDelete(
-      readyRecords
-    );
-    failures.push(...moveFailures);
-    const moveFailureIds = new Set(
-      moveFailures.map((failure) => failure.sessionId)
-    );
-    const deleteIds = readyRecords
-      .map((record) => record.sessionId)
-      .filter((sessionId) => !moveFailureIds.has(sessionId));
-
     let deletedSessionIds: string[] = [];
-    try {
-      const deleteIdSet = new Set(deleteIds);
-      deletedSessionIds = await this.archiveStoreDeleteArchivedMany(
-        readyRecords.filter((record) => deleteIdSet.has(record.sessionId))
-      );
-    } catch (error: unknown) {
-      for (const sessionId of deleteIds)
-        failures.push({ sessionId, error: errorMessage(error) });
-    }
-    const deletedIdSet = new Set(deletedSessionIds);
-    await this.forgetUnreadSessions(
-      readyRecords.filter((record) => deletedIdSet.has(record.sessionId))
+    await this.withArchiveMarkers(
+      planItems.map(({ record }) => record.sessionId),
+      async () => {
+        for (const item of planItems) {
+          if (this.activeSessionHasWork(item.record.sessionId)) {
+            failures.push({
+              sessionId: item.record.sessionId,
+              error: "Stop current session activity before deleting archived session",
+            });
+            continue;
+          }
+          try {
+            await this.closeActive(item.record.sessionId, {
+              kind: "clear",
+              reason: "delete",
+            });
+            readyRecords.push(item.record);
+          } catch (error: unknown) {
+            failures.push({
+              sessionId: item.record.sessionId,
+              error: errorMessage(error),
+            });
+          }
+        }
+
+        const moveFailures = await this.moveLegacyArchivedRecordsForDelete(
+          readyRecords
+        );
+        failures.push(...moveFailures);
+        const moveFailureIds = new Set(
+          moveFailures.map((failure) => failure.sessionId)
+        );
+        const deleteIds = readyRecords
+          .map((record) => record.sessionId)
+          .filter((sessionId) => !moveFailureIds.has(sessionId));
+
+        try {
+          const deleteIdSet = new Set(deleteIds);
+          deletedSessionIds = await this.archiveStoreDeleteArchivedMany(
+            readyRecords.filter((record) => deleteIdSet.has(record.sessionId))
+          );
+        } catch (error: unknown) {
+          for (const sessionId of deleteIds)
+            failures.push({ sessionId, error: errorMessage(error) });
+        }
+        const deletedIdSet = new Set(deletedSessionIds);
+        await this.forgetUnreadSessions(
+          readyRecords.filter((record) => deletedIdSet.has(record.sessionId))
+        );
+      }
     );
 
     return {
@@ -4061,10 +4395,12 @@ export class PiSessionService implements SessionRouteService {
   }
 
   private async archiveStoreArchive(input: ArchiveSessionInput): Promise<ArchivedSessionRecord> {
-    return this.publishArchiveMutation(
+    const record = await this.publishArchiveMutation(
       () => this.archiveStore.archive(input),
-      (record) => [record.cwd]
+      (archived) => [archived.cwd]
     );
+    await this.sweepArchivedSessionOrphan(record);
+    return record;
   }
 
   private async archiveStoreArchiveMany(
@@ -4072,11 +4408,14 @@ export class PiSessionService implements SessionRouteService {
   ): Promise<ArchivedSessionRecord[]> {
     if (inputs.length === 0) return [];
     const archiveMany = this.archiveStore.archiveMany?.bind(this.archiveStore);
-    if (archiveMany !== undefined)
-      return this.publishArchiveMutation(
+    if (archiveMany !== undefined) {
+      const records = await this.publishArchiveMutation(
         () => archiveMany(inputs),
-        (records) => records.map((record) => record.cwd)
+        (archived) => archived.map((record) => record.cwd)
       );
+      for (const record of records) await this.sweepArchivedSessionOrphan(record);
+      return records;
+    }
     const records: ArchivedSessionRecord[] = [];
     for (const input of inputs)
       records.push(await this.archiveStoreArchive(input));
@@ -4335,58 +4674,94 @@ export class PiSessionService implements SessionRouteService {
     sessionId: string,
     notificationPolicy: NotificationClosePolicy = CLEAR_RUNTIME_NOTIFICATIONS
   ): Promise<void> {
-    const pendingOpens = this.pendingSessionOpenPromises(sessionId);
-    if (pendingOpens.length > 0) await Promise.allSettled(pendingOpens);
-    const active = this.active.get(sessionId);
-    if (notificationPolicy.kind === "clear") {
-      const generation =
-        active === undefined
-          ? undefined
-          : this.notificationGenerationBySession.get(active.runtime.session);
-      const mutations =
-        generation === undefined
-          ? this.notificationStore.clearSession(
-              sessionId,
-              notificationPolicy.reason
-            )
-          : this.notificationStore.clearGeneration(
-              generation,
-              notificationPolicy.reason
-            );
-      this.publishNotificationMutations(mutations);
-    }
-    if (!active) return;
-    this.forgetUnreadActivity(active.runtime.session);
-    this.active.delete(sessionId);
-    const transient = this.transientCreatedSessions.get(sessionId);
-    const removedMemoryOnly = transient !== undefined && !sessionFileExists(active.runtime.session.sessionFile);
-    this.transientCreatedSessions.delete(sessionId);
+    this.beginClosing(sessionId);
     try {
-      this.activities.delete(sessionId);
-      this.workspaceActivity?.removeSession(
-        sessionId,
-        active.runtime.session.sessionManager.getCwd()
-      );
-      this.clearAuthLossWarningsForSession(sessionId);
-      this.clearCompactionPromptQueue(sessionId);
-      // Disarm subsession notification before teardown so the abort below cannot
-      // emit a "stopped working" event that notifies the parent (e.g. on archive).
-      // The parent/children link is kept so the parent can still see the child.
-      if (this.subsessionLinkForActiveChild(active.runtime.session) !== undefined)
-        this.subsessionNotifyArmed.delete(sessionId);
-      clearSessionQueue(active.runtime.session);
-      active.unsubscribe();
-      active.runtime.setRebindSession(undefined);
-      try {
-        await this.abortSessionOperations(active.runtime.session);
-      } finally {
-        await active.runtime.dispose();
+      const pendingOpens = this.pendingSessionOpenPromises(sessionId);
+      for (const session of this.registeredSessionsById.get(sessionId) ?? [])
+        this.retireSession(session);
+      const current = this.active.get(sessionId);
+      if (current !== undefined) this.retireSession(current.runtime.session);
+      if (pendingOpens.length > 0) await Promise.allSettled(pendingOpens);
+      const active = this.active.get(sessionId);
+      if (active !== undefined) this.retireSession(active.runtime.session);
+      const archiveAdmissionError =
+        active !== undefined &&
+        notificationPolicy.kind === "clear" &&
+        notificationPolicy.reason === "archive" &&
+        this.hasArchiveBlockingWork(active.runtime.session)
+          ? new Error("Stop current session activity before archiving")
+          : undefined;
+      if (notificationPolicy.kind === "clear") {
+        const generation =
+          active === undefined
+            ? undefined
+            : this.notificationGenerationBySession.get(active.runtime.session);
+        const mutations =
+          generation === undefined
+            ? this.notificationStore.clearSession(
+                sessionId,
+                notificationPolicy.reason
+              )
+            : this.notificationStore.clearGeneration(
+                generation,
+                notificationPolicy.reason
+              );
+        this.publishNotificationMutations(mutations);
       }
+      if (!active) return;
+      this.forgetUnreadActivity(active.runtime.session);
+      this.active.delete(sessionId);
+      const transient = this.transientCreatedSessions.get(sessionId);
+      const removedMemoryOnly =
+        transient !== undefined &&
+        !sessionFileExists(active.runtime.session.sessionFile);
+      this.transientCreatedSessions.delete(sessionId);
+      try {
+        this.activities.delete(sessionId);
+        this.workspaceActivity?.removeSession(
+          sessionId,
+          active.runtime.session.sessionManager.getCwd()
+        );
+        this.clearAuthLossWarningsForSession(sessionId);
+        this.clearCompactionPromptQueue(sessionId);
+        // Disarm subsession notification before teardown so the abort below cannot
+        // emit a "stopped working" event that notifies the parent (e.g. on archive).
+        // The parent/children link is kept so the parent can still see the child.
+        if (this.subsessionLinkForActiveChild(active.runtime.session) !== undefined)
+          this.subsessionNotifyArmed.delete(sessionId);
+        clearSessionQueue(active.runtime.session);
+        active.unsubscribe();
+        active.runtime.setRebindSession(undefined);
+        try {
+          await this.abortSessionOperations(active.runtime.session);
+        } finally {
+          const disposal = this.withSynchronousTeardownAppendPermit(
+            active.runtime.session,
+            () => active.runtime.dispose()
+          );
+          await disposal;
+        }
+      } finally {
+        // Removing published memory-only membership changes the catalog even if
+        // teardown fails. Notify after teardown so any final SDK writes are visible.
+        if (removedMemoryOnly) this.publishSessionsChanged([transient.cwd]);
+      }
+      if (archiveAdmissionError !== undefined) throw archiveAdmissionError;
     } finally {
-      // Removing published memory-only membership changes the catalog even if
-      // teardown fails. Notify after teardown so any final SDK writes are visible.
-      if (removedMemoryOnly) this.publishSessionsChanged([transient.cwd]);
+      this.endClosing(sessionId);
     }
+  }
+
+  private hasArchiveBlockingWork(session: PiAgentSession): boolean {
+    return (
+      this.treeNavigations.has(session) ||
+      this.isSessionEntryMutationActive(session) ||
+      this.isModelPolicyMutationActive(session) ||
+      sessionHasActiveWork(
+        session,
+        this.compactionQueuedMessages(session.sessionId).length
+      )
+    );
   }
 
   private async abortSessionOperations(session: PiAgentSession): Promise<void> {
@@ -4419,10 +4794,24 @@ export class PiSessionService implements SessionRouteService {
   }
 
   private async assertWritable(ref: PiSessionLookup): Promise<void> {
-    if ((await this.getArchived(ref)) !== undefined)
+    this.assertArchiveInactive(sessionIdFromLookup(ref));
+    const active = this.activeForLookup(ref);
+    if (active !== undefined)
+      this.assertArchiveInactive(active.runtime.session.sessionId);
+    const archived = await this.getArchived(ref);
+    if (archived !== undefined) {
+      this.assertArchiveInactive(archived.sessionId);
       throw new Error(
         "Archived sessions are read-only. Restore the session to continue."
       );
+    }
+  }
+
+  private assertArchiveInactive(sessionIdOrPrefix: string): void {
+    for (const sessionId of this.archivingSessionIds.keys()) {
+      if (sessionId === sessionIdOrPrefix || sessionId.startsWith(sessionIdOrPrefix))
+        throw new Error("Session archive or restore is in progress. Try again when it finishes.");
+    }
   }
 
   private async getOrOpen(ref: PiSessionLookup): Promise<PiAgentSession> {
@@ -4561,14 +4950,17 @@ export class PiSessionService implements SessionRouteService {
     cwd: string,
     options: CreateSessionRuntimeOptions = {}
   ): Promise<ActiveSession<PiSessionRuntime>> {
+    this.assertSessionManagerWritable(sessionManager);
     const delegationToolsEnabled =
       options.creationProvenance !== "tracked-subsession" &&
       (await sessionAllowsDelegationTools(sessionManager, this.sessionManager));
-    const runtime = await this.createAgentRuntime(this.createRuntime, {
+    this.assertSessionManagerWritable(sessionManager);
+    let runtime = await this.createAgentRuntime(this.createRuntime, {
       cwd,
       agentDir: this.agentDir,
       sessionManager,
       delegationToolsEnabled,
+      sessionWriteLifecycle: this.sessionManagerWriteLifecycle,
       ...(options.initialModel === undefined
         ? {}
         : { initialModel: options.initialModel }),
@@ -4576,6 +4968,14 @@ export class PiSessionService implements SessionRouteService {
         ? {}
         : { initialThinkingLevel: options.initialThinkingLevel }),
     });
+    if (
+      this.retiredSessions.has(runtime.session) &&
+      !(runtime.session.sessionManager instanceof SessionManager)
+    ) {
+      runtime = { ...runtime, session: { ...runtime.session } };
+    }
+    this.sessionManagerWriteLifecycle.decorate(runtime.session.sessionManager);
+    this.sessionManagerWriteLifecycle.register(runtime.session);
     const active: ActiveSession<PiSessionRuntime> = {
       runtime,
       unsubscribe: noop,
@@ -4622,6 +5022,7 @@ export class PiSessionService implements SessionRouteService {
       );
 
     try {
+      this.assertSessionWritable(runtime.session);
       this.inspectAndCacheSessionModelPolicy(runtime.session);
       if (options.creationProvenance === "tracked-subsession") {
         await this.publishUnreadMutations(
@@ -4634,8 +5035,13 @@ export class PiSessionService implements SessionRouteService {
         await this.recoverSubsessionTrackingForOpenedSession(runtime.session);
       }
       await this.bindSessionExtensions(runtime.session, notificationGeneration);
+      this.assertSessionWritable(runtime.session);
       runtime.setRebindSession(async (session) => {
         const priorGeneration = notificationGeneration;
+        if (session !== boundSession) this.retireSession(boundSession);
+        this.sessionManagerWriteLifecycle.decorate(session.sessionManager);
+        this.sessionManagerWriteLifecycle.register(session);
+        this.assertSessionWritable(session);
         let candidateGeneration: SessionNotificationGeneration | undefined;
         try {
           await this.prepareUnreadRuntimeRebind(boundSession, session);
@@ -4677,6 +5083,7 @@ export class PiSessionService implements SessionRouteService {
           throw error;
         }
       });
+      this.assertSessionWritable(runtime.session);
       if (options.initializeModelPolicy?.kind === "complete-policy") {
         if (options.creationSource === undefined) {
           throw new Error(
@@ -4702,6 +5109,7 @@ export class PiSessionService implements SessionRouteService {
         throw new Error(
           "A session creation source requires a complete initial model policy"
         );
+      this.assertSessionWritable(runtime.session);
       this.bindRuntime(active);
       if (
         notificationOwnership === "replacement" &&
@@ -4755,6 +5163,7 @@ export class PiSessionService implements SessionRouteService {
           );
         failure = completeInitializationFailure(error, rollbackFailures);
       }
+      this.retireSession(runtime.session);
       const teardownFailures: Error[] = [];
       try {
         await runtime.session.abort();
@@ -5047,6 +5456,7 @@ export class PiSessionService implements SessionRouteService {
       this.publishStatus(session);
       this.updateSubsessionTracking(session);
     });
+    this.assertSessionWritable(session);
     this.active.set(session.sessionId, active);
   }
 
@@ -5292,8 +5702,12 @@ export class PiSessionService implements SessionRouteService {
       this.deferredGeneratedSessionNames.set(session, name);
       return;
     }
-    session.setSessionName(name);
-    this.publishSessionName(session);
+    const result = this.writeSessionMetadata(
+      session,
+      "generated session name",
+      () => { session.setSessionName(name); }
+    );
+    if (result.status === "written") this.publishSessionName(session);
   }
 
   private flushDeferredTreeNavigationWork(session: PiAgentSession): void {
@@ -5485,8 +5899,11 @@ export class PiSessionService implements SessionRouteService {
           ? undefined
           : this.activeRuntimeForSession(target.session));
       const session = target.session ?? runtime?.session;
-      if (session !== undefined && this.hasActiveWork(session))
-        throw new Error(activeError);
+      if (session !== undefined) {
+        if (this.treeNavigations.has(session)) throw new Error(activeError);
+        this.assertSessionWritable(session);
+        if (this.hasActiveWork(session)) throw new Error(activeError);
+      }
       sessionIds.add(target.sessionId);
       if (runtime !== undefined) runtimes.add(runtime);
       if (session !== undefined) sessions.add(session);
@@ -5571,6 +5988,7 @@ export class PiSessionService implements SessionRouteService {
     action: string
   ): void {
     this.assertTreeNavigationInactive(session, action);
+    this.assertSessionWritable(session);
     this.sessionEntryMutationCounts.set(
       session,
       (this.sessionEntryMutationCounts.get(session) ?? 0) + 1
@@ -5987,16 +6405,23 @@ export class PiSessionService implements SessionRouteService {
       exact: this.exactSelectionFromSession(session),
     };
     if (initializer.kind === "runtime-default") {
-      this.appendSessionModelPolicy(session, current);
+      if (this.appendSessionModelPolicy(session, current).status === "suppressed")
+        return;
       this.inspectAndCacheSessionModelPolicy(session);
       return;
     }
     if (initializer.kind === "legacy-update") {
       // Root creation reports failure through its own abort/dispose cleanup
       // rather than publishing a transition for a session no client has seen.
-      await this.applySessionModelPolicy(session, current, initializer.update, {
-        action: "initialize the session model policy",
-      });
+      const updated = await this.applySessionModelPolicy(
+        session,
+        current,
+        initializer.update,
+        {
+          action: "initialize the session model policy",
+        }
+      );
+      if (updated === undefined) return;
       return;
     }
 
@@ -6087,7 +6512,7 @@ export class PiSessionService implements SessionRouteService {
     session: PiAgentSession,
     policy: SessionModelPolicy,
     source: SessionCreationSource
-  ): Promise<CompleteModelPolicyInitialization> {
+  ): Promise<CompleteModelPolicyInitialization | undefined> {
     const { plan, resolved, fallback } =
       await this.resolveInitialSessionModelPolicy(session, policy);
     if (fallback !== undefined) {
@@ -6116,7 +6541,7 @@ export class PiSessionService implements SessionRouteService {
       previousSettings: captureModelPolicySettings(settings),
     };
     try {
-      await this.runSessionModelPolicyMutation(
+      const completed = await this.runSessionModelPolicyMutation(
         session,
         "initialize the session model policy",
         async () => {
@@ -6128,15 +6553,22 @@ export class PiSessionService implements SessionRouteService {
             settings,
             "while applying initial model defaults"
           );
-          this.appendSessionModelPolicy(session, plan.policy);
+          if (this.appendSessionModelPolicy(session, plan.policy).status === "suppressed")
+            return false;
           this.verifyPersistedSessionModelPolicy(session, plan.policy);
-          this.appendSessionCreationSource(session, source);
+          if (this.appendSessionCreationSource(session, source).status === "suppressed")
+            return false;
           await this.commitAndVerifyInitialSessionEntries(
             session,
             plan.policy
           );
+          return true;
         }
       );
+      if (!completed) {
+        await this.rollbackCompleteSessionInitialization(session, initialization);
+        return undefined;
+      }
       this.inspectAndCacheSessionModelPolicy(session);
       return initialization;
     } catch (error: unknown) {
@@ -6242,7 +6674,7 @@ export class PiSessionService implements SessionRouteService {
     current: SessionModelPolicy,
     update: SessionModelPolicyUpdate,
     options: { action: string; onTransitionFailure?: (reason: string) => void }
-  ): Promise<SessionModelPolicy> {
+  ): Promise<SessionModelPolicy | undefined> {
     const plan = planSessionModelPolicyUpdate(current, update, (tier) => {
       const resolved = this.modelTierRegistry.resolve(tier);
       return {
@@ -6269,7 +6701,8 @@ export class PiSessionService implements SessionRouteService {
         const previous = this.exactSelectionFromSession(session);
         try {
           await this.applyExactSelection(session, target);
-          this.appendSessionModelPolicy(session, plan.policy);
+          const persisted = this.appendSessionModelPolicy(session, plan.policy);
+          if (persisted.status === "suppressed") return undefined;
         } catch (error: unknown) {
           const reason = error instanceof Error ? error.message : String(error);
           if (!(await this.restoreExactSelection(session, previous))) {
@@ -6300,6 +6733,7 @@ export class PiSessionService implements SessionRouteService {
     action: string,
     operation: () => Promise<T>
   ): Promise<T> {
+    this.assertModelPolicyMutationIdle(session, action);
     // Captured before the first setter runs, so this is the confirmed tuple the
     // window reports. Only the outermost mutation records it: a nested mutation
     // opens on an already-transient tuple, which would not be confirmed.
@@ -6370,6 +6804,7 @@ export class PiSessionService implements SessionRouteService {
     action: string
   ): void {
     this.assertTreeNavigationInactive(session, action);
+    this.assertSessionWritable(session);
     if (this.hasActiveWork(session))
       throw new Error(`Stop current session activity before you ${action}`);
   }
@@ -6412,7 +6847,7 @@ export class PiSessionService implements SessionRouteService {
     action: string,
     currentPolicy: SessionModelPolicy,
     operation: () => Promise<T>
-  ): Promise<T> {
+  ): Promise<T | undefined> {
     let transitionFailure: string | undefined;
     try {
       return await this.runSessionModelPolicyMutation(
@@ -6429,7 +6864,8 @@ export class PiSessionService implements SessionRouteService {
               : { tier: currentPolicy.tier }),
           };
           try {
-            this.appendSessionModelPolicy(session, policy);
+            const persisted = this.appendSessionModelPolicy(session, policy);
+            if (persisted.status === "suppressed") return undefined;
           } catch (error: unknown) {
             const reason =
               error instanceof Error ? error.message : String(error);
@@ -6576,16 +7012,18 @@ export class PiSessionService implements SessionRouteService {
   private appendSessionModelPolicy(
     session: PiAgentSession,
     policy: SessionModelPolicy
-  ): void {
+  ): MetadataWriteResult {
     if (session.sessionManager.appendCustomEntry === undefined) {
       throw new Error(
         "Cannot persist the session model policy: session persistence is unavailable"
       );
     }
-    session.sessionManager.appendCustomEntry(
-      SESSION_MODEL_POLICY_CUSTOM_TYPE,
-      serializeSessionModelPolicy(policy)
-    );
+    return this.writeSessionMetadata(session, "session model policy", () => {
+      session.sessionManager.appendCustomEntry?.(
+        SESSION_MODEL_POLICY_CUSTOM_TYPE,
+        serializeSessionModelPolicy(policy)
+      );
+    });
   }
 
   private verifyPersistedSessionModelPolicy(
@@ -6606,7 +7044,7 @@ export class PiSessionService implements SessionRouteService {
   private appendSessionCreationSource(
     session: PiAgentSession,
     source: SessionCreationSource
-  ): void {
+  ): MetadataWriteResult {
     if (session.sessionManager.appendCustomEntry === undefined) {
       throw new Error(
         "Cannot persist the session creation source: session persistence is unavailable"
@@ -6623,13 +7061,16 @@ export class PiSessionService implements SessionRouteService {
         "Cannot persist the session creation source for a mismatched session id"
       );
     }
-    session.sessionManager.appendCustomEntry(
-      SESSION_CREATION_SOURCE_CUSTOM_TYPE,
-      serializeSessionCreationSource(source, {
-        sessionId: session.sessionId,
-        sessionFile,
-      })
-    );
+    const result = this.writeSessionMetadata(session, "session creation source", () => {
+      session.sessionManager.appendCustomEntry?.(
+        SESSION_CREATION_SOURCE_CUSTOM_TYPE,
+        serializeSessionCreationSource(source, {
+          sessionId: session.sessionId,
+          sessionFile,
+        })
+      );
+    });
+    if (result.status === "suppressed") return result;
     const inspection = inspectSessionCreationSource(
       this.sessionTranscriptEntries(session)
     );
@@ -6643,6 +7084,7 @@ export class PiSessionService implements SessionRouteService {
     ) {
       throw new Error("Cannot verify the session creation source");
     }
+    return result;
   }
 
   private modelPolicyStatusFromSession(
