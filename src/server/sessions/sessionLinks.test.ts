@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { parseSessionLinksResponse } from "../../client/src/api/parsers";
 import { PiSessionService } from "./piSessionService.js";
 import { CapturingSessionEventHub, fakeRuntime, fakeSessionManager, runtimeCreator, sessionGateway, sessionRecord, testModelRuntime } from "./piSessionService.testSupport.js";
 
@@ -135,6 +136,28 @@ describe("PiSessionService session links", () => {
     expect(response.links.find((link) => link.target === "/tmp/tool-graph.txt")?.source).toMatchObject({ kind: "tool", toolName: "read" });
     expect((await service.sessionLinks({ id: "full-session-id", cwd: "/repo" })).readRevision).toBe(2);
     await service.dispose();
+  });
+
+  it("round-trips producer message ordinals at and beyond the first thousand messages through the client parser", async () => {
+    const branch = [
+      ...Array.from({ length: 1000 }, (_, index) => assistant("history", `history-${String(index)}`)),
+      assistant(pmCitationMessage.content, "citation-at-message-1000"),
+    ];
+    const { service } = serviceWith("producer-parser-boundary", branch);
+
+    try {
+      const produced = await service.sessionLinks({ id: "producer-parser-boundary", cwd: "/repo" });
+      const parsed = parseSessionLinksResponse(produced);
+      const progressLink = parsed.links.find((link) => link.target === progressPath);
+      expect(produced.messageCount).toBe(1001);
+      expect(progressLink).toMatchObject({
+        firstOrdinal: { message: 1000, part: 0, match: 0 },
+        lastOrdinal: { message: 1000, part: 0, match: 0 },
+        verification: { ordinal: { message: 1000, part: 0, match: 0 } },
+      });
+    } finally {
+      await service.dispose();
+    }
   });
 
   it("preserves assistant evidence across later tool citations and replaces it with newer assistant evidence", async () => {
