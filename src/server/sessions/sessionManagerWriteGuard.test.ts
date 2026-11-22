@@ -12,6 +12,25 @@ const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0
 const userMessage = { role: "user" as const, content: "hello", timestamp: 1 };
 const generatedString: unknown = expect.any(String);
 
+function objectPrototype(value: object): object | null {
+  const prototype: unknown = Object.getPrototypeOf(value);
+  return prototype === null || typeof prototype === "object" ? prototype : null;
+}
+
+function appendMethodNames(manager: SessionManager): string[] {
+  const names = new Set<string>();
+  let prototype: object | null = manager;
+  while (prototype !== null) {
+    for (const name of Object.getOwnPropertyNames(prototype)) {
+      if (!name.startsWith("append") && name !== "branchWithSummary") continue;
+      const descriptor = Object.getOwnPropertyDescriptor(prototype, name);
+      if (typeof descriptor?.value === "function") names.add(name);
+    }
+    prototype = objectPrototype(prototype);
+  }
+  return [...names].sort();
+}
+
 function fixture() {
   const directory = mkdtempSync(join(tmpdir(), "session-write-guard-"));
   directories.push(directory);
@@ -101,8 +120,8 @@ afterEach(() => {
 
 describe("session manager write guard", () => {
   it("guards every installed SDK append method after retirement", () => {
-    const inventory = Object.getOwnPropertyNames(SessionManager.prototype).filter((name) => name.startsWith("append") || name === "branchWithSummary");
-    expect(inventory.sort()).toEqual(methods.map(({ name }) => name).sort());
+    const inventory = appendMethodNames(fixture().manager);
+    expect(inventory).toEqual(methods.map(({ name }) => name).sort());
     for (const method of methods) {
       const live = fixture();
       const before = readFileSync(live.file);
@@ -131,6 +150,28 @@ describe("session manager write guard", () => {
       method.call(retired.manager, retired.userId);
       expect(existsSync(retired.file), method.name).toBe(false);
     }
+  });
+
+  it("guards an inherited SDK append method discovered through an intermediate prototype", () => {
+    const { manager, userId, file } = fixture();
+    const inheritedPrototype: Record<string, unknown> = {};
+    Object.setPrototypeOf(inheritedPrototype, objectPrototype(manager));
+    Object.defineProperty(inheritedPrototype, "appendAuditInherited", {
+      value(this: SessionManager): string {
+        return this.appendSessionInfo(`inherited-${userId}`);
+      },
+      configurable: true,
+    });
+    Object.setPrototypeOf(manager, inheritedPrototype);
+
+    expect(appendMethodNames(manager)).toContain("appendAuditInherited");
+    const before = readFileSync(file);
+    guardSessionManagerWrites(manager, () => "retired", logger);
+    const appendInherited: unknown = Reflect.get(manager, "appendAuditInherited");
+    if (typeof appendInherited !== "function") throw new Error("Expected inherited append method");
+    appendInherited.call(manager);
+    expect(readFileSync(file)).toEqual(before);
+    expect(manager.getEntries()).toHaveLength(1);
   });
 
   it("guards every installed SDK append method during archive admission", () => {
