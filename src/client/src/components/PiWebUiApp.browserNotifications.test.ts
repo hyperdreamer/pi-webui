@@ -21,6 +21,55 @@ afterEach(() => {
 });
 
 describe("PiWebUiApp browser notifications", () => {
+  it("settings_receives_origin_scoped_controller_state", async () => {
+    const recording = createRecordingControllerFactory();
+    const app = createApp({ createBrowserNotificationController: recording.factory }).app;
+    if (!Reflect.set(app, "getBoundingClientRect", () => ({ width: 0 }))) throw new Error("Could not stub app layout measurement");
+    const local = machine("local", "Local");
+    const remote = machine("remote", "Remote");
+    if (!Reflect.set(app, "state", { ...initialAppState(), machines: [local, remote], selectedMachine: local })) {
+      throw new Error("Could not install app machine state");
+    }
+    if (!Reflect.set(app, "unreadConnected", true)) throw new Error("Could not connect unread state");
+    invokePrivateVoid(app, "connectBrowserNotifications");
+    const record = recording.controllers[0];
+    if (record === undefined) throw new Error("Browser notification controller was not recorded");
+    const originalController: unknown = Reflect.get(app, "browserNotifications");
+    const expectedSnapshot = record.controller.snapshot;
+
+    const settingsActions = () => {
+      if (!Reflect.set(app, "settingsSection", "notifications")) throw new Error("Could not open notification settings");
+      const rendered = app.render();
+      if (!isTemplateResult(rendered)) throw new Error("PiWebUiApp did not render a template");
+      expect(templateValueAfterMarker(rendered, ".browserNotificationState=")).toBe(expectedSnapshot);
+      const setEnabled: unknown = templateValueAfterMarker(rendered, ".onSetBrowserNotificationsEnabled=");
+      const sendTest: unknown = templateValueAfterMarker(rendered, ".onTestBrowserNotification=");
+      if (typeof setEnabled !== "function" || typeof sendTest !== "function") {
+        throw new Error("Browser notification settings actions were not bound");
+      }
+      return { setEnabled, sendTest };
+    };
+
+    const localActions = settingsActions();
+    await Reflect.apply(localActions.setEnabled, undefined, [true]);
+    await Reflect.apply(localActions.sendTest, undefined, []);
+    if (!Reflect.set(app, "settingsSection", undefined)) throw new Error("Could not close notification settings");
+    if (!Reflect.set(app, "state", { ...appState(app), selectedMachine: remote })) throw new Error("Could not select remote machine");
+    const remoteActions = settingsActions();
+    const remoteRender = app.render();
+    if (!isTemplateResult(remoteRender)) throw new Error("PiWebUiApp did not render a template");
+    expect(templateValueAfterMarker(remoteRender, ".browserNotificationState=")).toBe(expectedSnapshot);
+    await Reflect.apply(remoteActions.setEnabled, undefined, [false]);
+    await Reflect.apply(remoteActions.sendTest, undefined, []);
+
+    expect(Reflect.get(app, "browserNotifications")).toBe(originalController);
+    expect(record.events).toContainEqual(["enabled", true]);
+    expect(record.events).toContainEqual(["enabled", false]);
+    expect(record.events.filter((event) => event[0] === "test")).toHaveLength(2);
+    expect(record.events.some((event) => event[0] === "permission")).toBe(false);
+    invokePrivateVoid(app, "disconnectBrowserNotifications");
+  });
+
   it("app_forwards_selected_and_other_machine_socket_receipts", () => {
     const app = createApp().app;
     const order: string[] = [];
@@ -398,9 +447,9 @@ function createRecordingControllerFactory(): {
       acceptSnapshot: (epoch) => { events.push(["snapshot", epoch.machineId, epoch.catalogId, epoch.catalogRevision]); },
       setCapability: (machineId, capability) => { events.push(["capability", machineId, capability]); },
       retainMachines: (machineIds) => { events.push(["retain", [...machineIds]]); },
-      setEnabled: () => Promise.resolve(),
+      setEnabled: (enabled) => { events.push(["enabled", enabled]); return Promise.resolve(); },
       refreshAvailability: () => Promise.resolve(),
-      sendTestNotification: () => Promise.resolve("blocked" as const),
+      sendTestNotification: () => { events.push(["test"]); return Promise.resolve("constructed" as const); },
       dispose: () => { events.push(["dispose"]); },
     };
     options.push(controllerOptions);

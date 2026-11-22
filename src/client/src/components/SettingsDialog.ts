@@ -3,6 +3,7 @@ import { customElement, property, state } from "lit/decorators.js";
 import type { AppAction } from "../actions";
 import { configApi, modelTiersApi, piPackagesApi, pluginsApi, speechInputApi, utilityModelsApi, type HostSpeechStatus, type Machine, type MachineRuntime, type ModelTierLadder, type ModelTierSettingsResponse, type PiPackageMutationResponse, type PiPackageScope, type PiPackagesResponse, type PiWebUiConfigResponse, type PiWebUiConfigValues, type PiWebUiPluginsResponse, type SpeechInputSettingsResponse, type SpeechInputSettingsUpdate, type UtilityModelSettingsResponse, type UtilityModelSettingsUpdate } from "../api";
 import type { SettingsSection } from "../settingsRoute";
+import type { BrowserNotificationControllerSnapshot, BrowserNotificationTestResult } from "../browserNotifications/controller";
 import "./settings/SettingsGeneralPanel";
 import type { SpeechInputSettingsReadiness } from "./settings/SettingsGeneralPanel";
 import "./settings/SettingsSessiondPanel";
@@ -11,6 +12,7 @@ import "./settings/SettingsPluginsPanel";
 import "./settings/SettingsModelTiersPanel";
 import "./settings/SettingsShortcutsPanel";
 import "./settings/SettingsUtilityModelsPanel";
+import "./settings/SettingsNotificationsPanel";
 import { friendlyPiPackageErrorMessage, isPiPackageManagementUnsupported, piPackageManagementSupport, piPackageManagementSupportKey, piPackageMutationFollowUpMessage, piPackageTargetLabel, shouldRefreshGatewayPluginsAfterPiPackageMutation, type PiPackageManagementSupport, type PiPackageOperationState, type PiPackageTargetContext } from "./settings/piPackageSettings";
 import { loadGatewaySettingsData, loadPiPackagesData } from "./settings/settingsDataLoading";
 import { mergeSelectedMachineAccessConfig } from "./settings/settingsMachineAccessConfig";
@@ -38,6 +40,9 @@ export class SettingsDialog extends LitElement {
   @property({ attribute: false }) isSpeechInputSettingsRequestCurrent?: (requestSeq: number) => boolean;
   @property({ attribute: false }) onSpeechInputSettingsLoaded?: (response: SpeechInputSettingsResponse) => void;
   @property({ attribute: false }) onSpeechInputSettingsSaved?: (response: SpeechInputSettingsResponse) => void;
+  @property({ attribute: false }) browserNotificationState: BrowserNotificationControllerSnapshot | undefined;
+  @property({ attribute: false }) onSetBrowserNotificationsEnabled?: (enabled: boolean) => Promise<void>;
+  @property({ attribute: false }) onTestBrowserNotification?: () => Promise<BrowserNotificationTestResult>;
   @state() private configResponse: PiWebUiConfigResponse | undefined;
   @state() private accessConfigResponse: PiWebUiConfigResponse | undefined;
   @state() private sessiondConfigResponse: PiWebUiConfigResponse | undefined;
@@ -170,6 +175,7 @@ export class SettingsDialog extends LitElement {
           <div class="settings-body">
             <nav class="settings-nav" aria-label="Settings sections">
               ${this.renderNavButton("general", "General", "Gateway + selected machine")}
+              ${this.renderNavButton("notifications", "Notifications", "This browser")}
               ${this.renderNavButton("sessiond", "Session daemon", "Selected machine")}
               ${this.renderNavButton("packages", "Pi packages", "Selected machine")}
               ${this.renderNavButton("plugins", "PI WEBUI plugins", "Selected machine")}
@@ -190,6 +196,15 @@ export class SettingsDialog extends LitElement {
     // Keep the section -> panel routing in sync with the public
     // `activeSettingsPanelTag` seam below, which tests assert against instead of
     // scraping this template's markup.
+    if (this.section === "notifications") {
+      return html`
+        <settings-notifications-panel
+          .state=${this.browserNotificationState}
+          .onSetEnabled=${this.onSetBrowserNotificationsEnabled}
+          .onTest=${this.onTestBrowserNotification}
+        ></settings-notifications-panel>
+      `;
+    }
     if (this.section === "sessiond") {
       return html`
         <settings-sessiond-panel
@@ -1048,6 +1063,7 @@ function errorMessage(error: unknown): string {
 
 export type SettingsPanelTag =
   | "settings-general-panel"
+  | "settings-notifications-panel"
   | "settings-sessiond-panel"
   | "settings-packages-panel"
   | "settings-plugins-panel"
@@ -1079,5 +1095,7 @@ export function activeSettingsPanelTag(section: SettingsSection): SettingsPanelT
       return "settings-utility-models-panel";
     case "general":
       return "settings-general-panel";
+    case "notifications":
+      return "settings-notifications-panel";
   }
 }
