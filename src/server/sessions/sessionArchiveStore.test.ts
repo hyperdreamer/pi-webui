@@ -749,6 +749,20 @@ describe("durable archive and conservative restore", () => {
     await expect(actualFs.lstat(fixture.originalPath)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
+  it("includes the moved session path in a single archive index failure", async () => {
+    const fixture = await activeFixture();
+    const failure = failIndexRename(fixture);
+
+    await expect(fixture.store.archive(fixture.input)).rejects.toMatchObject({
+      name: "SessionArchiveIndexWriteError",
+      operation: "archive",
+      affectedSessionIds: [fixture.record.sessionId],
+      originalPath: fixture.originalPath,
+      cause: failure,
+    });
+    await expect(actualFs.readFile(fixture.originalPath)).resolves.toEqual(fixture.archiveBytes);
+  });
+
   it("preserves active files when index write sync or rename fails before publication", async () => {
     for (const fault of ["write", "sync", "close", "rename"] as const) {
       resetFileMocks();

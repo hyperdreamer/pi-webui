@@ -188,8 +188,16 @@ export class SessionArchiveStore {
         ...records.map((record) => record.cwd),
         ...previousCwds,
       ])];
+      const singleFileMovingOriginalPath = sessions.length === 1 && records[0] !== undefined
+        && filesToRemove.get(sessions[0]?.path ?? "")?.source !== undefined
+        ? records[0].originalPath
+        : undefined;
       try {
-        await this.write(data, { operation: "archive", affectedSessionIds: records.map((record) => record.sessionId) });
+        await this.write(data, {
+          operation: "archive",
+          affectedSessionIds: records.map((record) => record.sessionId),
+          ...(singleFileMovingOriginalPath === undefined ? {} : { originalPath: singleFileMovingOriginalPath }),
+        });
       } catch (error: unknown) {
         if (error instanceof SessionArchiveIndexWriteError &&
           (error.observedIndexState === "intended" || error.observedIndexState === "mixed")) {
