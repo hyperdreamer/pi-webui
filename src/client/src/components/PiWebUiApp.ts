@@ -47,7 +47,14 @@ import { machineSessionKey } from "../machineKeys";
 import { sessionCleanupRequestKey, sessionCleanupUnavailableMessage } from "../sessionCleanupUi";
 import { selectedNotificationView } from "../sessionNotifications";
 import { hasAuthoritativeSessionPersistence as runtimeHasAuthoritativeSessionPersistence } from "../sessionPersistence";
-import { SessionUnreadController } from "../sessionUnread";
+import { SessionUnreadController, type SessionUnreadCapabilityState } from "../sessionUnread";
+import { BrowserNotificationController, type BrowserNotificationApi, type BrowserNotificationControllerOptions, type BrowserNotificationControllerPort, type BrowserNotificationDocument, type BrowserNotificationPageEvents } from "../browserNotifications/controller";
+import { BrowserNotificationCandidates, type BrowserAlertSessionIdentity } from "../browserNotifications/completionCandidates";
+import { createBrowserNotificationClaimStore } from "../browserNotifications/claimStore";
+import { createBrowserNotificationPreferenceStore, type BrowserNotificationStorage } from "../browserNotifications/preferences";
+import { createBrowserNotificationViewerChannel, type BrowserNotificationBroadcastChannel, type BrowserNotificationClock } from "../browserNotifications/viewerQueryChannel";
+import { resolveAlertTarget, type BrowserAlertTargetCatalog } from "../browserNotifications/alertTarget";
+import type { BrowserNotificationNames } from "../browserNotifications/payload";
 import { initialSessionWarningVisibilityState, reconcileSessionWarningVisibility, toggleSessionWarnings } from "../sessionWarningVisibility";
 import { RealtimeSocket, type BrowserRealtimeEvent } from "../sessionSocket";
 import type { ActivityRailContext, LocalContributionId, PiWebUiPluginRegistration, PluginContributionIdentity, PluginId, PluginMachine, PluginPromptEditor, QualifiedActivityRailContribution, QualifiedContributionId, QualifiedThemeContribution, QualifiedThemePairContribution, QualifiedWorkspacePanelContribution, PluginRuntimeContext, TerminalCommandRunsInternalRuntime, WorkspaceFiles, WorkspaceHost, WorkspaceLabelContext, WorkspaceLabelItem, WorkspacePanelContext, WorkspacePanelTerminal, WorkspaceTasksPanelBridge } from "../plugins/types";
@@ -207,6 +214,7 @@ export interface PiWebUiAppDependencies {
   speechInputApi?: Pick<typeof speechInputApi, "settings">;
   createSpeechInputSettingsChannel?: (onRevision: (revision: string) => void) => SpeechInputSettingsChannelLike;
   createWorkspaceTasksController?: (dependencies: WorkspaceTasksControllerDependencies) => WorkspaceTasksControllerLike;
+  createBrowserNotificationController?: (options: BrowserNotificationControllerOptions) => BrowserNotificationControllerPort;
 }
 
 interface ProjectWorkTarget {
@@ -223,11 +231,17 @@ export class PiWebUiApp extends LitElement {
   @query("#navigation-panel") private navigationPanelFrame?: HTMLElement;
   @query("#workspace-panel") private workspacePanelFrame?: HTMLElement;
 
+  private readonly createBrowserNotificationController: (options: BrowserNotificationControllerOptions) => BrowserNotificationControllerPort;
+  private browserNotifications: BrowserNotificationControllerPort | undefined;
+  private browserNotificationSnapshotAcceptedUnsubscribe: (() => void) | undefined;
+
   constructor(dependencies: PiWebUiAppDependencies = {}) {
     super();
     this.speechInputSettingsApi = dependencies.speechInputApi ?? speechInputApi;
     this.createSpeechInputSettingsChannel = dependencies.createSpeechInputSettingsChannel
       ?? ((onRevision) => new SpeechInputSettingsChannel(onRevision));
+    this.createBrowserNotificationController = dependencies.createBrowserNotificationController
+      ?? ((options) => new BrowserNotificationController(options));
     this.workspaceTasks = (dependencies.createWorkspaceTasksController
       ?? ((controllerDependencies) => new WorkspaceTasksController(controllerDependencies)))({
       selectedScope: () => workspaceTasksSelectionFromState(this.state),
@@ -432,6 +446,7 @@ export class PiWebUiApp extends LitElement {
   private refreshingWorkspaceDeletionRuns = false;
   private readonly handledWorkspaceDeletionRunIds = new Set<string>();
   private readonly terminalCommandRunRuntimes = new Map<string, TerminalCommandRunsInternalRuntime>();
+  private browserNotificationRouteDeferral: { navigationSeq: number; routeRestoreSeq: number } | undefined;
   private machineNavigationRestoreSeq = 0;
   private navigationSelectionSeq = 0;
   private routeRestoreSeq = 0;
@@ -664,7 +679,7 @@ export class PiWebUiApp extends LitElement {
     this.windowTitleCleanup = undefined;
   }
 
-  private isSessionSeen(machineId: string, session: SessionInfo): boolean {
+  private isSessionSeen(machineId: string, session: Pick<SessionInfo, "id" | "cwd">): boolean {
     if (!this.unreadConnected) return false;
     const identity = unreadChatIdentity(machineId, session);
     if (selectedChatIdentity(this.state) !== identity
@@ -742,6 +757,7 @@ export class PiWebUiApp extends LitElement {
     void this.hostSpeech.refreshStatus();
     this.synchronizeProjectCatalogPolling();
     this.unreadConnected = true;
+    this.connectBrowserNotifications();
     window.addEventListener("popstate", this.onPopState);
     window.addEventListener("pageshow", this.onPageShow);
     window.addEventListener("resize", this.onTerminalModalViewportResize);
@@ -769,6 +785,7 @@ export class PiWebUiApp extends LitElement {
     this.committedChatIdentity = undefined;
     this.readyChatIdentity = undefined;
     this.unreadRuntimeRefreshes.clear();
+    this.disconnectBrowserNotifications();
     this.sessionUnread.retainMachines(new Set<string>());
     window.removeEventListener("popstate", this.onPopState);
     window.removeEventListener("pageshow", this.onPageShow);
@@ -800,7 +817,119 @@ export class PiWebUiApp extends LitElement {
     super.disconnectedCallback();
   }
 
-  private setState(patch: Partial<AppState>) {
+  private connectBrowserNotifications(): void {
+    if (this.browserNotifications !== undefined) return;
+    let controller: BrowserNotificationControllerPort;
+    try {
+      controller = this.createBrowserNotificationController(this.browserNotificationControllerOptions());
+    } catch (error) {
+      console.warn("Failed to create browser notification controller", error);
+      return;
+    }
+    this.browserNotifications = controller;
+    this.browserNotificationSnapshotAcceptedUnsubscribe = this.sessionUnread.onSnapshotAccepted((snapshot) => {
+      if (!this.unreadConnected || this.browserNotifications !== controller) return;
+      try {
+        controller.acceptSnapshot(snapshot);
+      } catch (error) {
+        console.warn("Failed to accept browser notification unread snapshot", error);
+      }
+    });
+    try {
+      controller.connect();
+    } catch (error) {
+      console.warn("Failed to connect browser notification controller", error);
+      const unsubscribe = this.browserNotificationSnapshotAcceptedUnsubscribe;
+      this.browserNotificationSnapshotAcceptedUnsubscribe = undefined;
+      unsubscribe();
+      this.browserNotifications = undefined;
+      try { controller.dispose(); } catch { /* A failed browser boundary is already disconnected. */ }
+      return;
+    }
+    this.syncSessionUnreadMachines();
+  }
+
+  private disconnectBrowserNotifications(): void {
+    const controller = this.browserNotifications;
+    this.browserNotifications = undefined;
+    this.browserNotificationSnapshotAcceptedUnsubscribe?.();
+    this.browserNotificationSnapshotAcceptedUnsubscribe = undefined;
+    this.browserNotificationRouteDeferral = undefined;
+    if (controller === undefined) return;
+    try { controller.retainMachines(new Set<string>()); } catch (error) {
+      console.warn("Failed to clear browser notification machines", error);
+    }
+    try { controller.dispose(); } catch (error) {
+      console.warn("Failed to dispose browser notification controller", error);
+    }
+  }
+
+  private browserNotificationControllerOptions(): BrowserNotificationControllerOptions {
+    const documentRef = browserNotificationDocument();
+    const pageEvents = browserNotificationPageEvents();
+    const clock = browserNotificationClock();
+    return {
+      preferences: createBrowserNotificationPreferenceStore(browserNotificationStorage()),
+      candidates: new BrowserNotificationCandidates(),
+      claims: createBrowserNotificationClaimStore({
+        indexedDB: browserNotificationIndexedDb(),
+        now: () => clock.now(),
+      }),
+      createViewerChannel: (isViewing, onPreferenceChanged) => createBrowserNotificationViewerChannel({
+        origin: browserNotificationOrigin(),
+        createBroadcastChannel: browserNotificationBroadcastChannel,
+        clock,
+        createQueryId: browserNotificationQueryId,
+        isViewing,
+        onPreferenceChanged,
+      }),
+      notification: browserNotificationApi(),
+      isSecureContext: () => browserNotificationSecureContext(),
+      document: documentRef,
+      pageEvents,
+      clock,
+      isActiveChat: (identity) => this.isSessionSeen(identity.machineId, {
+        id: identity.sessionId,
+        cwd: identity.workspacePath,
+      }),
+      resolveNames: (identity) => this.browserNotificationNames(identity),
+      focusWindow: () => {
+        try { window.focus(); } catch { /* Focusing is best effort at the browser boundary. */ }
+      },
+      navigate: (identity) => this.activateBrowserNotificationTarget(identity),
+      onChange: () => { this.requestUpdate(); },
+    };
+  }
+
+  private browserNotificationNames(identity: BrowserAlertSessionIdentity): BrowserNotificationNames {
+    const session = [...this.state.sessions, ...this.state.projectSessions].find((candidate) => (
+      candidate.id === identity.sessionId && candidate.cwd === identity.workspacePath
+    ));
+    const workspace = [
+      ...this.state.workspaces,
+      ...Object.values(this.state.workspacesByProjectId).flat(),
+    ].find((candidate) => candidate.path === identity.workspacePath);
+    const project = workspace === undefined
+      ? undefined
+      : this.state.projects.find((candidate) => candidate.id === workspace.projectId);
+    return {
+      sessionName: session?.name,
+      projectName: project?.name,
+    };
+  }
+
+  private forwardBrowserNotificationSocketEvent(machineId: string, event: BrowserRealtimeEvent): void {
+    if (event.type !== "sessions.unread") return;
+    const controller = this.browserNotifications;
+    if (controller === undefined) return;
+    try {
+      controller.receiveSocketEvent(machineId, event);
+    } catch (error) {
+      console.warn("Failed to forward browser notification socket event", error);
+    }
+  }
+
+  private setState(patch: Partial<AppState>): void {
     if (!patchChangesState(this.state, patch)) return;
     const previous = this.state;
     const next = { ...previous, ...patch };
@@ -1288,7 +1417,12 @@ export class PiWebUiApp extends LitElement {
     return this.appShell.defaultRouteView();
   }
 
-  private updateUrl(options?: { replace?: boolean | undefined }) {
+  private updateUrl(options?: { replace?: boolean }): void {
+    const deferral = this.browserNotificationRouteDeferral;
+    if (deferral !== undefined) {
+      if (deferral.navigationSeq === this.navigationSelectionSeq && deferral.routeRestoreSeq === this.routeRestoreSeq) return;
+      this.browserNotificationRouteDeferral = undefined;
+    }
     this.rememberCurrentMachineNavigation();
     writeRoute({
       machineId: this.state.selectedMachine?.id,
@@ -1299,6 +1433,198 @@ export class PiWebUiApp extends LitElement {
       view: this.state.mainView === "navigation" ? undefined : this.state.mainView,
     }, options);
     this.syncWorkspaceRouteSurfaceToUrl();
+  }
+
+  private async activateBrowserNotificationTarget(identity: BrowserAlertSessionIdentity): Promise<void> {
+    this.cancelPendingNavigationSelection();
+    const navigationSeq = this.navigationSelectionSeq;
+    const routeRestoreSeq = this.routeRestoreSeq;
+    const owner = { navigationSeq, routeRestoreSeq };
+    this.browserNotificationRouteDeferral = owner;
+    this.routeRestoreDepth += 1;
+    const isCurrent = (): boolean => this.browserNotificationRouteDeferral === owner
+      && this.navigationSelectionSeq === navigationSeq
+      && this.routeRestoreSeq === routeRestoreSeq;
+    const catalog: BrowserAlertTargetCatalog = {
+      prepareMachine: async (machineId) => {
+        if (!isCurrent()) return false;
+        const machine = this.state.machines.find((candidate) => candidate.id === machineId);
+        if (machine === undefined) return false;
+        await this.machines.selectMachine(machine, { updateUrl: false });
+        if (!isCurrent()) return false;
+        const runtime = await this.machines.refreshMachineRuntime(machineId);
+        if (!isCurrent() || runtime?.machineId !== machineId || !runtime.ok) return false;
+        if (!isCurrent() || selectedMachineId(this.state) !== machineId || !this.state.machines.some((candidate) => candidate.id === machineId)) return false;
+        const loaded = await this.projects.loadProjects();
+        if (!isCurrent() || !loaded) return false;
+        return isCurrent()
+          && selectedMachineId(this.state) === machineId
+          && this.state.machines.some((candidate) => candidate.id === machineId);
+      },
+      projects: (machineId) => {
+        if (!isCurrent() || selectedMachineId(this.state) !== machineId) return [];
+        return [...this.state.projects];
+      },
+      workspaces: (machineId, projectId) => {
+        if (!isCurrent() || selectedMachineId(this.state) !== machineId) return undefined;
+        if (Object.hasOwn(this.state.workspacesByProjectId, projectId)) return this.state.workspacesByProjectId[projectId] ?? [];
+        if (this.state.selectedProject?.id === projectId) return this.state.workspaces;
+        return undefined;
+      },
+      loadWorkspaces: async (machineId, projectId) => {
+        const workspaces = await workspacesApi.workspaces(projectId, machineId);
+        if (!isCurrent() || selectedMachineId(this.state) !== machineId) return [];
+        return workspaces;
+      },
+      loadSessions: async (machineId, workspacePath) => {
+        const sessions = await sessionsApi.sessions(workspacePath, machineId);
+        if (!isCurrent() || selectedMachineId(this.state) !== machineId) return [];
+        return sessions;
+      },
+    };
+
+    try {
+      const target = await resolveAlertTarget(identity, catalog);
+      if (!isCurrent()) return;
+      if (!target.ok) {
+        this.reportBrowserNotificationTargetFailure(target.reason);
+        return;
+      }
+
+      this.dismissBrowserNotificationOverlays();
+      if (!isCurrent()) return;
+      this.setState({ mainView: "chat" });
+      this.git.updatePolling();
+
+      const machine = this.state.machines.find((candidate) => candidate.id === target.machineId);
+      if (machine === undefined) {
+        this.reportBrowserNotificationTargetFailure("machine-unavailable");
+        return;
+      }
+      if (selectedMachineId(this.state) !== target.machineId) {
+        await this.machines.selectMachine(machine, { updateUrl: false });
+        if (!isCurrent()) return;
+        const runtime = await this.machines.refreshMachineRuntime(target.machineId);
+        if (!isCurrent() || runtime?.machineId !== target.machineId || !runtime.ok) {
+          this.reportBrowserNotificationTargetFailure("machine-unavailable");
+          return;
+        }
+      }
+      if (!isCurrent() || selectedMachineId(this.state) !== target.machineId || !this.state.machines.some((candidate) => candidate.id === target.machineId)) {
+        this.reportBrowserNotificationTargetFailure("machine-unavailable");
+        return;
+      }
+
+      const project = this.state.projects.find((candidate) => candidate.id === target.projectId);
+      if (project === undefined) {
+        this.reportBrowserNotificationTargetFailure("workspace-missing");
+        return;
+      }
+      await this.workspaces.selectProject(project, {
+        workspaceId: target.workspaceId,
+        sessionId: target.sessionId,
+        updateUrl: false,
+      });
+      if (!isCurrent()) return;
+
+      const selectedWorkspace = this.state.selectedWorkspace;
+      const selectedSession = this.state.selectedSession;
+      if (selectedWorkspace?.id !== target.workspaceId || selectedSession?.id !== target.sessionId) {
+        const workspace = this.state.workspaces.find((candidate) => (
+          candidate.id === target.workspaceId
+            && candidate.projectId === target.projectId
+            && candidate.path === identity.workspacePath
+        ));
+        if (workspace === undefined) {
+          this.reportBrowserNotificationTargetFailure("workspace-missing");
+          return;
+        }
+        await this.workspaces.selectWorkspace(workspace, {
+          sessionId: target.sessionId,
+          updateUrl: false,
+        });
+        if (!isCurrent()) return;
+      }
+
+      this.setState({ mainView: "chat" });
+      this.git.updatePolling();
+      if (!isCurrent()) return;
+      const finalWorkspace = this.state.selectedWorkspace;
+      const finalSession = this.state.selectedSession;
+      if (selectedMachineId(this.state) !== target.machineId
+        || this.state.selectedProject?.id !== target.projectId
+        || finalWorkspace?.id !== target.workspaceId
+        || finalWorkspace.path !== identity.workspacePath
+        || finalSession?.id !== target.sessionId
+        || finalSession.cwd !== identity.workspacePath
+        || this.state.mainView !== "chat") {
+        this.reportBrowserNotificationTargetFailure(
+          finalSession?.id === target.sessionId ? "workspace-missing" : "session-missing",
+        );
+        return;
+      }
+      if (!isCurrent()) return;
+      this.rememberCurrentMachineNavigation();
+      this.replaceRouteAndClearWorkspaceQuery({
+        machineId: target.machineId,
+        projectId: target.projectId,
+        workspaceId: target.workspaceId,
+        sessionId: target.sessionId,
+        tool: undefined,
+        view: "chat",
+      });
+    } catch (error) {
+      if (!isCurrent()) return;
+      console.warn("Failed to activate browser notification target", error);
+      this.setState({ error: "Could not open the session for this browser notification." });
+    } finally {
+      this.routeRestoreDepth = Math.max(0, this.routeRestoreDepth - 1);
+      if (this.browserNotificationRouteDeferral === owner) this.browserNotificationRouteDeferral = undefined;
+    }
+  }
+
+  private reportBrowserNotificationTargetFailure(reason: "machine-unavailable" | "workspace-missing" | "session-missing"): void {
+    const message = reason === "machine-unavailable"
+      ? "The machine for this browser notification is unavailable."
+      : reason === "workspace-missing"
+        ? "The workspace for this browser notification is no longer available."
+        : "The session for this browser notification is no longer available.";
+    this.setState({ error: message });
+  }
+
+  private dismissBrowserNotificationOverlays(): void {
+    this.settingsSection = undefined;
+    writeSettingsSection(undefined, { replace: true });
+    this.closeCompactActivityRail();
+    const activeActivityRailId = this.activeActivityRailId;
+    if (activeActivityRailId !== undefined) this.closeActivityRailItem(activeActivityRailId, this.activeActivityRailGeneration);
+    this.closeSessionCleanupDialog();
+    this.historyWindow = undefined;
+    this.modelsConfigDialogOpen = false;
+    this.skillsConfigDialogOpen = false;
+    this.pluginsConfigDialogOpen = false;
+    this.systemPromptDialogOpen = false;
+    this.setState({
+      actionPaletteOpen: false,
+      projectDialogOpen: false,
+      modelDialog: undefined,
+      thinkingDialog: undefined,
+      themeDialog: undefined,
+    });
+    this.closeProjectBrowser();
+    this.closeProjectStatistics();
+    this.closeSessionBrowser();
+    this.closeMachineDialog();
+    this.sessions.cancelCommand();
+    this.sessions.closeTreeDialog();
+    this.auth.closeDialog();
+    this.handleCloseGitUpdateManagerPanel();
+    this.handleCloseTerminalModal();
+    const entry = this.recentProjectDialogEntry;
+    const machineId = this.recentProjectDialogMachineId;
+    if (entry !== undefined && machineId !== undefined) {
+      this.closeRecentProjectDialog(machineId, entry, this.recentProjectDialogGeneration);
+    }
   }
 
   private rememberCurrentMachineNavigation(): void {
@@ -1544,20 +1870,31 @@ export class PiWebUiApp extends LitElement {
 
   private syncSessionUnreadMachines(): void {
     if (!this.unreadConnected) {
-      this.sessionUnread.retainMachines(new Set<string>());
+      const empty = new Set<string>();
+      this.sessionUnread.retainMachines(empty);
+      try { this.browserNotifications?.retainMachines(empty); } catch (error) {
+        console.warn("Failed to retain browser notification machines", error);
+      }
       return;
     }
     const machineIds = new Set(this.state.machines.map((machine) => machine.id));
     this.sessionUnread.retainMachines(machineIds);
+    try { this.browserNotifications?.retainMachines(machineIds); } catch (error) {
+      console.warn("Failed to retain browser notification machines", error);
+    }
     for (const machineId of machineIds) {
       const runtime = this.state.machineRuntimes[machineId];
       if (runtime === undefined) continue;
-      const capability = this.unreadRuntimeRefreshes.has(machineId) || !runtime.ok
+      const capability: SessionUnreadCapabilityState = this.unreadRuntimeRefreshes.has(machineId) || !runtime.ok
         ? "unknown"
         : supportsPiWebUiCapability(runtime, PI_WEBUI_CAPABILITIES.sessionsUnread)
           ? "supported"
           : "unsupported";
-      if (this.sessionUnread.setCapability(machineId, capability)) void this.sessionUnread.refresh(machineId);
+      const changed = this.sessionUnread.setCapability(machineId, capability);
+      try { this.browserNotifications?.setCapability(machineId, capability); } catch (error) {
+        console.warn("Failed to mirror browser notification capability", error);
+      }
+      if (changed) void this.sessionUnread.refresh(machineId);
     }
   }
 
@@ -1572,6 +1909,9 @@ export class PiWebUiApp extends LitElement {
     const existing = this.unreadRuntimeRefreshes.get(machineId);
     if (existing !== undefined) return existing;
     this.sessionUnread.setCapability(machineId, "unknown");
+    try { this.browserNotifications?.setCapability(machineId, "unknown"); } catch (error) {
+      console.warn("Failed to mirror browser notification capability", error);
+    }
     let refreshed = false;
     const refresh = Promise.resolve().then(async () => {
       refreshed = await this.machines.refreshMachineRuntime(machineId) !== undefined;
@@ -1582,7 +1922,12 @@ export class PiWebUiApp extends LitElement {
       this.unreadRuntimeRefreshes.delete(machineId);
       if (!this.unreadConnected) return;
       if (refreshed) this.syncSessionUnreadMachines();
-      else this.sessionUnread.setCapability(machineId, "unknown");
+      else {
+        this.sessionUnread.setCapability(machineId, "unknown");
+        try { this.browserNotifications?.setCapability(machineId, "unknown"); } catch (error) {
+          console.warn("Failed to mirror browser notification capability", error);
+        }
+      }
     };
     void refresh.then(finishRefresh, finishRefresh);
     return refresh;
@@ -1641,15 +1986,19 @@ export class PiWebUiApp extends LitElement {
   }
 
   private handleMachineActivityEvent(machineId: string, event: BrowserRealtimeEvent): void {
-    if (event.type === "sessions.unread") this.sessionUnread.applyEvent(machineId, event);
-    else if (event.type === "workspace.activity") this.activity.applyWorkspaceActivity(event.activity, machineId);
+    if (event.type === "sessions.unread") {
+      this.forwardBrowserNotificationSocketEvent(machineId, event);
+      this.sessionUnread.applyEvent(machineId, event);
+    } else if (event.type === "workspace.activity") this.activity.applyWorkspaceActivity(event.activity, machineId);
   }
 
   private handleRealtimeEvent(machineId: string, event: BrowserRealtimeEvent): void {
     if (selectedMachineId(this.state) !== machineId) return;
     if (event.type === "sessions.changed") void this.workspaces.refreshSessionLists([event.cwd], machineId, "background");
-    else if (event.type === "sessions.unread") this.sessionUnread.applyEvent(machineId, event);
-    else if (event.type === "workspace.activity") this.activity.applyWorkspaceActivity(event.activity);
+    else if (event.type === "sessions.unread") {
+      this.forwardBrowserNotificationSocketEvent(machineId, event);
+      this.sessionUnread.applyEvent(machineId, event);
+    } else if (event.type === "workspace.activity") this.activity.applyWorkspaceActivity(event.activity);
     else if (isTerminalEvent(event)) {
       this.applyTerminalEvent(event);
       if (event.type === "terminal.exited") void this.refreshWorkspaceDeletionRuns();
@@ -5140,6 +5489,117 @@ export class PiWebUiApp extends LitElement {
   }
 
   static override styles = appStyles;
+}
+
+function browserNotificationStorage(): BrowserNotificationStorage | undefined {
+  try {
+    if (typeof window === "undefined") return undefined;
+    return window.localStorage;
+  } catch {
+    return undefined;
+  }
+}
+
+function browserNotificationApi(): BrowserNotificationApi | undefined {
+  try {
+    if (typeof Notification === "undefined") return undefined;
+    const notification = Notification;
+    return {
+      permission: () => notification.permission,
+      requestPermission: () => notification.requestPermission(),
+      create: (title, options) => new notification(title, options),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function browserNotificationDocument(): BrowserNotificationDocument {
+  try {
+    if (typeof document !== "undefined") return document;
+  } catch {
+    // Fall through to the inert document boundary.
+  }
+  return {
+    visibilityState: "hidden",
+    hasFocus: () => false,
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  };
+}
+
+function browserNotificationPageEvents(): BrowserNotificationPageEvents {
+  try {
+    if (typeof window !== "undefined") return window;
+  } catch {
+    // Fall through to the inert page boundary.
+  }
+  return {
+    addEventListener: () => undefined,
+    removeEventListener: () => undefined,
+  };
+}
+
+function browserNotificationClock(): BrowserNotificationClock {
+  try {
+    if (typeof window !== "undefined") {
+      return {
+        now: () => Date.now(),
+        setTimeout: (callback, delayMs) => window.setTimeout(callback, delayMs),
+        clearTimeout: (handle) => { window.clearTimeout(handle); },
+      };
+    }
+  } catch {
+    // Use the global timer boundary below when the window is unavailable.
+  }
+  return {
+    now: () => Date.now(),
+    setTimeout: (callback, delayMs) => Number(globalThis.setTimeout(callback, delayMs)),
+    clearTimeout: (handle) => { globalThis.clearTimeout(handle); },
+  };
+}
+
+function browserNotificationOrigin(): string {
+  try {
+    return typeof window === "undefined" ? "" : window.location.origin;
+  } catch {
+    return "";
+  }
+}
+
+function browserNotificationBroadcastChannel(name: string): BrowserNotificationBroadcastChannel | undefined {
+  try {
+    if (typeof BroadcastChannel === "undefined") return undefined;
+    return new BroadcastChannel(name);
+  } catch {
+    return undefined;
+  }
+}
+
+function browserNotificationQueryId(): string {
+  try {
+    if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") return crypto.randomUUID();
+  } catch {
+    // Use the local fallback when the browser crypto boundary is unavailable.
+  }
+  return `${String(Date.now())}-${String(Math.random())}`;
+}
+
+function browserNotificationSecureContext(): boolean {
+  try {
+    return typeof window !== "undefined" && window.isSecureContext;
+  } catch {
+    return false;
+  }
+}
+
+function browserNotificationIndexedDb(): Pick<IDBFactory, "open"> | undefined {
+  try {
+    if (typeof indexedDB === "undefined") return undefined;
+    return indexedDB;
+  } catch {
+    return undefined;
+  }
 }
 
 function createPluginRegistry(): PluginRegistry {
