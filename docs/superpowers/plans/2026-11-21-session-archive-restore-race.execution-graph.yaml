@@ -16,9 +16,9 @@ tasks:
     plan_task: 1
     implementer_tier: advanced
     depends_on: []
-    ownership: ["src/server/sessions/sessionWriteLifecycle.ts", "src/server/sessions/piSessionService.ts", "src/server/sessions/sessionWriteLifecycle.test.ts"]
+    ownership: ["src/server/sessions/sessionManagerWriteGuard.ts", "src/server/sessions/piSessionService.ts", "src/server/sessions/sessionManagerWriteGuard.test.ts"]
     resources: []
-    validation: ["npx", "vitest", "run", "--config", "vitest.config.ts", "src/server/sessions/sessionWriteLifecycle.test.ts"]
+    validation: ["npx", "vitest", "run", "--config", "vitest.config.ts", "src/server/sessions/sessionManagerWriteGuard.test.ts"]
   - id: T-002
     title: "Add descriptor-bound snapshots and exclusive file publication"
     lane: core
@@ -26,9 +26,9 @@ tasks:
     plan_task: 2
     implementer_tier: advanced
     depends_on: [T-001]
-    ownership: ["src/server/sessions/sessionFileTransaction.ts", "src/server/sessions/sessionFileTransaction.test.ts"]
+    ownership: ["src/server/sessions/sessionArchiveFiles.ts", "src/server/sessions/sessionArchiveFiles.test.ts"]
     resources: []
-    validation: ["npx", "vitest", "run", "--config", "vitest.config.ts", "src/server/sessions/sessionFileTransaction.test.ts"]
+    validation: ["npx", "vitest", "run", "--config", "vitest.config.ts", "src/server/sessions/sessionArchiveFiles.test.ts"]
   - id: T-003
     title: "Inspect and quarantine historical metadata orphans"
     lane: core
@@ -66,9 +66,9 @@ tasks:
     plan_task: 6
     implementer_tier: capable
     depends_on: [T-005]
-    ownership: ["src/server/sessions/piSessionService.ts", "src/server/sessions/piSessionService.lifecycleWrites.test.ts"]
+    ownership: ["src/server/sessions/piSessionService.ts", "src/server/sessions/piSessionService.archiveRestoreRace.test.ts"]
     resources: []
-    validation: ["npx", "vitest", "run", "--config", "vitest.config.ts", "src/server/sessions/piSessionService.lifecycleWrites.test.ts"]
+    validation: ["npx", "vitest", "run", "--config", "vitest.config.ts", "src/server/sessions/piSessionService.archiveRestoreRace.test.ts"]
   - id: T-007
     title: "Serialize archive admission, pending opens and recovery sweeps"
     lane: core
@@ -76,9 +76,9 @@ tasks:
     plan_task: 7
     implementer_tier: capable
     depends_on: [T-006]
-    ownership: ["src/server/sessions/piSessionService.ts", "src/server/sessions/piSessionService.archiveAdmission.test.ts"]
+    ownership: ["src/server/sessions/piSessionService.ts", "src/server/sessions/piSessionService.archiveRestoreRace.test.ts"]
     resources: []
-    validation: ["npx", "vitest", "run", "--config", "vitest.config.ts", "src/server/sessions/piSessionService.archiveAdmission.test.ts"]
+    validation: ["npx", "vitest", "run", "--config", "vitest.config.ts", "src/server/sessions/piSessionService.archiveRestoreRace.test.ts"]
   - id: T-008
     title: "Reclaim orphans before runtime startup and verify listing"
     lane: core

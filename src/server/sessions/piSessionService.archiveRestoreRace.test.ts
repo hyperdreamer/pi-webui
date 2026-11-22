@@ -1192,6 +1192,29 @@ describe("PiSessionService archive and restore lifecycle races", () => {
     await expectArchivedTranscriptRestorable(fixture, service, ref.id, fixture.sessionFile, bytes);
   });
 
+  it("preserves a live session after a transient archive-index lookup failure", async () => {
+    const fixture = await makeFixture();
+    const { service } = makeRealSdkService(fixture);
+    const ref = { id: fixture.manager.getSessionId(), cwd: fixture.cwd };
+    await service.status(ref);
+
+    const failure = Object.assign(new Error("archive index temporarily unavailable"), { code: "EIO" });
+    const lookup = vi.spyOn(fixture.archiveStore, "get");
+    lookup.mockResolvedValueOnce(undefined).mockRejectedValueOnce(failure);
+    await expect(service.runCommand(ref, "/name while archive index is unavailable"))
+      .rejects.toBe(failure);
+    expect(service.activeCount()).toBe(1);
+    lookup.mockRestore();
+
+    await expect(service.runCommand(ref, "/name after archive index recovery"))
+      .resolves.toMatchObject({ type: "done" });
+    expect(SessionManager.open(fixture.sessionFile).getEntries()).toContainEqual(
+      expect.objectContaining({
+        type: "session_info",
+        name: "after archive index recovery",
+      })
+    );
+  });
   it("rejects a stale writable lookup after archive marker release", async () => {
     const fixture = await makeFixture();
     const { service } = makeRealSdkService(fixture);

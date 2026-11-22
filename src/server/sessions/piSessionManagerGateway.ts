@@ -1,4 +1,4 @@
-import { createReadStream, type Dirent } from "node:fs";
+import { createReadStream, readFileSync, type Dirent } from "node:fs";
 import { link, readdir, stat, unlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
@@ -103,6 +103,23 @@ class SettingsAwarePiSessionManagerGateway implements PiSessionManagerGateway {
 
   open(path: string): PiSessionManager {
     return SessionManager.open(path, dirname(path));
+  }
+
+  openReadOnly(path: string, cwd?: string): PiSessionManager {
+    const entries = parseSessionEntries(readFileSync(path, "utf8"));
+    const header = entries.find(
+      (entry): entry is SessionHeader =>
+        isRecord(entry) && entry.type === "session"
+    );
+    const manager = SessionManager.inMemory(
+      cwd ?? (typeof header?.cwd === "string" ? header.cwd : dirname(path)),
+      undefined,
+      entries
+    );
+    Reflect.set(manager, "sessionFile", path);
+    Reflect.set(manager, "sessionDir", dirname(path));
+    Reflect.set(manager, "persist", false);
+    return manager;
   }
 
   async commitInitialEntries(manager: PiSessionManager): Promise<void> {

@@ -577,6 +577,8 @@ export interface PiSessionManagerGateway {
    */
   listAll?(): Promise<PiSessionListEntry[]>;
   open(path: string): PiSessionManager;
+  /** Open a transcript from raw bytes without SDK migration or persistence side effects. */
+  openReadOnly?(path: string, cwd?: string): PiSessionManager;
   /** Materialize a new manager's header and initial entries before any assistant turn. */
   commitInitialEntries?(manager: PiSessionManager): Promise<void>;
   /** Remove a file owned by `commitInitialEntries` when unpublished creation aborts. */
@@ -777,8 +779,6 @@ interface CreateSessionRuntimeOptions
 type NotificationClosePolicy =
   | { kind: "clear"; reason: SessionNotificationClearReason }
   | { kind: "defer" };
-
-type SessionRetirementCause = "close" | "archive" | "disposal";
 
 const CLEAR_RUNTIME_NOTIFICATIONS: NotificationClosePolicy = {
   kind: "clear",
@@ -1249,10 +1249,6 @@ interface ModelPolicyRuntimeBlock {
 export class PiSessionService implements SessionRouteService {
   private readonly active = new Map<string, ActiveSession<PiSessionRuntime>>();
   private readonly retiredSessions = new WeakSet<PiAgentSession>();
-  private readonly sessionRetirementCauses = new WeakMap<
-    PiAgentSession,
-    SessionRetirementCause
-  >();
   private readonly archivingSessionIds = new Map<string, number>();
   private readonly closingSessionIds = new Map<string, number>();
   private readonly registeredSessionsById = new Map<string, Set<PiAgentSession>>();
@@ -1467,12 +1463,7 @@ export class PiSessionService implements SessionRouteService {
           this.closingSessionIds.has(session.sessionId) ||
           this.archivingSessionIds.has(session.sessionId)
         ) {
-          const cause = this.archivingSessionIds.has(session.sessionId)
-            ? "archive"
-            : this.closingSessionIds.has(session.sessionId)
-              ? "close"
-              : "disposal";
-          this.retireSession(session, cause);
+          this.retireSession(session);
         }
       },
     };
@@ -1680,14 +1671,8 @@ export class PiSessionService implements SessionRouteService {
     decrementMapCount(this.closingSessionIds, sessionId);
   }
 
-  private retireSession(
-    session: PiAgentSession,
-    cause: SessionRetirementCause = "close"
-  ): void {
+  private retireSession(session: PiAgentSession): void {
     this.retiredSessions.add(session);
-    const previousCause = this.sessionRetirementCauses.get(session);
-    if (cause !== "disposal" || previousCause === undefined)
-      this.sessionRetirementCauses.set(session, cause);
     const registered = this.registeredSessionsById.get(session.sessionId);
     registered?.delete(session);
     if (registered?.size === 0) this.registeredSessionsById.delete(session.sessionId);
@@ -1752,12 +1737,7 @@ export class PiSessionService implements SessionRouteService {
   ): Promise<ActiveSession<PiSessionRuntime>> {
     await this.assertWritable(ref);
     const active = await this.getActive(ref);
-    try {
-      await this.assertWritable(ref);
-    } catch (error: unknown) {
-      this.retireSession(active.runtime.session, "archive");
-      throw error;
-    }
+    await this.assertWritable(ref);
     return active;
   }
 
@@ -2068,13 +2048,13 @@ export class PiSessionService implements SessionRouteService {
     this.clearCompactionDrainTimers();
     const pendingOpens = this.pendingSessionOpenPromises();
     for (const sessions of this.registeredSessionsById.values())
-      for (const session of sessions) this.retireSession(session, "disposal");
+      for (const session of sessions) this.retireSession(session);
     for (const active of new Set(this.active.values()))
-      this.retireSession(active.runtime.session, "disposal");
+      this.retireSession(active.runtime.session);
     if (pendingOpens.length > 0) await Promise.allSettled(pendingOpens);
     const activeSessions = Array.from(new Set(this.active.values()));
     for (const active of activeSessions)
-      this.retireSession(active.runtime.session, "disposal");
+      this.retireSession(active.runtime.session);
     for (const active of activeSessions)
       this.forgetUnreadActivity(active.runtime.session);
     this.active.clear();
@@ -4779,19 +4759,17 @@ export class PiSessionService implements SessionRouteService {
     notificationPolicy: NotificationClosePolicy = CLEAR_RUNTIME_NOTIFICATIONS
   ): Promise<void> {
     this.beginClosing(sessionId);
-    const retirementCause: SessionRetirementCause =
-      this.archivingSessionIds.has(sessionId) ? "archive" : "close";
     try {
       const pendingOpens = this.pendingSessionOpenPromises(sessionId);
       for (const session of this.registeredSessionsById.get(sessionId) ?? [])
-        this.retireSession(session, retirementCause);
+        this.retireSession(session);
       const current = this.active.get(sessionId);
       if (current !== undefined)
-        this.retireSession(current.runtime.session, retirementCause);
+        this.retireSession(current.runtime.session);
       if (pendingOpens.length > 0) await Promise.allSettled(pendingOpens);
       const active = this.active.get(sessionId);
       if (active !== undefined)
-        this.retireSession(active.runtime.session, retirementCause);
+        this.retireSession(active.runtime.session);
       const archiveAdmissionError =
         active !== undefined &&
         notificationPolicy.kind === "clear" &&
@@ -4973,20 +4951,20 @@ export class PiSessionService implements SessionRouteService {
     const archived = await this.getArchived(ref);
     this.assertServiceAcceptingOpen(admission);
     this.assertArchiveInactive(sessionIdFromLookup(ref));
-    if (archived?.archivePath !== undefined) {
-      this.assertArchiveInactive(archived.sessionId);
-      const { archivePath } = archived;
-      return this.openExistingSession(
-        archived.sessionId,
-        archived.cwd,
-        () => {
-          const manager = this.sessionManager.open(archivePath);
-          this.archivedSessionManagers.add(manager);
-          return manager;
-        },
-        { notifications: "disabled" },
-        admission
-      );
+    if (archived !== undefined) {
+      const archivedPath =
+        nonEmptyString(archived.archivePath) ??
+        nonEmptyString(archived.originalPath);
+      if (archivedPath !== undefined) {
+        this.assertArchiveInactive(archived.sessionId);
+        return this.openExistingSession(
+          archived.sessionId,
+          archived.cwd,
+          () => this.openArchivedSessionManager(archivedPath, archived.cwd),
+          { notifications: "disabled" },
+          admission
+        );
+      }
     }
 
     const match = isPiSessionRef(ref)
@@ -5008,6 +4986,16 @@ export class PiSessionService implements SessionRouteService {
     );
   }
 
+  private openArchivedSessionManager(
+    sessionFile: string,
+    cwd: string
+  ): PiSessionManager {
+    const manager =
+      this.sessionManager.openReadOnly?.(sessionFile, cwd) ??
+      this.sessionManager.open(sessionFile);
+    this.archivedSessionManagers.add(manager);
+    return manager;
+  }
   private openVerifiedSession(
     sessionId: string,
     cwd: string,
