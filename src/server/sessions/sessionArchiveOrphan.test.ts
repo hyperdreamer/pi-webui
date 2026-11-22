@@ -25,6 +25,7 @@ vi.mock("node:fs/promises", async (importOriginal) => {
     lstat: vi.fn(actual.lstat),
     open: vi.fn(actual.open),
     link: vi.fn(actual.link),
+    mkdir: vi.fn(actual.mkdir),
     unlink: vi.fn(actual.unlink),
   };
 });
@@ -113,6 +114,7 @@ afterEach(async () => {
   vi.mocked(fs.lstat).mockReset().mockImplementation(actualFs.lstat);
   vi.mocked(fs.open).mockReset().mockImplementation(actualFs.open);
   vi.mocked(fs.link).mockReset().mockImplementation(actualFs.link);
+  vi.mocked(fs.mkdir).mockReset().mockImplementation(actualFs.mkdir);
   vi.mocked(fs.unlink).mockReset().mockImplementation(actualFs.unlink);
 });
 
@@ -188,8 +190,91 @@ function resetFileMocks(): void {
   vi.mocked(fs.lstat).mockReset().mockImplementation(actualFs.lstat);
   vi.mocked(fs.open).mockReset().mockImplementation(actualFs.open);
   vi.mocked(fs.link).mockReset().mockImplementation(actualFs.link);
+  vi.mocked(fs.mkdir).mockReset().mockImplementation(actualFs.mkdir);
   vi.mocked(fs.unlink).mockReset().mockImplementation(actualFs.unlink);
 }
+
+function installMkdirFailure(targetPath: string, recursive: boolean, failure: Error): void {
+  vi.mocked(fs.mkdir).mockImplementation(async (path, options) => {
+    const isRecursive = typeof options === "object" && options !== null && Reflect.get(options, "recursive") === true;
+    if (String(path) === targetPath && isRecursive === recursive) throw failure;
+    return actualFs.mkdir(path, options);
+  });
+}
+
+function installDirectorySyncFailure(targetPath: string, failure: Error): void {
+  vi.mocked(fs.open).mockImplementation(async (path, flags, mode) => {
+    if (flags === undefined) throw new Error("Expected open flags");
+    const handle = await actualFs.open(path, flags, mode);
+    if (String(path) === targetPath && flags === (fsConstants.O_RDONLY | fsConstants.O_DIRECTORY)) {
+      vi.spyOn(handle, "sync").mockRejectedValue(failure);
+    }
+    return handle;
+  });
+}
+
+function installPublicationOpenFailure(failure: Error): void {
+  vi.mocked(fs.open).mockImplementation(async (path, flags, mode) => {
+    if (flags === undefined) throw new Error("Expected open flags");
+    if (flags === "wx" && String(path).endsWith(".tmp")) throw failure;
+    return actualFs.open(path, flags, mode);
+  });
+}
+
+function installPublicationWriteFailure(failure: Error): void {
+  vi.mocked(fs.open).mockImplementation(async (path, flags, mode) => {
+    if (flags === undefined) throw new Error("Expected open flags");
+    const handle = await actualFs.open(path, flags, mode);
+    if (flags === "wx" && String(path).endsWith(".tmp")) {
+      vi.spyOn(handle, "writeFile").mockRejectedValue(failure);
+    }
+    return handle;
+  });
+}
+
+interface QuarantineFailureCase {
+  name: string;
+  retainsAttempt: boolean;
+  install: (failure: Error, attemptDirectory: string) => void;
+}
+
+const quarantineFailureCases: QuarantineFailureCase[] = [
+  {
+    name: "orphan root mkdir",
+    retainsAttempt: false,
+    install: (failure) => { installMkdirFailure(orphanDirectory, true, failure); },
+  },
+  {
+    name: "archive directory synchronization",
+    retainsAttempt: false,
+    install: (failure) => { installDirectorySyncFailure(dirname(orphanDirectory), failure); },
+  },
+  {
+    name: "attempt mkdir",
+    retainsAttempt: false,
+    install: (failure, attemptDirectory) => { installMkdirFailure(attemptDirectory, false, failure); },
+  },
+  {
+    name: "orphan directory synchronization",
+    retainsAttempt: true,
+    install: (failure) => { installDirectorySyncFailure(orphanDirectory, failure); },
+  },
+  {
+    name: "publication open",
+    retainsAttempt: true,
+    install: (failure) => { installPublicationOpenFailure(failure); },
+  },
+  {
+    name: "publication write",
+    retainsAttempt: true,
+    install: (failure) => { installPublicationWriteFailure(failure); },
+  },
+  {
+    name: "publication link",
+    retainsAttempt: true,
+    install: (failure) => { vi.mocked(fs.link).mockRejectedValue(failure); },
+  },
+];
 
 describe("archive orphan inspection", () => {
   it("accepts the exact orphan line emitted by the installed SDK", async () => {
@@ -460,40 +545,47 @@ describe("archive orphan quarantine", () => {
 
   it("retains both paths after quarantine byte verification fails", async () => {
     const candidate = await inspected();
-    const tamperedFile = {
-      ...candidate.file,
-      bytes: Buffer.from("tampered\n", "utf8"),
-      byteLength: Buffer.byteLength("tampered\n"),
-    };
-    const tamperedCandidate = { ...candidate, file: tamperedFile };
+    const quarantinePath = join(orphanDirectory, `session-race-${candidate.file.sha256}-1`, "session-info.jsonl");
+    const verificationBytes = Buffer.from("tampered\n", "utf8");
+    vi.mocked(fs.open).mockImplementation(async (path, flags, mode) => {
+      if (flags === undefined) throw new Error("Expected open flags");
+      const handle = await actualFs.open(path, flags, mode);
+      if (String(path) === quarantinePath) {
+        vi.spyOn(handle, "readFile").mockResolvedValue(verificationBytes);
+      }
+      return handle;
+    });
 
-    const error = await quarantineArchiveOrphan(tamperedCandidate, orphanDirectory).catch((caught: unknown) => caught);
+    const error = await quarantineArchiveOrphan(candidate, orphanDirectory).catch((caught: unknown) => caught);
 
     expect(error).toBeInstanceOf(ArchiveOrphanIntegrityError);
     if (!(error instanceof ArchiveOrphanIntegrityError)) throw new Error("Expected quarantine byte integrity error");
     expect(error.reason).toBe("quarantine-bytes-mismatch");
+    expect(error.quarantinePath).toBe(quarantinePath);
     expect(await actualFs.readFile(candidatePath)).toEqual(orphanBytes);
-    await expect(actualFs.lstat(error.quarantinePath)).rejects.toMatchObject({ code: "ENOENT" });
-    expect(await actualFs.readdir(dirname(error.quarantinePath))).toEqual([]);
+    expect(await actualFs.readFile(error.quarantinePath)).toEqual(orphanBytes);
   });
 
   it("preserves the source and retained attempt after quarantine IO fails", async () => {
-    const candidate = await inspected();
-    const failure = new Error("quarantine write failed");
-    vi.mocked(fs.open).mockImplementation(async (path, flags, mode) => {
-      if (flags === "wx" && String(path).endsWith(".tmp")) throw failure;
-      if (flags === undefined) throw new Error("Expected open flags");
-      return actualFs.open(path, flags, mode);
-    });
+    for (const failureCase of quarantineFailureCases) {
+      await actualFs.rm(orphanDirectory, { recursive: true, force: true });
+      resetFileMocks();
+      const candidate = await inspected();
+      const attemptDirectory = join(orphanDirectory, `session-race-${candidate.file.sha256}-1`);
+      const failure = new Error(`${failureCase.name} failed`);
+      failureCase.install(failure, attemptDirectory);
 
-    await expect(quarantineArchiveOrphan(candidate, orphanDirectory)).rejects.toBe(failure);
+      const error = await quarantineArchiveOrphan(candidate, orphanDirectory).catch((caught: unknown) => caught);
 
-    expect(await actualFs.readFile(candidatePath)).toEqual(orphanBytes);
-    const attempts = await actualFs.readdir(orphanDirectory);
-    expect(attempts).toHaveLength(1);
-    const attemptPath = attempts[0];
-    if (attemptPath === undefined) throw new Error("Expected retained attempt directory");
-    expect((await actualFs.lstat(join(orphanDirectory, attemptPath))).isDirectory()).toBe(true);
+      expect(error, failureCase.name).toBe(failure);
+      expect(await actualFs.readFile(candidatePath), failureCase.name).toEqual(orphanBytes);
+      if (failureCase.retainsAttempt) {
+        expect((await actualFs.lstat(attemptDirectory)).isDirectory(), failureCase.name).toBe(true);
+        expect(await actualFs.readdir(attemptDirectory), failureCase.name).toEqual([]);
+      } else {
+        await expect(actualFs.lstat(attemptDirectory), failureCase.name).rejects.toMatchObject({ code: "ENOENT" });
+      }
+    }
   });
 
   it("preserves quarantined bytes when final directory synchronization fails after source removal", async () => {
@@ -517,27 +609,27 @@ describe("archive orphan quarantine", () => {
     await expect(actualFs.lstat(candidatePath)).rejects.toMatchObject({ code: "ENOENT" });
   });
 
-  it("quarantines across filesystems with the same copy protocol", async () => {
+  it("quarantines across filesystems with the same copy protocol", async (context) => {
     const candidates = ["/dev/shm", "/run/shm"];
-    let alternateParent: string | undefined;
     const sourceStat = await actualFs.stat(root);
+    let alternateRoot: string | undefined;
     for (const candidateParent of candidates) {
       try {
         const stat = await actualFs.stat(candidateParent);
-        if (stat.dev !== sourceStat.dev) {
-          alternateParent = candidateParent;
-          break;
-        }
+        if (stat.dev === sourceStat.dev) continue;
+        const candidateRoot = await actualFs.mkdtemp(join(candidateParent, "session-orphan-cross-fs-"));
+        alternateRoot = candidateRoot;
+        extraRoots.push(candidateRoot);
+        break;
       } catch {
-        // The optional second filesystem is unavailable on this host.
+        // Continue looking for another writable filesystem.
       }
     }
-    if (alternateParent === undefined) {
-      expect(true, "No writable second filesystem was available").toBe(true);
+    if (alternateRoot === undefined) {
+      context.skip("No writable alternate filesystem was available");
       return;
     }
-    const alternateRoot = await actualFs.mkdtemp(join(alternateParent, "session-orphan-cross-fs-"));
-    extraRoots.push(alternateRoot);
+
     const candidate = await inspected();
     const result = await quarantineArchiveOrphan(candidate, join(alternateRoot, "orphans"));
     expect(await actualFs.readFile(result.quarantinePath)).toEqual(orphanBytes);
