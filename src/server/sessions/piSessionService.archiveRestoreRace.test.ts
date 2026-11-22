@@ -1175,7 +1175,7 @@ describe("PiSessionService archive and restore lifecycle races", () => {
           "command session name",
           write
         )
-      ).toEqual({ status: "suppressed", reason: "archiving" });
+      ).toEqual({ status: "suppressed", reason: "retired" });
       expect(write).not.toHaveBeenCalled();
 
       releaseFactory.resolve();
@@ -1195,6 +1195,61 @@ describe("PiSessionService archive and restore lifecycle races", () => {
       expect(await readFile(record.archivePath)).toEqual(originalBytes);
     } finally {
       releaseFactory.resolve();
+      await Promise.allSettled([opening, archiving, disposing]);
+    }
+  });
+
+  it("rejects a disposal-retired pending runtime when an archive marker appears during binding", async () => {
+    const fixture = await makeFixture();
+    const sessionId = fixture.manager.getSessionId();
+    const originalBytes = await readFile(fixture.sessionFile);
+    const fake = fakeRuntime(sessionId, {
+      sessionManager: fixture.manager,
+      sessionFile: fixture.sessionFile,
+    });
+    const bindingStarted = deferred();
+    const releaseBinding = deferred();
+    const logger = { info: vi.fn() };
+    fake.session.bindExtensions = async () => {
+      bindingStarted.resolve();
+      await releaseBinding.promise;
+    };
+    const service = serviceFor(fixture, fake.runtime, { logger });
+    const ref = { id: sessionId, cwd: fixture.cwd };
+    const close = observeArchiveClose(service);
+    const opening = Promise.allSettled([service.status(ref)]);
+    await bindingStarted.promise;
+    const disposing = service.dispose();
+    let archiving: ReturnType<PiSessionService["archiveMany"]> | undefined;
+
+    try {
+      archiving = service.archiveMany([ref]);
+      await close.marked;
+      const write = vi.fn();
+      expect(privateService(service).writeSessionMetadata(fake.session, "command session name", write))
+        .toEqual({ status: "suppressed", reason: "retired" });
+      expect(write).not.toHaveBeenCalled();
+      fixture.manager.appendSessionInfo("suppressed while disposal and archive overlap");
+      expect(logger.info).toHaveBeenCalledWith(
+        { sessionId, reason: "retired", description: "SDK append session_info" },
+        "suppressed session metadata write"
+      );
+      expect(await readFile(fixture.sessionFile)).toEqual(originalBytes);
+
+      releaseBinding.resolve();
+      expect(await opening).toMatchObject([
+        {
+          status: "rejected",
+          reason: { message: "Session archive or restore is in progress. Try again when it finishes." },
+        },
+      ]);
+      expect(await archiving).toMatchObject({ archivedSessionIds: [sessionId], failures: [] });
+      await disposing;
+      expect(fake.calls.dispose).toBe(1);
+      expect(service.activeCount()).toBe(0);
+      await expectArchivedTranscriptRestorable(fixture, service, sessionId, fixture.sessionFile, originalBytes);
+    } finally {
+      releaseBinding.resolve();
       await Promise.allSettled([opening, archiving, disposing]);
     }
   });

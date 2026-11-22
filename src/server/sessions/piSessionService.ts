@@ -1705,8 +1705,8 @@ export class PiSessionService implements SessionRouteService {
   private metadataWriteSuppressionReason(
     session: PiAgentSession
   ): MetadataWriteSuppressionReason | undefined {
-    if (this.archivingSessionIds.has(session.sessionId)) return "archiving";
-    return this.retiredSessions.has(session) ? "retired" : undefined;
+    if (this.retiredSessions.has(session)) return "retired";
+    return this.archivingSessionIds.has(session.sessionId) ? "archiving" : undefined;
   }
 
   private sessionWritable(session: PiAgentSession): boolean {
@@ -1740,9 +1740,8 @@ export class PiSessionService implements SessionRouteService {
     session: PiAgentSession,
     admission?: SessionOpenAdmission
   ): void {
+    this.assertArchiveInactive(session.sessionId);
     const reason = this.metadataWriteSuppressionReason(session);
-    if (reason === "archiving")
-      throw new Error("Session archive or restore is in progress. Try again when it finishes.");
     if (reason === "retired") {
       if (
         this.sessionRetirementCauses.get(session) === "disposal" &&
