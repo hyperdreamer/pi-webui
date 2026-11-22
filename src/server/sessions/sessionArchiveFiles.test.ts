@@ -475,8 +475,14 @@ it("removes a source only after rechecking its inspected device and inode", asyn
   const source = await writeSource(originalBytes, "remove.jsonl");
   const snapshot = await readSnapshot(source);
   const replacement = Buffer.from("replacement\n");
-  await actualFs.unlink(source);
-  await actualFs.writeFile(source, replacement);
+  // A replacement must occupy a distinct inode. Unlink-then-recreate does not
+  // guarantee that: a filesystem may immediately reuse the freed inode, which
+  // the dev/inode identity check cannot distinguish from the original file.
+  // Renaming a coexisting file over the source guarantees a fresh inode.
+  const replacementPath = sourcePath("replacement.jsonl");
+  await actualFs.writeFile(replacementPath, replacement);
+  expect((await actualFs.lstat(replacementPath)).ino).not.toBe((await actualFs.lstat(source)).ino);
+  await actualFs.rename(replacementPath, source);
   await expect(removeVerifiedSessionFile(snapshot)).rejects.toMatchObject({
     path: source,
     reason: "source-identity-changed",

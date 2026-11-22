@@ -544,8 +544,13 @@ describe("archive orphan quarantine", () => {
   it("preserves a replacement candidate at its original path", async () => {
     const candidate = await inspected();
     const replacement = Buffer.from("replacement candidate\n", "utf8");
-    await actualFs.unlink(candidatePath);
-    await actualFs.writeFile(candidatePath, replacement);
+    // Unlink-then-recreate can reuse the freed inode, which the dev/inode
+    // identity check cannot distinguish from the original candidate. Renaming a
+    // coexisting file over the candidate guarantees a distinct inode.
+    const replacementPath = join(dirname(candidatePath), "replacement-candidate.jsonl");
+    await actualFs.writeFile(replacementPath, replacement);
+    expect((await actualFs.lstat(replacementPath)).ino).not.toBe((await actualFs.lstat(candidatePath)).ino);
+    await actualFs.rename(replacementPath, candidatePath);
 
     const error = await quarantineArchiveOrphan(candidate, orphanDirectory).catch((caught: unknown) => caught);
 
