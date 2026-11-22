@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import {
   createAssistantMessageEventStream,
+  InMemoryCredentialStore,
   type AssistantMessage,
   type AuthCheck,
 } from "@earendil-works/pi-ai";
@@ -40,8 +41,10 @@ import { SessionMetadataStore } from "./sessionMetadataStore.js";
 import type { MetadataWriteResult, SessionManagerWriteLifecycle } from "./sessionManagerWriteGuard.js";
 import {
   CapturingSessionEventHub,
+  createTestModelRuntime,
   fakeAgentSessionServices,
   fakeRuntime,
+  seedCredential,
   testModel,
   testModelRuntime,
 } from "./piSessionService.testSupport.js";
@@ -153,6 +156,20 @@ async function makeFixture(sessionName = "session-race") {
   };
 }
 
+async function makeFreshPromptFixture() {
+  const fixture = await makeFixture();
+  const previousSessionFile = fixture.sessionFile;
+  const manager = requireSessionManager(fixture.gateway.create(fixture.cwd));
+  manager.appendModelChange(testModel().provider, testModel().id);
+  manager.appendThinkingLevelChange("off");
+  const sessionFile = manager.getSessionFile();
+  if (sessionFile === undefined) throw new Error("Expected a fresh session file path");
+  if (fixture.gateway.commitInitialEntries === undefined) throw new Error("Expected initial-entry commit support");
+  await fixture.gateway.commitInitialEntries(manager);
+  await unlink(previousSessionFile);
+  return { ...fixture, manager, sessionFile, userEntryId: "" };
+}
+
 function serviceFor(
   fixture: Awaited<ReturnType<typeof makeFixture>>,
   runtime?: PiSessionRuntime,
@@ -260,6 +277,7 @@ function makeRealSdkService(
   options: {
     appendDuringFactory?: boolean;
     dependencies?: Partial<PiSessionServiceDependencies>;
+    setScopedModel?: boolean;
   } = {}
 ): {
   service: PiSessionService;
@@ -276,12 +294,18 @@ function makeRealSdkService(
     const manager = runtimeOptions.sessionManager;
     observedManagers.push(manager);
     if (options.appendDuringFactory === true) manager.appendSessionInfo("factory append");
-    const services = { ...fakeAgentSessionServices(), cwd: runtimeOptions.cwd };
+    const services = {
+      ...fakeAgentSessionServices(),
+      cwd: runtimeOptions.cwd,
+      ...(options.dependencies?.modelRuntime === undefined ? {} : { modelRuntime: options.dependencies.modelRuntime }),
+    };
     const created = await createAgentSessionFromServices({
       services,
       sessionManager: manager,
       model: testModel(),
     });
+    if (options.setScopedModel === true)
+      created.session.setScopedModels([{ model: testModel(), thinkingLevel: "off" }]);
     return { ...created, services, diagnostics: [] };
   };
   const service = serviceFor(fixture, undefined, {
@@ -1714,7 +1738,7 @@ describe("PiSessionService archive and restore lifecycle races", () => {
   });
 
   it("restores a session archived before a deferred generated title completes", async () => {
-    const fixture = await makeFixture();
+    const fixture = await makeFreshPromptFixture();
     const activeModel = testModel();
     const title = deferredTitleStream(activeModel.id);
     const stream = vi.fn<StreamFn>(() => title.stream);
@@ -1724,8 +1748,16 @@ describe("PiSessionService archive and restore lifecycle races", () => {
       agent: { streamFunction: stream },
     });
     fake.session.setSessionName = (name) => {
-      fixture.manager.appendSessionInfo(name);
+      requireSessionManager(fixture.manager).appendSessionInfo(name);
       fake.session.sessionName = name;
+    };
+    fake.session.prompt = () => {
+      requireSessionManager(fixture.manager).appendMessage({
+        role: "user",
+        content: "Please fix the login bug",
+        timestamp: 2,
+      });
+      return Promise.resolve();
     };
     const service = serviceFor(fixture, fake.runtime);
     const nameEvent = vi.spyOn(privateService(service).events, "publish");
@@ -1734,6 +1766,7 @@ describe("PiSessionService archive and restore lifecycle races", () => {
       await service.prompt({ id: fake.session.sessionId, cwd: fixture.cwd }, "Please fix the login bug");
       await vi.waitFor(() => { expect(stream).toHaveBeenCalledOnce(); });
       const originalBytes = await readFile(fixture.sessionFile);
+      expect(originalBytes.toString("utf8")).toContain('"type":"message"');
       await service.archive({ id: fake.session.sessionId, cwd: fixture.cwd });
 
       title.complete("Archived title");
@@ -2516,7 +2549,11 @@ describe("PiSessionService archive and restore lifecycle races", () => {
       } finally {
         surface.endArchive(manager.getSessionId());
       }
-      const services = { ...fakeAgentSessionServices(), cwd: runtimeOptions.cwd };
+      const services = {
+        ...fakeAgentSessionServices(),
+        cwd: runtimeOptions.cwd,
+        modelRuntime: testModelRuntime,
+      };
       const created = await createAgentSessionFromServices({
         services,
         sessionManager: manager,
@@ -2572,48 +2609,73 @@ describe("PiSessionService archive and restore lifecycle races", () => {
 
   it("follows the replacement owner when the SDK reuses one manager for an in-memory fork", async () => {
     const fixture = await makeFixture();
-    const fake = fakeRuntime(fixture.manager.getSessionId(), {
-      sessionManager: fixture.manager,
-      sessionFile: fixture.sessionFile,
+    const manager = SessionManager.inMemory(fixture.cwd);
+    const userId = manager.appendMessage({ role: "user", content: "in-memory prompt", timestamp: 1 });
+    const memoryGateway = {
+      ...fixture.gateway,
+      list: () => Promise.resolve([{
+        id: manager.getSessionId(),
+        path: "in-memory-session",
+        cwd: fixture.cwd,
+        created: new Date(),
+        modified: new Date(),
+        messageCount: 1,
+        firstMessage: "in-memory prompt",
+        allMessagesText: "in-memory prompt",
+      }]),
+      open: () => manager,
+    };
+    const { service, runtime } = makeRealSdkService(fixture, {
+      dependencies: { sessionManager: memoryGateway },
     });
-    const replacement = fakeRuntime(fake.session.sessionId, {
-      sessionManager: fixture.manager,
-      sessionFile: fixture.sessionFile,
-    });
-    let rebind: ((session: PiAgentSession) => Promise<void>) | undefined;
-    fake.runtime.setRebindSession = (callback) => { rebind = callback; };
-    const service = serviceFor(fixture, fake.runtime);
-    await service.status({ id: fake.session.sessionId, cwd: fixture.cwd });
-    const oldSession = fake.session;
-    await rebind?.(replacement.session);
+    await service.status({ id: manager.getSessionId(), cwd: fixture.cwd });
+    const initialRuntime = runtime.current;
+    if (initialRuntime === undefined) throw new Error("Expected in-memory runtime");
+    const initialManager = requireSessionManager(initialRuntime.session.sessionManager);
+    const oldSession = initialRuntime.session;
+
+    await initialRuntime.fork(userId);
+
+    const replacementRuntime = runtime.current;
+    if (replacementRuntime === undefined) throw new Error("Expected replacement runtime");
+    const replacementManager = requireSessionManager(replacementRuntime.session.sessionManager);
+    expect(replacementManager).toBe(initialManager);
     const surface = privateService(service);
     const oldResult = surface.writeSessionName(oldSession, "old object", "related session name");
-    const beforeAppend = await readFile(fixture.sessionFile);
 
-    fixture.manager.appendSessionInfo("replacement owner append");
+    replacementManager.appendSessionInfo("replacement owner append");
 
     expect(oldResult).toEqual({ status: "suppressed", reason: "retired" });
-    expect((await readFile(fixture.sessionFile)).equals(beforeAppend)).toBe(false);
+    expect(replacementManager.getEntries()).toContainEqual(expect.objectContaining({
+      type: "session_info", name: "replacement owner append",
+    }));
   });
 
   it("permits policy and creation-source appends before initial runtime binding", async () => {
     const fixture = await makeFixture();
-    const fake = fakeRuntime(fixture.manager.getSessionId(), {
-      sessionManager: fixture.manager,
-      sessionFile: fixture.sessionFile,
+    const credentials = new InMemoryCredentialStore();
+    await seedCredential(credentials, "anthropic", { type: "api_key", key: "sk-test" });
+    const modelRuntime = await createTestModelRuntime(credentials);
+    const { service } = makeRealSdkService(fixture, {
+      dependencies: { modelRuntime },
+      setScopedModel: true,
     });
-    const service = serviceFor(fixture, fake.runtime);
-    const selection: ExactModelSelection = {
-      model: { provider: fake.session.model?.provider ?? "anthropic", id: fake.session.model?.id ?? "unknown" },
-      thinkingLevel: fake.session.thinkingLevel,
-    };
-    const surface = privateService(service);
+    const model = testModel();
 
-    expect(surface.appendSessionModelPolicy(fake.session, { mode: "exact", exact: selection })).toEqual({ status: "written" });
-    expect(surface.appendSessionCreationSource(fake.session, "session-list-plus")).toEqual({ status: "written" });
-    const entries = fixture.manager.getEntries();
-    expect(entries.some((entry) => entry.type === "custom" && entry.customType === "pi-webui.model-policy")).toBe(true);
-    expect(entries.some((entry) => entry.type === "custom" && entry.customType === "pi-webui.session-creation-source")).toBe(true);
+    const created = await service.start(fixture.cwd, {
+      creationSource: "session-list-plus",
+      initialModelPolicy: {
+        mode: "exact",
+        exact: { model: { provider: model.provider, id: model.id }, thinkingLevel: "off" },
+      },
+    });
+
+    expect(created.path).not.toBe("");
+    const manager = SessionManager.open(created.path);
+    expect(manager.getEntries()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "custom", customType: "pi-webui.model-policy" }),
+      expect.objectContaining({ type: "custom", customType: "pi-webui.session-creation-source" }),
+    ]));
   });
 
   it("rethrows genuine metadata persistence failures unchanged", async () => {
