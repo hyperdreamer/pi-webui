@@ -2,6 +2,7 @@ export { activityApi, api, configApi, filesApi, gitApi, learnedSkillsApi, machin
 export { globalSessionEvents, realtimeEvents, sessionEvents, terminalSocket } from "./api/sockets";
 export { HttpRequestError } from "./api/http";
 export { parseKnownPiWebUiCapabilities } from "../../shared/capabilities";
+export { parseSessionArtifactResponse } from "./api/parsers";
 export type { SessionLinksResponse, SessionLocatorResponse } from "../../shared/apiTypes";
 export { ModelsConfigRequestError, modelsConfigErrorFromBody } from "./api/modelsConfigError";
 export type { ModelsConfigRequestErrorDetails } from "./api/modelsConfigError";

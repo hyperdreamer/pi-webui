@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { canonicalSessionLinkTarget, extractSessionLinks } from "../../../shared/sessionLinks";
 import type { PluginSessionLink } from "../plugins/types";
 import { sessionsApi } from "./clients";
 import { requestJson } from "./http";
@@ -59,9 +60,15 @@ describe("sessionsApi session artifacts", () => {
     expect(lastArtifactRequestPath()).toContain("path=%2Ftmp%2Fa.txt");
     expect(fragmentLink.target).toBe("/tmp/a.txt#section");
 
-    const encodedLink = link({ target: "file:///tmp/a%2520b.txt", kind: "file" });
+    const extracted = extractSessionLinks("file:///tmp/a%252520b.txt")[0];
+    expect(extracted).toMatchObject({ target: "file:///tmp/a%2520b.txt", kind: "file" });
+    if (extracted === undefined) throw new Error("Expected an extracted file link");
+    const encodedLink = link(extracted);
+    expect(canonicalSessionLinkTarget(encodedLink.target)?.path).toBe("/tmp/a%2520b.txt");
     await sessionsApi.artifactRead(encodedLink, "local", "/repo", false);
-    expect(lastArtifactRequestPath()).toContain("path=%2Ftmp%2Fa%2520b.txt");
+    expect(lastArtifactRequestPath()).toContain("path=%2Ftmp%2Fa%252520b.txt");
+    await sessionsApi.artifactProbe(encodedLink, "local", "/repo", 8192);
+    expect(lastArtifactRequestPath()).toContain("path=%2Ftmp%2Fa%252520b.txt");
   });
 
   it("preserves nested errors and maps transport failures", async () => {

@@ -679,7 +679,7 @@ function parseSessionLinkOrdinal(value: unknown): SessionLinkOrdinal {
 
 function requireSessionLinkOrdinalValue(record: Record<string, unknown>, key: string): number {
   const value = requireNonNegativeSafeInteger(record, key);
-  if (value >= 1000) throw new Error(`Session link ordinal exceeds limit: ${key}`);
+  if (key !== "message" && value >= 1000) throw new Error(`Session link ordinal exceeds limit: ${key}`);
   return value;
 }
 

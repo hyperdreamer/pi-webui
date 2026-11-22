@@ -461,7 +461,7 @@ function artifactPathForLink(link: PluginSessionLink): string | undefined {
   if (link.kind === "url") return link.target;
   const canonical = canonicalSessionLinkTarget(link.target);
   if (canonical === undefined) return undefined;
-  return canonical.path.replaceAll("%25", "%");
+  return canonical.path;
 }
 
 function artifactRequestInit(signal: AbortSignal | undefined, bypassCache = false): RequestInit | undefined {
