@@ -1734,11 +1734,6 @@ export class PiSessionService implements SessionRouteService {
     this.assertArchiveInactive(session.sessionId);
     const reason = this.metadataWriteSuppressionReason(session);
     if (reason === "retired") {
-      if (
-        this.sessionRetirementCauses.get(session) === "disposal" &&
-        admission?.admittedBeforeDisposal === true
-      )
-        return;
       throw new Error("Session runtime is retired. Open the session again to continue.");
     }
     this.assertServiceAcceptingOpen(admission);

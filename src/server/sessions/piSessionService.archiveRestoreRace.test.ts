@@ -38,7 +38,7 @@ import {
   type SessionArchiveDiagnostic,
 } from "./sessionArchiveStore.js";
 import { SessionMetadataStore } from "./sessionMetadataStore.js";
-import type { MetadataWriteResult } from "./sessionManagerWriteGuard.js";
+import type { MetadataWriteResult, SessionManagerWriteLifecycle } from "./sessionManagerWriteGuard.js";
 import {
   CapturingSessionEventHub,
   fakeAgentSessionServices,
@@ -187,6 +187,12 @@ function privateService(service: PiSessionService) {
     assertWritable(ref: { id: string; cwd: string }): Promise<void>;
     withArchiveMarkers<T>(ids: readonly string[], operation: () => Promise<T>): Promise<T>;
     active: Map<string, { runtime: PiSessionRuntime; unsubscribe: () => void }>;
+    sessionManagerWriteLifecycle: SessionManagerWriteLifecycle;
+    bindRuntime(
+      active: { runtime: PiSessionRuntime; unsubscribe: () => void },
+      session?: PiAgentSession,
+      admission?: { admittedBeforeDisposal: true }
+    ): void;
     getOrOpen(ref: { id: string; cwd: string }): Promise<PiAgentSession>;
     reserveSessionOpen(
       ref: { id: string; cwd: string },
@@ -2242,6 +2248,9 @@ describe("PiSessionService archive and restore lifecycle races", () => {
       },
     });
     await service.status({ id: currentFake.session.sessionId, cwd: fixture.cwd });
+    const surface = privateService(service);
+    const bind = vi.spyOn(surface.active, "set");
+    const subscribe = vi.spyOn(pendingFake.session, "subscribe");
     const opening = Promise.allSettled([service.status({ id: pendingFake.session.sessionId, cwd: fixture.cwd })]);
     await pendingStarted.promise;
     let disposed = false;
@@ -2261,9 +2270,14 @@ describe("PiSessionService archive and restore lifecycle races", () => {
       })).toEqual({ status: "suppressed", reason: "retired" });
       finishPending.resolve();
       expect(await opening).toMatchObject([
-        { status: "fulfilled", value: { sessionId: pendingFake.session.sessionId } },
+        { status: "rejected", reason: { message: "Session runtime is retired. Open the session again to continue." } },
       ]);
       await disposing;
+      expect(bind).not.toHaveBeenCalled();
+      expect(subscribe).not.toHaveBeenCalled();
+      expect(surface.events.globalEvents.some((event) =>
+        event.type === "status.update" && event.status.sessionId === pendingFake.session.sessionId
+      )).toBe(false);
       expect(pendingFake.calls.dispose).toBe(1);
       expect(service.activeCount()).toBe(0);
       secondManager.appendSessionInfo("disposed pending session");
@@ -2273,6 +2287,32 @@ describe("PiSessionService archive and restore lifecycle races", () => {
       finishPending.resolve();
       await Promise.allSettled([opening, disposing]);
     }
+  });
+
+  it("refuses final binding of a disposal-retired runtime with an earlier open admission", async () => {
+    const fixture = await makeFixture();
+    const fake = fakeRuntime(fixture.manager.getSessionId(), {
+      sessionManager: fixture.manager,
+      sessionFile: fixture.sessionFile,
+    });
+    const service = serviceFor(fixture, fake.runtime);
+    const surface = privateService(service);
+    surface.sessionManagerWriteLifecycle.register(fake.session);
+    await service.dispose();
+    const bind = vi.spyOn(surface.active, "set");
+    const subscribe = vi.spyOn(fake.session, "subscribe");
+
+    expect(() => {
+      surface.bindRuntime(
+        { runtime: fake.runtime, unsubscribe: () => undefined },
+        undefined,
+        { admittedBeforeDisposal: true }
+      );
+    }).toThrow("Session runtime is retired. Open the session again to continue.");
+    expect(bind).not.toHaveBeenCalled();
+    expect(subscribe).not.toHaveBeenCalled();
+    expect(service.activeCount()).toBe(0);
+    expect(surface.events.globalEvents.some((event) => event.type === "status.update")).toBe(false);
   });
 
   it("rejects status opens that begin after service disposal starts", async () => {
