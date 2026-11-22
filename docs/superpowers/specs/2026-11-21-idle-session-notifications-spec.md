@@ -743,7 +743,7 @@ If channel creation or posting fails, or BroadcastChannel is absent, set viewer 
 | Ordinary `pageshow` | Refresh preference/availability and queue expiry. Initial connection already starts with closing false. |
 | Controller disposal | Mark terminally closed, cancel requests, detach handlers, and close the channel. |
 
-Keep the channel available across back-forward-cache suspension so a persisted `pageshow` can resume it. A closing responder must ignore an arriving query even if its previous focus state was true. Visibility/focus is read synchronously when responding, so a delayed blur publication has no authority. There is no stored viewer lease or heartbeat.
+Close the viewer channel on `pagehide` and create a fresh one on a persisted `pageshow`, so a page restored from the back-forward cache resumes answering on a new channel. This browser refuses back-forward-cache entry for a page that holds a `BroadcastChannel` with a message handler, reporting `BroadcastChannelOnMessage` as the sole reason, and it does so even when the handler is detached before suspension; retaining the channel therefore makes the persisted-`pageshow` path unreachable. A closing responder must ignore an arriving query even if its previous focus state was true. Visibility/focus is read synchronously when responding, so a delayed blur publication has no authority. There is no stored viewer lease or heartbeat.
 
 ## 10. Preference and permission lifecycle
 
