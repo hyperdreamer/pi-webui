@@ -1808,6 +1808,47 @@ export interface SessionExtensionEntriesResponse {
   readRevision: number;
 }
 
+export interface SessionLinkOrdinal {
+  message: number;
+  part: number;
+  match: number;
+}
+
+export interface SessionLinkRecord {
+  id: string;
+  target: string;
+  label?: string;
+  kind: "file" | "url";
+  occurrences: number;
+  firstOrdinal: SessionLinkOrdinal;
+  lastOrdinal: SessionLinkOrdinal;
+  sessionId: string;
+  source: { kind: "assistant" | "tool" | "bash" | "custom" | "system"; toolName?: string };
+  verification?: {
+    digest: string;
+    fingerprint?: string;
+    ordinal: SessionLinkOrdinal;
+  };
+}
+
+export interface SessionLinksResponse {
+  contractVersion: 1;
+  sessionId: string;
+  cwd: string;
+  seq: number;
+  readRevision: number;
+  messageCount: number;
+  links: SessionLinkRecord[];
+  truncated: boolean;
+  oldestScannedIndex: number;
+}
+
+export interface SessionLocatorResponse {
+  contractVersion: 1;
+  sessionId: string;
+  cwd: string;
+}
+
 /**
  * Join-time snapshot of a session's in-flight assistant stream. `seq` is the
  * `SessionEventHub` watermark captured together with `partial` in a single tick,

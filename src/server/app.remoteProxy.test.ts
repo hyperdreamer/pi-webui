@@ -27,6 +27,12 @@ const TASK_ROUTE_SPECS = [
 ];
 
 const EMPTY_TASK_CATALOG = { version: 1 as const, tasks: [] };
+
+const SESSION_LINK_ROUTE_SPECS = [
+  { method: "GET", path: "/sessions/:sessionId/links" },
+  { method: "GET", path: "/sessions/:sessionId/locator" },
+];
+
 const REPLACE_TASKS_REQUEST = { expectedRevision: "catalog-revision", config: EMPTY_TASK_CATALOG };
 const MOVE_TASKS_REQUEST = {
   operationId: "00000000-0000-4000-8000-000000000001",
@@ -152,7 +158,7 @@ const REMOTE_SESSION_PROXY_CASES: readonly RemoteSessionProxyCase[] = [
 
 describe("buildApp remote machine proxy routes", () => {
   it("registers task handlers ahead of the generic proxy and translates encoded task paths", async () => {
-    expect(FEDERATED_HTTP_ROUTES).toEqual(expect.arrayContaining(TASK_ROUTE_SPECS));
+    expect(FEDERATED_HTTP_ROUTES).toEqual(expect.arrayContaining([...TASK_ROUTE_SPECS, ...SESSION_LINK_ROUTE_SPECS]));
     expect(REMOTE_HTTP_ROUTES).not.toEqual(expect.arrayContaining(TASK_ROUTE_SPECS));
 
     const machineId = "machine / id";

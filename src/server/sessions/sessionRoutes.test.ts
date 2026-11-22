@@ -10,6 +10,8 @@ import {
   SESSION_REORDER_SESSION_ID_MAX_LENGTH,
   SESSION_TREE_CUSTOM_INSTRUCTIONS_MAX_LENGTH,
   SESSION_UNREAD_CATALOG_ID_MAX_LENGTH,
+  type SessionLocatorResponse,
+  type SessionLinksResponse,
   type SessionModelPolicyResponse,
   type SessionModelPolicyUpdate,
   type SessionStartOptions,
@@ -1295,6 +1297,20 @@ class CapturingRouteSessionService implements SessionRouteService {
   streamSnapshotResponse: SessionStreamSnapshot = { seq: 0, partial: null };
   readonly streamSnapshotCalls: SessionRouteLookup[] = [];
   readonly systemPromptCalls: SessionRouteLookup[] = [];
+  sessionLinksResponse: SessionLinksResponse = {
+    contractVersion: 1,
+    sessionId: "full-session-id",
+    cwd: "/canonical/session/root",
+    seq: 17,
+    readRevision: 1,
+    messageCount: 2,
+    links: [],
+    truncated: false,
+    oldestScannedIndex: 0,
+  };
+  sessionLinks(): Promise<SessionLinksResponse> { return Promise.resolve(this.sessionLinksResponse); }
+  sessionLocator(): Promise<SessionLocatorResponse> { return Promise.resolve({ contractVersion: 1, sessionId: "full-session-id", cwd: "/canonical/session/root" }); }
+
   extensionEntriesResponse: SessionExtensionEntry[] = [];
   readonly extensionEntriesCalls: SessionRouteLookup[] = [];
   readonly cleanupPreviewCalls: NormalizedSessionCleanupRequest[] = [];

@@ -362,9 +362,27 @@ describe("receiving gateway session-list cancellation", () => {
     expect(pending.calls[0]?.signal?.aborted).toBe(true);
     expect(listReply.writes).toEqual([]);
 
+    const cancellable = [
+      ["/api", "/api/sessions?cwd=%2Frepo"],
+      ["/api", "/api/sessions/s1/links?cwd=%2Frepo"],
+      ["/api", "/api/sessions/s1/locator?cwd=%2Frepo"],
+      ["/api/machines/local", "/api/machines/local/sessions?cwd=%2Frepo"],
+      ["/api/machines/local", "/api/machines/local/sessions/s1/links?cwd=%2Frepo"],
+      ["/api/machines/local", "/api/machines/local/sessions/s1/locator?cwd=%2Frepo"],
+    ] as const;
+    for (const [prefix, url] of cancellable) {
+      const reply = makeObservedReply();
+      pending.calls.length = 0;
+      const run = proxySessionDaemonRequest(pending.daemon, prefix, { method: "GET", url }, reply.reply);
+      expect(pending.calls[0]?.signal).toBeInstanceOf(AbortSignal);
+      pending.calls[0]?.resolve(okDaemonResponse("{\"ok\":true}"));
+      await expect(run).resolves.toBe(reply.reply);
+    }
+
     const unsignalled: { prefix?: string; request: { method: string; url: string; body?: unknown } }[] = [
-      { prefix: "/api/machines/local", request: { method: "GET", url: "/api/machines/local/sessions?cwd=%2Frepo" } },
       { request: { method: "GET", url: "/sessions" } },
+      { request: { method: "GET", url: "/sessions/s1/status?cwd=%2Frepo" } },
+      { request: { method: "POST", url: "/sessions/s1/prompt", body: { text: "hi" } } },
       { request: { method: "GET", url: "/sessions?cwd=" } },
       { request: { method: "GET", url: "/sessions/unread?cwd=%2Frepo" } },
       { request: { method: "GET", url: "/sessiond/health" } },

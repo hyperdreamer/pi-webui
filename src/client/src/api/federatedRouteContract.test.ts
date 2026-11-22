@@ -96,6 +96,13 @@ describe("federated route contract", () => {
     ]);
   });
 
+  it("allowlists daemon session link and locator reads", () => {
+    expect(FEDERATED_HTTP_ROUTES).toEqual(expect.arrayContaining([
+      { method: "GET", path: "/sessions/:sessionId/links" },
+      { method: "GET", path: "/sessions/:sessionId/locator" },
+    ]));
+  });
+
   it("allowlists read-only full-history exports for remote machines", () => {
     expect(FEDERATED_HTTP_ROUTES.find((route) => route.path === "/sessions/:sessionId/export")).toEqual({
       method: "GET",
