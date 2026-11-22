@@ -182,7 +182,11 @@ async function diskFixture() {
 describe("durable mutation followed by failure", () => {
   it("broadcasts all committed archive workspaces even when active-file cleanup fails", async () => {
     const { service, changed, archiveStore, records } = await diskFixture();
-    vi.mocked(fs.unlink).mockRejectedValueOnce(new Error("active unlink failed"));
+    const actual = await vi.importActual<typeof fs>("node:fs/promises");
+    vi.mocked(fs.unlink).mockImplementation(async (path) => {
+      if (path === records[0]?.path) throw new Error("active unlink failed");
+      await actual.unlink(path);
+    });
     const result = await service.archiveMany(records.map((record) => sessionRef(record.id, record.cwd)));
     expect(result.failures).toHaveLength(2);
     expect(await archiveStore.list()).toHaveLength(2);
@@ -205,7 +209,7 @@ describe("durable mutation followed by failure", () => {
 
   it("invalidates after restore moves a file but the index write fails", async () => {
     const { service, changed, archiveStore, inputs, indexPath, records } = await diskFixture();
-    await archiveStore.archiveMany(inputs);
+    const archived = await archiveStore.archiveMany(inputs);
     const actual = await vi.importActual<typeof fs>("node:fs/promises");
     vi.mocked(fs.rename).mockImplementation(async (from, to) => {
       if (to === indexPath) throw new Error("index rename failed");
@@ -215,12 +219,20 @@ describe("durable mutation followed by failure", () => {
     const restored = records[0];
     if (restored === undefined) throw new Error("Missing archived fixture record");
     await expect(fs.readFile(restored.path, "utf8")).resolves.toBe("a\n");
+    const archivePath = archived[0]?.archivePath;
+    if (archivePath === undefined) throw new Error("Missing archive source path");
+    await expect(fs.readFile(archivePath, "utf8")).resolves.toBe("a\n");
+    expect(await archiveStore.list()).toHaveLength(2);
     expect(changed()).toEqual([{ type: "sessions.changed", cwd: "/one" }]);
   });
 
   it("does not broadcast if archive persistence never commits", async () => {
-    const { service, changed, archiveStore, records } = await diskFixture();
-    vi.mocked(fs.rename).mockRejectedValueOnce(new Error("index rename failed"));
+    const { service, changed, archiveStore, records, indexPath } = await diskFixture();
+    const actual = await vi.importActual<typeof fs>("node:fs/promises");
+    vi.mocked(fs.rename).mockImplementation(async (from, to) => {
+      if (to === indexPath) throw new Error("index rename failed");
+      await actual.rename(from, to);
+    });
     await service.archiveMany(records.map((record) => sessionRef(record.id, record.cwd)));
     expect(await archiveStore.list()).toEqual([]);
     expect(changed()).toEqual([]);

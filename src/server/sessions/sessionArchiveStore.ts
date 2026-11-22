@@ -1,10 +1,26 @@
 import { randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { access, copyFile, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { access, lstat, mkdir, open, readFile, rename, unlink } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { piWebUiDataDir } from "../../config.js";
 import type { SessionCreationSource } from "../../shared/apiTypes.js";
 import { canonicalizeStoredCwd } from "../workingDirectory.js";
+import {
+  publishSessionFile,
+  readSessionFileSnapshot,
+  removeVerifiedSessionFile,
+  syncSessionDirectory,
+  type SessionFileReadResult,
+  type SessionFileSnapshot,
+} from "./sessionArchiveFiles.js";
+import {
+  ArchiveOrphanIntegrityError,
+  inspectArchiveOrphan,
+  quarantineArchiveOrphan,
+  type ArchiveOrphanReclaimOutcome,
+  type ArchiveOrphanReclaimResult,
+  type ArchiveOrphanRejectionReason,
+} from "./sessionArchiveOrphan.js";
 
 export interface ArchiveSessionInput {
   sessionId: string;
@@ -38,6 +54,72 @@ export interface SessionArchiveFile {
   sessions: ArchivedSessionRecord[];
 }
 
+export type SessionArchiveDiagnostic =
+  | {
+      code: "orphan-quarantined";
+      sessionId: string;
+      originalPath: string;
+      quarantinePath: string;
+      byteLength: number;
+      sha256: string;
+    }
+  | {
+      code: "orphan-preserved";
+      sessionId: string;
+      originalPath?: string;
+      reason: ArchiveOrphanRejectionReason | "quarantine-io-failed";
+      error?: unknown;
+    }
+  | {
+      code: "orphan-reclaim-failed";
+      sessionId: string;
+      originalPath?: string;
+      quarantinePath?: string;
+      error: unknown;
+    }
+  | {
+      code: "restore-unreferenced-archive";
+      sessionId: string;
+      originalPath: string;
+      archivePath: string;
+      error: unknown;
+    };
+
+export interface SessionArchiveStoreOptions {
+  onDiagnostic?: (diagnostic: SessionArchiveDiagnostic) => void;
+}
+
+export type SessionArchiveIndexState = "intended" | "previous" | "mixed" | "unknown";
+export type SessionArchiveIndexOperation = "archive" | "restore" | "delete";
+
+/** A failed replacement is classified by the affected records re-read from disk. */
+export class SessionArchiveIndexWriteError extends Error {
+  constructor(
+    readonly operation: SessionArchiveIndexOperation,
+    readonly affectedSessionIds: readonly string[],
+    readonly originalPath: string | undefined,
+    readonly archiveIndexPath: string,
+    readonly observedIndexState: SessionArchiveIndexState,
+    cause: unknown,
+  ) {
+    super(cause instanceof Error ? cause.message : String(cause), { cause });
+    this.name = "SessionArchiveIndexWriteError";
+  }
+}
+
+export class SessionArchiveRestoreRecordError extends Error {
+  constructor(originalPath: string, archiveIndexPath: string, cause: unknown) {
+    const causeText = cause instanceof Error ? cause.message : String(cause);
+    super(`Restored session is durable at ${originalPath}, but the archive record could not be removed from ${archiveIndexPath}: ${causeText}`, { cause });
+    this.name = "SessionArchiveRestoreRecordError";
+  }
+}
+
+interface PreparedArchiveFile {
+  source?: SessionFileSnapshot;
+  archive?: SessionFileSnapshot;
+}
+
 export function defaultSessionArchiveFilePath(env: NodeJS.ProcessEnv = process.env, cwd = process.cwd()): string {
   return join(piWebUiDataDir(env, cwd), "archived-sessions.json");
 }
@@ -56,6 +138,7 @@ export class SessionArchiveStore {
   constructor(
     private readonly filePath = defaultSessionArchiveFilePath(),
     private readonly archiveDir = join(dirname(filePath), "archived-sessions"),
+    private readonly options: SessionArchiveStoreOptions = {},
   ) {}
 
   async list(): Promise<ArchivedSessionRecord[]> {
@@ -78,31 +161,40 @@ export class SessionArchiveStore {
     return this.exclusive(async () => {
       const data = await this.read();
       const records: ArchivedSessionRecord[] = [];
-      const filesToRemove: { source: string; archivePath: string }[] = [];
+      const filesToRemove = new Map<string, PreparedArchiveFile>();
 
       for (const session of sessions) {
         const existingIndex = data.sessions.findIndex((record) => record.sessionId === session.sessionId);
         const existing = existingIndex === -1 ? undefined : data.sessions[existingIndex];
         const archivePath = existing?.archivePath ?? this.archivePathFor(session);
-        const record = archiveRecordFromInput(session, {
-          archivedAt: existing?.archivedAt ?? new Date().toISOString(),
-          originalPath: existing?.originalPath ?? session.path,
-          archivePath,
-        });
-
-        await copySessionFileToArchive(session.path, archivePath);
+        const prepared = await copySessionFileToArchive(session.path, archivePath, existing);
+        const record = existing !== undefined && prepared.source === undefined && session.path !== archivePath
+          ? existing
+          : archiveRecordFromInput(session, {
+              archivedAt: existing?.archivedAt ?? new Date().toISOString(),
+              originalPath: existing?.originalPath ?? session.path,
+              archivePath,
+            });
 
         if (existingIndex === -1) data.sessions.push(record);
         else data.sessions[existingIndex] = record;
         records.push(record);
-        filesToRemove.push({ source: session.path, archivePath });
+        filesToRemove.set(session.path, prepared);
       }
 
-      await this.write(data);
+      const changedCwds = [...new Set(records.map((record) => record.cwd))];
       try {
-        for (const file of filesToRemove) await removeActiveSessionFile(file.source, file.archivePath);
+        await this.write(data, { operation: "archive", affectedSessionIds: records.map((record) => record.sessionId) });
       } catch (error: unknown) {
-        throw new SessionArchiveMutationError([...new Set(records.map((record) => record.cwd))], error);
+        if (error instanceof SessionArchiveIndexWriteError && error.observedIndexState === "intended") {
+          throw new SessionArchiveMutationError(changedCwds, error);
+        }
+        throw error;
+      }
+      try {
+        for (const file of filesToRemove.values()) await removeActiveSessionFile(file);
+      } catch (error: unknown) {
+        throw new SessionArchiveMutationError(changedCwds, error);
       }
       return records;
     });
@@ -115,14 +207,85 @@ export class SessionArchiveStore {
       if (record === undefined) return;
 
       await this.trackMutation(async (changed) => {
-        if (record.archivePath !== undefined && record.originalPath !== undefined) {
-          await restoreSessionFile(record.archivePath, record.originalPath, () => { changed(record.cwd); });
+        const sessions = data.sessions.filter((session) => session.sessionId !== sessionId);
+        const context = { operation: "restore" as const, affectedSessionIds: [sessionId] };
+        const { originalPath, archivePath } = record;
+        if (archivePath === undefined || originalPath === undefined || archivePath === originalPath) {
+          await this.write({ sessions }, context);
+          return;
         }
 
-        const sessions = data.sessions.filter((session) => session.sessionId !== sessionId);
-        await this.write({ sessions });
+        const source = await restoreSessionFile(
+          record, join(this.archiveDir, "orphans"), () => { changed(record.cwd); },
+          (diagnostic) => { this.reportDiagnostic(diagnostic); },
+        );
+        try {
+          await this.write({ sessions }, { ...context, originalPath });
+        } catch (error: unknown) {
+          throw new SessionArchiveRestoreRecordError(originalPath, this.filePath, error);
+        }
+
+        try {
+          await removeVerifiedSessionFile(source);
+          await syncSessionDirectory(dirname(archivePath));
+        } catch (error: unknown) {
+          this.reportDiagnostic({
+            code: "restore-unreferenced-archive", sessionId, originalPath, archivePath, error,
+          });
+        }
       });
     });
+  }
+
+  async reclaimOrphan(sessionId: string): Promise<ArchiveOrphanReclaimOutcome> {
+    return this.exclusive(async () => {
+      const record = (await this.read()).sessions.find((session) => session.sessionId === sessionId);
+      if (record === undefined) return { status: "preserved", sessionId, reason: "legacy-record" };
+      return this.reclaimRecordOrphan(record);
+    });
+  }
+
+  async reclaimOrphans(): Promise<ArchiveOrphanReclaimResult> {
+    return this.exclusive(async () => {
+      const data = await this.read();
+      const outcomes: ArchiveOrphanReclaimOutcome[] = [];
+      for (const record of data.sessions) outcomes.push(await this.reclaimRecordOrphan(record));
+      return { outcomes };
+    });
+  }
+
+  private async reclaimRecordOrphan(record: ArchivedSessionRecord): Promise<ArchiveOrphanReclaimOutcome> {
+    const { sessionId, originalPath, archivePath } = record;
+    if (originalPath === undefined || archivePath === undefined || originalPath === archivePath) {
+      return { status: "preserved", sessionId, ...(originalPath === undefined ? {} : { originalPath }), reason: "legacy-record" };
+    }
+    try {
+      const inspection = await inspectArchiveOrphan(record, originalPath);
+      if (inspection.status === "absent") return { status: "absent", sessionId, originalPath };
+      if (inspection.status === "rejected") {
+        this.reportDiagnostic({
+          code: "orphan-preserved", sessionId, originalPath, reason: inspection.reason,
+          ...(inspection.error === undefined ? {} : { error: inspection.error }),
+        });
+        return { status: "preserved", sessionId, originalPath, reason: inspection.reason };
+      }
+      const orphan = await quarantineArchiveOrphan(inspection.candidate, join(this.archiveDir, "orphans"));
+      this.reportDiagnostic({ code: "orphan-quarantined", ...orphan });
+      return { status: "quarantined", orphan };
+    } catch (error: unknown) {
+      const quarantinePath = error instanceof ArchiveOrphanIntegrityError ? error.quarantinePath : undefined;
+      const failure = { sessionId, originalPath, ...(quarantinePath === undefined ? {} : { quarantinePath }), error };
+      this.reportDiagnostic({ code: "orphan-reclaim-failed", ...failure });
+      return { status: "failed", ...failure };
+    }
+  }
+
+  private reportDiagnostic(diagnostic: SessionArchiveDiagnostic): void {
+    try {
+      this.options.onDiagnostic?.(diagnostic);
+    } catch {
+      // Logging cannot change an established filesystem outcome.
+    }
   }
 
   async deleteArchived(sessionId: string): Promise<void> {
@@ -146,7 +309,7 @@ export class SessionArchiveStore {
           }
         }
         const sessions = data.sessions.filter((session) => !targetIdSet.has(session.sessionId));
-        await this.write({ sessions });
+        await this.write({ sessions }, { operation: "delete", affectedSessionIds: records.map((record) => record.sessionId) });
       });
       const deletedIds = new Set(records.map((record) => record.sessionId));
       return targetIds.filter((sessionId) => deletedIds.has(sessionId));
@@ -195,15 +358,48 @@ export class SessionArchiveStore {
     }
   }
 
-  private async write(data: SessionArchiveFile): Promise<void> {
-    await mkdir(dirname(this.filePath), { recursive: true });
+  private async write(
+    data: SessionArchiveFile,
+    context: {
+      operation: SessionArchiveIndexOperation;
+      affectedSessionIds: readonly string[];
+      originalPath?: string;
+    },
+  ): Promise<void> {
     const tempPath = join(dirname(this.filePath), `.${basename(this.filePath)}.${String(process.pid)}.${Date.now().toString()}.${randomUUID()}.tmp`);
+    let previous: SessionArchiveFile | undefined;
+    let ownsTemp = false;
     try {
-      await writeFile(tempPath, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+      previous = await this.read();
+      await mkdir(dirname(this.filePath), { recursive: true });
+      const handle = await open(tempPath, "wx");
+      ownsTemp = true;
+      try {
+        await handle.writeFile(`${JSON.stringify(data, null, 2)}\n`, "utf8");
+        await handle.sync();
+      } catch (error: unknown) {
+        await handle.close().catch(() => undefined);
+        throw error;
+      }
+      await handle.close();
       await rename(tempPath, this.filePath);
+      ownsTemp = false;
+      await syncSessionDirectory(dirname(this.filePath));
     } catch (error: unknown) {
-      await unlink(tempPath).catch(() => undefined);
-      throw error;
+      if (ownsTemp) await unlink(tempPath).catch(() => undefined);
+      let observedIndexState: SessionArchiveIndexState = "unknown";
+      let observationFailure: string | undefined;
+      try {
+        const observed = await this.read();
+        observedIndexState = compareAffectedRecords(observed, data, previous, context.affectedSessionIds);
+      } catch (readError: unknown) {
+        observationFailure = readError instanceof Error ? readError.message : String(readError);
+      }
+      const failure = new SessionArchiveIndexWriteError(
+        context.operation, context.affectedSessionIds, context.originalPath, this.filePath, observedIndexState, error,
+      );
+      if (observationFailure !== undefined) failure.message += ` (archive index re-read failed: ${observationFailure})`;
+      throw failure;
     }
   }
 }
@@ -225,35 +421,130 @@ function archiveRecordFromInput(session: ArchiveSessionInput, archive: { archive
   };
 }
 
-async function copySessionFileToArchive(source: string, archivePath: string): Promise<void> {
-  if (source === archivePath) return;
-  await mkdir(dirname(archivePath), { recursive: true });
-  if (await pathExists(archivePath)) return;
-  await copyFile(source, archivePath);
-}
-
-async function removeActiveSessionFile(source: string, archivePath: string): Promise<void> {
-  if (source === archivePath) return;
-  if (await pathExists(source)) await unlink(source);
-}
-
-async function restoreSessionFile(archivePath: string, originalPath: string, changed: () => void): Promise<void> {
-  if (archivePath === originalPath) return;
-  if (await pathExists(originalPath)) throw new Error(`Cannot restore archived session because a session already exists at ${originalPath}`);
-  await mkdir(dirname(originalPath), { recursive: true });
-  await moveFile(archivePath, originalPath, changed);
-}
-
-async function moveFile(source: string, destination: string, changed: () => void): Promise<void> {
-  try {
-    await rename(source, destination);
-    changed();
-  } catch (error: unknown) {
-    if (!isNodeErrorWithCode(error, "EXDEV")) throw error;
-    await copyFile(source, destination);
-    changed();
-    await unlink(source);
+async function copySessionFileToArchive(
+  source: string,
+  archivePath: string,
+  existingRecord: ArchivedSessionRecord | undefined,
+): Promise<PreparedArchiveFile> {
+  if (source === archivePath) return {};
+  const sourceResult = await readSessionFileSnapshot(source);
+  if (sourceResult.status === "unavailable" && sourceResult.reason === "missing" && existingRecord !== undefined) {
+    return { archive: requireSessionSnapshot(await readSessionFileSnapshot(archivePath)) };
   }
+  const sourceSnapshot = requireSessionSnapshot(sourceResult);
+  const archived = await readSessionFileSnapshot(archivePath);
+  if (archived.status === "read") {
+    verifyArchiveCopy(sourceSnapshot, archived.snapshot, archivePath);
+    return { source: sourceSnapshot, archive: archived.snapshot };
+  }
+  if (archived.reason !== "missing") throw archiveConflict(archivePath);
+  await mkdir(dirname(archivePath), { recursive: true });
+  let archiveSnapshot: SessionFileSnapshot;
+  try {
+    archiveSnapshot = await publishSessionFile(sourceSnapshot, archivePath);
+  } catch (error: unknown) {
+    if (!isNodeErrorWithCode(error, "EEXIST")) throw error;
+    const collision = await readSessionFileSnapshot(archivePath);
+    if (collision.status !== "read") throw archiveConflict(archivePath);
+    verifyArchiveCopy(sourceSnapshot, collision.snapshot, archivePath);
+    archiveSnapshot = collision.snapshot;
+  }
+  return { source: sourceSnapshot, archive: archiveSnapshot };
+}
+
+async function removeActiveSessionFile(prepared: PreparedArchiveFile): Promise<void> {
+  if (prepared.source === undefined || prepared.archive === undefined) return;
+  const currentArchive = requireSessionSnapshot(await readSessionFileSnapshot(prepared.archive.path));
+  verifyArchiveCopy(prepared.source, currentArchive, prepared.archive.path);
+  await removeVerifiedSessionFile(prepared.source);
+  await syncSessionDirectory(dirname(prepared.source.path));
+}
+
+async function restoreSessionFile(
+  record: ArchivedSessionRecord,
+  orphanDirectory: string,
+  changed: () => void,
+  report: (diagnostic: SessionArchiveDiagnostic) => void,
+): Promise<SessionFileSnapshot> {
+  const { originalPath, archivePath, sessionId } = record;
+  if (originalPath === undefined || archivePath === undefined || originalPath === archivePath) {
+    throw new Error("Restore file operation requires distinct archive and original paths");
+  }
+  if (await restorePathOccupied(originalPath)) {
+    const inspection = await inspectArchiveOrphan(record, originalPath);
+    if (inspection.status === "rejected") {
+      report({ code: "orphan-preserved", sessionId, originalPath, reason: inspection.reason,
+        ...(inspection.error === undefined ? {} : { error: inspection.error }) });
+      throw restoreConflict(originalPath);
+    }
+    if (inspection.status === "match") {
+      try {
+        const orphan = await quarantineArchiveOrphan(inspection.candidate, orphanDirectory);
+        report({ code: "orphan-quarantined", ...orphan });
+      } catch (error: unknown) {
+        if (error instanceof ArchiveOrphanIntegrityError) throw error;
+        report({ code: "orphan-preserved", sessionId, originalPath, reason: "quarantine-io-failed", error });
+        throw restoreConflict(originalPath);
+      }
+    }
+    if (await restorePathOccupied(originalPath)) {
+      report({ code: "orphan-preserved", sessionId, originalPath, reason: "candidate-identity-changed" });
+      throw restoreConflict(originalPath);
+    }
+  }
+  const source = requireSessionSnapshot(await readSessionFileSnapshot(archivePath));
+  await mkdir(dirname(originalPath), { recursive: true });
+  try {
+    await publishSessionFile(source, originalPath, changed);
+  } catch (error: unknown) {
+    if (isNodeErrorWithCode(error, "EEXIST")) throw restoreConflict(originalPath);
+    throw error;
+  }
+  return source;
+}
+
+async function restorePathOccupied(path: string): Promise<boolean> {
+  try {
+    await lstat(path);
+    return true;
+  } catch (error: unknown) {
+    if (isNodeErrorWithCode(error, "ENOENT")) return false;
+    throw error;
+  }
+}
+
+function restoreConflict(originalPath: string): Error {
+  return new Error(`Cannot restore archived session because a session already exists at ${originalPath}`);
+}
+
+function archiveConflict(archivePath: string): Error {
+  return new Error(`Cannot archive session because a different file already exists at ${archivePath}`);
+}
+
+function requireSessionSnapshot(result: SessionFileReadResult): SessionFileSnapshot {
+  if (result.status === "read") return result.snapshot;
+  if (result.error instanceof Error) throw result.error;
+  if (result.error !== undefined) throw new Error("Session file read failed", { cause: result.error });
+  throw new Error(`Unable to read session file: ${result.reason}`);
+}
+
+function verifyArchiveCopy(source: SessionFileSnapshot, archive: SessionFileSnapshot, archivePath: string): void {
+  if (source.byteLength !== archive.byteLength || source.sha256 !== archive.sha256) throw archiveConflict(archivePath);
+}
+
+function compareAffectedRecords(
+  observed: SessionArchiveFile,
+  intended: SessionArchiveFile,
+  previous: SessionArchiveFile | undefined,
+  sessionIds: readonly string[],
+): SessionArchiveIndexState {
+  const matches = (expected: SessionArchiveFile): boolean => sessionIds.every((sessionId) =>
+    JSON.stringify(observed.sessions.find((record) => record.sessionId === sessionId)) ===
+    JSON.stringify(expected.sessions.find((record) => record.sessionId === sessionId)));
+  if (matches(intended)) return "intended";
+  if (previous === undefined) return "unknown";
+  if (matches(previous)) return "previous";
+  return "mixed";
 }
 
 async function pathExists(path: string): Promise<boolean> {
