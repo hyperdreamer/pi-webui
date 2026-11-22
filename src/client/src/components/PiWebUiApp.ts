@@ -1577,6 +1577,7 @@ export class PiWebUiApp extends LitElement {
       if (!isCurrent()) return;
       console.warn("Failed to activate browser notification target", error);
       this.setState({ error: "Could not open the session for this browser notification." });
+      throw error;
     } finally {
       this.routeRestoreDepth = Math.max(0, this.routeRestoreDepth - 1);
       if (this.browserNotificationRouteDeferral === owner) this.browserNotificationRouteDeferral = undefined;
@@ -1666,6 +1667,7 @@ export class PiWebUiApp extends LitElement {
   }
 
   private openWorkspaceTool(tool: QualifiedContributionId) {
+    this.cancelPendingNavigationSelection();
     if (tool === "core:workspace.terminal") this.terminalAutoStartWorkspaceId = this.state.selectedWorkspace?.id;
     this.setState({ workspaceTool: tool, mainView: tool });
     this.updateUrl();
@@ -1749,6 +1751,7 @@ export class PiWebUiApp extends LitElement {
       this.openWorkspaceTool(view);
       return;
     }
+    this.cancelPendingNavigationSelection();
     this.setState({ mainView: view });
     this.updateUrl();
     this.git.updatePolling();

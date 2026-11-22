@@ -237,6 +237,43 @@ describe("PiWebUiApp browser notifications", () => {
     expect(sessionsSpy).toHaveBeenCalled();
   });
 
+  it.each([
+    { label: "workspace tool", method: "openWorkspaceTool", view: "core:workspace.terminal" as const },
+    { label: "main view", method: "selectMainView", view: "chat" as const },
+  ])("user $label selection supersedes pending alert navigation", async ({ method, view }) => {
+    const fixture = activationFixture("https://pi.example.test/nested/pi-webui/");
+    const pendingSessions = deferred<SessionInfo[]>();
+    const sessionsSpy = vi.spyOn(sessionsApi, "sessions").mockImplementation(() => pendingSessions.promise);
+    const navigate = fixture.recording.options[0]?.navigate;
+    if (navigate === undefined) throw new Error("Browser notification navigation was not captured");
+
+    const activation = navigate(alertIdentity("remote", fixture.calls.targetSession));
+    await vi.waitFor(() => { expect(sessionsSpy).toHaveBeenCalled(); });
+    invokePrivateVoid(fixture.app, method, view);
+
+    expect(readRoute().view).toBe(view);
+    pendingSessions.resolve([fixture.calls.targetSession]);
+    await activation;
+    expect(appState(fixture.app).mainView).toBe(view);
+    expect(readRoute().view).toBe(view);
+  });
+
+  it("unexpected_alert_navigation_failure_rejects_to_the_browser_controller", async () => {
+    const fixture = activationFixture("https://pi.example.test/nested/pi-webui/");
+    const originalReplaceState = fixture.window.history.replaceState;
+    fixture.window.history.replaceState = (state: unknown, title: string, value: string | URL) => {
+      const next = new URL(String(value), fixture.location.href);
+      if (next.searchParams.has("project")) throw new Error("simulated target route write failure");
+      originalReplaceState(state, title, value);
+    };
+    const navigate = fixture.recording.options[0]?.navigate;
+    if (navigate === undefined) throw new Error("Browser notification navigation was not captured");
+
+    await expect(navigate(alertIdentity("remote", fixture.calls.targetSession)))
+      .rejects.toThrow("simulated target route write failure");
+    expect(appState(fixture.app).error).toBe("Could not open the session for this browser notification.");
+  });
+
   it("click_route_preserves_nested_mount_and_encoding", async () => {
     const fixture = activationFixture("https://pi.example.test/nested/pi-webui/?settings=general", "encoded");
     const navigate = fixture.recording.options[0]?.navigate;
