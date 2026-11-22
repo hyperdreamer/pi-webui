@@ -757,6 +757,10 @@ interface PendingSessionOpen {
   promise: Promise<ActiveSession<PiSessionRuntime>>;
 }
 
+interface SessionOpenAdmission {
+  readonly admittedBeforeDisposal: true;
+}
+
 interface CreateSessionRuntimeOptions
   extends Pick<
     InternalStartSessionOptions,
@@ -1442,9 +1446,10 @@ export class PiSessionService implements SessionRouteService {
               return this.metadataWriteSuppressionReason(owner);
             }
             const sessionId = manager.getSessionId();
+            if (this.archivingSessionIds.has(sessionId)) return "archiving";
             if (this.closingSessionIds.has(sessionId) || this.serviceDisposing)
               return "retired";
-            return this.archivingSessionIds.has(sessionId) ? "archiving" : undefined;
+            return undefined;
           },
           this.logger
         );
@@ -1700,26 +1705,58 @@ export class PiSessionService implements SessionRouteService {
   private metadataWriteSuppressionReason(
     session: PiAgentSession
   ): MetadataWriteSuppressionReason | undefined {
-    if (this.retiredSessions.has(session)) return "retired";
-    return this.archivingSessionIds.has(session.sessionId)
-      ? "archiving"
-      : undefined;
+    if (this.archivingSessionIds.has(session.sessionId)) return "archiving";
+    return this.retiredSessions.has(session) ? "retired" : undefined;
   }
 
   private sessionWritable(session: PiAgentSession): boolean {
     return this.metadataWriteSuppressionReason(session) === undefined;
   }
 
-  private assertSessionManagerWritable(manager: PiSessionManager): void {
+  private assertServiceAcceptingOpen(
+    admission?: SessionOpenAdmission
+  ): void {
+    if (
+      this.serviceDisposing &&
+      admission?.admittedBeforeDisposal !== true
+    )
+      throw new Error("Session service is disposing");
+  }
+
+  private beginSessionOpenAdmission(): SessionOpenAdmission {
+    this.assertServiceAcceptingOpen();
+    return { admittedBeforeDisposal: true };
+  }
+
+  private assertSessionManagerWritable(
+    manager: PiSessionManager,
+    admission?: SessionOpenAdmission
+  ): void {
     this.assertArchiveInactive(manager.getSessionId());
+    this.assertServiceAcceptingOpen(admission);
+  }
+
+  private assertSessionCreationAllowed(
+    session: PiAgentSession,
+    admission?: SessionOpenAdmission
+  ): void {
+    const reason = this.metadataWriteSuppressionReason(session);
+    if (reason === "archiving")
+      throw new Error("Session archive or restore is in progress. Try again when it finishes.");
+    if (reason === "retired") {
+      if (
+        this.sessionRetirementCauses.get(session) === "disposal" &&
+        admission?.admittedBeforeDisposal === true
+      )
+        return;
+      throw new Error("Session runtime is retired. Open the session again to continue.");
+    }
+    this.assertServiceAcceptingOpen(admission);
   }
 
   private assertSessionWritable(session: PiAgentSession): void {
     const reason = this.metadataWriteSuppressionReason(session);
-    if (
-      reason === "retired" &&
-      this.sessionRetirementCauses.get(session) !== "disposal"
-    )
+    if (reason === "retired")
       throw new Error("Session runtime is retired. Open the session again to continue.");
     if (reason === "archiving")
       throw new Error("Session archive or restore is in progress. Try again when it finishes.");
@@ -2260,6 +2297,7 @@ export class PiSessionService implements SessionRouteService {
     cwd: string,
     options: InternalStartSessionOptions
   ): Promise<ClientSession> {
+    this.assertServiceAcceptingOpen();
     const active = await this.create(
       this.sessionManager.create(
         cwd,
@@ -2785,6 +2823,7 @@ export class PiSessionService implements SessionRouteService {
   private async getOrOpenTrackedSubsession(
     sessionId: string
   ): Promise<PiAgentSession> {
+    this.assertServiceAcceptingOpen();
     this.assertArchiveInactive(sessionId);
     const link = this.subsessionLinks.get(sessionId);
     if (link === undefined) throw new Error("Session not found");
@@ -2795,7 +2834,7 @@ export class PiSessionService implements SessionRouteService {
     const childSessionFile = link.childSessionFile;
     if (childSessionFile === undefined) throw new Error("Session not found");
     const ref = link.cwd === undefined ? sessionId : { id: sessionId, cwd: link.cwd };
-    const opened = await this.reserveSessionOpen(ref, "lookup", async () => {
+    const opened = await this.reserveSessionOpen(ref, "lookup", async (admission) => {
       const header = await readSessionHeaderSummary(childSessionFile);
       this.assertArchiveInactive(sessionId);
       if (
@@ -2814,7 +2853,7 @@ export class PiSessionService implements SessionRouteService {
       );
       const cwd = link.cwd ?? match?.cwd ?? header.cwd;
       if (cwd === undefined) throw new Error("Session not found");
-      return this.openVerifiedSession(sessionId, cwd, childSessionFile);
+      return this.openVerifiedSession(sessionId, cwd, childSessionFile, admission);
     });
     return opened.runtime.session;
   }
@@ -2902,6 +2941,7 @@ export class PiSessionService implements SessionRouteService {
     parentSessionId: string,
     childSessionId: string
   ): Promise<PiAgentSession> {
+    this.assertServiceAcceptingOpen();
     this.assertArchiveInactive(parentSessionId);
     const link = this.subsessionLinks.get(childSessionId);
     if (link?.parentSessionId !== parentSessionId)
@@ -2917,7 +2957,7 @@ export class PiSessionService implements SessionRouteService {
       throw new Error(
         `Parent session ${parentSessionId} is not available for subsession notification`
       );
-    const opened = await this.reserveSessionOpen(parentSessionId, "lookup", async () => {
+    const opened = await this.reserveSessionOpen(parentSessionId, "lookup", async (admission) => {
       const header = await readSessionHeaderSummary(parentSessionFile);
       this.assertArchiveInactive(parentSessionId);
       if (header?.id !== parentSessionId)
@@ -2934,7 +2974,7 @@ export class PiSessionService implements SessionRouteService {
         throw new Error(
           `Parent session ${parentSessionId} is not available for subsession notification`
         );
-      return this.openVerifiedSession(parentSessionId, cwd, parentSessionFile);
+      return this.openVerifiedSession(parentSessionId, cwd, parentSessionFile, admission);
     });
     return opened.runtime.session;
   }
@@ -4895,23 +4935,27 @@ export class PiSessionService implements SessionRouteService {
     ref: PiSessionLookup,
     options: Pick<CreateSessionRuntimeOptions, "notificationGeneration"> = {}
   ): Promise<ActiveSession<PiSessionRuntime>> {
+    this.assertServiceAcceptingOpen();
     this.assertArchiveInactive(sessionIdFromLookup(ref));
     const active = this.activeForLookup(ref);
     if (active !== undefined) {
       this.assertArchiveInactive(active.runtime.session.sessionId);
       return active;
     }
-    return this.reserveSessionOpen(ref, "lookup", () =>
-      this.resolveActiveSession(ref, options)
+    return this.reserveSessionOpen(ref, "lookup", (admission) =>
+      this.resolveActiveSession(ref, options, admission)
     );
   }
 
   private async resolveActiveSession(
     ref: PiSessionLookup,
-    options: Pick<CreateSessionRuntimeOptions, "notificationGeneration">
+    options: Pick<CreateSessionRuntimeOptions, "notificationGeneration">,
+    admission: SessionOpenAdmission
   ): Promise<ActiveSession<PiSessionRuntime>> {
+    this.assertServiceAcceptingOpen(admission);
     this.assertArchiveInactive(sessionIdFromLookup(ref));
     const archived = await this.getArchived(ref);
+    this.assertServiceAcceptingOpen(admission);
     this.assertArchiveInactive(sessionIdFromLookup(ref));
     if (archived?.archivePath !== undefined) {
       this.assertArchiveInactive(archived.sessionId);
@@ -4920,7 +4964,8 @@ export class PiSessionService implements SessionRouteService {
         archived.sessionId,
         archived.cwd,
         () => this.sessionManager.open(archivePath),
-        { notifications: "disabled" }
+        { notifications: "disabled" },
+        admission
       );
     }
 
@@ -4938,29 +4983,34 @@ export class PiSessionService implements SessionRouteService {
       match.id,
       match.cwd,
       () => this.sessionManager.open(match.path),
-      options
+      options,
+      admission
     );
   }
 
   private openVerifiedSession(
     sessionId: string,
     cwd: string,
-    sessionFile: string
+    sessionFile: string,
+    admission?: SessionOpenAdmission
   ): Promise<ActiveSession<PiSessionRuntime>> {
+    this.assertServiceAcceptingOpen(admission);
     this.assertArchiveInactive(sessionId);
     const active = this.active.get(sessionId);
     // A tracked link authorizes its validated file even when a copied transcript
     // with the same id already has a runtime.
     if (active !== undefined && !activeSessionFileMatches(active, sessionFile)) {
-      return this.reserveSessionOpen({ id: sessionId, cwd }, "resolved", () => {
+      return this.reserveSessionOpen({ id: sessionId, cwd }, "resolved", (openAdmission) => {
         this.assertArchiveInactive(sessionId);
-        return this.create(this.sessionManager.open(sessionFile), cwd);
-      });
+        return this.create(this.sessionManager.open(sessionFile), cwd, {}, openAdmission);
+      }, admission);
     }
     return this.openExistingSession(
       sessionId,
       cwd,
-      () => this.sessionManager.open(sessionFile)
+      () => this.sessionManager.open(sessionFile),
+      {},
+      admission
     );
   }
 
@@ -4971,26 +5021,36 @@ export class PiSessionService implements SessionRouteService {
     options: Pick<
       CreateSessionRuntimeOptions,
       "notificationGeneration" | "notifications"
-    > = {}
+    > = {},
+    admission?: SessionOpenAdmission
   ): Promise<ActiveSession<PiSessionRuntime>> {
+    this.assertServiceAcceptingOpen(admission);
     this.assertArchiveInactive(sessionId);
     const active = this.active.get(sessionId);
-    if (active !== undefined && lookupMatchesActiveSession({ id: sessionId, cwd }, active))
+    if (active !== undefined && lookupMatchesActiveSession({ id: sessionId, cwd }, active)) {
+      this.assertSessionCreationAllowed(active.runtime.session, admission);
       return Promise.resolve(active);
+    }
 
-    return this.reserveSessionOpen({ id: sessionId, cwd }, "resolved", () => {
+    return this.reserveSessionOpen({ id: sessionId, cwd }, "resolved", (openAdmission) => {
+      this.assertServiceAcceptingOpen(openAdmission);
       this.assertArchiveInactive(sessionId);
       const manager = openSessionManager();
       this.assertArchiveInactive(sessionId);
-      return this.create(manager, cwd, options);
-    });
+      return this.create(manager, cwd, options, openAdmission);
+    }, admission);
   }
 
   private reserveSessionOpen(
     ref: PiSessionLookup,
     kind: "lookup" | "resolved",
-    open: () => Promise<ActiveSession<PiSessionRuntime>>
+    open: (
+      admission: SessionOpenAdmission
+    ) => Promise<ActiveSession<PiSessionRuntime>>,
+    inheritedAdmission?: SessionOpenAdmission
   ): Promise<ActiveSession<PiSessionRuntime>> {
+    const admission = inheritedAdmission ?? this.beginSessionOpenAdmission();
+    this.assertServiceAcceptingOpen(admission);
     const sessionId = sessionIdFromLookup(ref);
     const cwd = isPiSessionRef(ref) ? canonicalizeStoredCwd(ref.cwd) : null;
     const key = JSON.stringify([kind, cwd, sessionId]);
@@ -4999,7 +5059,7 @@ export class PiSessionService implements SessionRouteService {
 
     const pending: PendingSessionOpen = {
       sessionId,
-      promise: Promise.resolve().then(open),
+      promise: Promise.resolve().then(() => open(admission)),
     };
     pending.promise = pending.promise.finally(() => {
       if (this.pendingSessionOpens.get(key) === pending)
@@ -5054,13 +5114,14 @@ export class PiSessionService implements SessionRouteService {
   private async create(
     sessionManager: PiSessionManager,
     cwd: string,
-    options: CreateSessionRuntimeOptions = {}
+    options: CreateSessionRuntimeOptions = {},
+    admission?: SessionOpenAdmission
   ): Promise<ActiveSession<PiSessionRuntime>> {
-    this.assertSessionManagerWritable(sessionManager);
+    this.assertSessionManagerWritable(sessionManager, admission);
     const delegationToolsEnabled =
       options.creationProvenance !== "tracked-subsession" &&
       (await sessionAllowsDelegationTools(sessionManager, this.sessionManager));
-    this.assertSessionManagerWritable(sessionManager);
+    this.assertSessionManagerWritable(sessionManager, admission);
     let runtime = await this.createAgentRuntime(this.createRuntime, {
       cwd,
       agentDir: this.agentDir,
@@ -5128,7 +5189,7 @@ export class PiSessionService implements SessionRouteService {
       );
 
     try {
-      this.assertSessionWritable(runtime.session);
+      this.assertSessionCreationAllowed(runtime.session, admission);
       this.inspectAndCacheSessionModelPolicy(runtime.session);
       if (options.creationProvenance === "tracked-subsession") {
         await this.publishUnreadMutations(
@@ -5141,7 +5202,7 @@ export class PiSessionService implements SessionRouteService {
         await this.recoverSubsessionTrackingForOpenedSession(runtime.session);
       }
       await this.bindSessionExtensions(runtime.session, notificationGeneration);
-      this.assertSessionWritable(runtime.session);
+      this.assertSessionCreationAllowed(runtime.session, admission);
       runtime.setRebindSession(async (session) => {
         const priorGeneration = notificationGeneration;
         if (session !== boundSession) this.retireSession(boundSession);
@@ -5189,7 +5250,7 @@ export class PiSessionService implements SessionRouteService {
           throw error;
         }
       });
-      this.assertSessionWritable(runtime.session);
+      this.assertSessionCreationAllowed(runtime.session, admission);
       if (options.initializeModelPolicy?.kind === "complete-policy") {
         if (options.creationSource === undefined) {
           throw new Error(
@@ -5215,8 +5276,8 @@ export class PiSessionService implements SessionRouteService {
         throw new Error(
           "A session creation source requires a complete initial model policy"
         );
-      this.assertSessionWritable(runtime.session);
-      this.bindRuntime(active);
+      this.assertSessionCreationAllowed(runtime.session, admission);
+      this.bindRuntime(active, undefined, admission);
       if (
         notificationOwnership === "replacement" &&
         notificationGeneration !== undefined
@@ -5540,8 +5601,10 @@ export class PiSessionService implements SessionRouteService {
 
   private bindRuntime(
     active: ActiveSession<PiSessionRuntime>,
-    session: PiAgentSession = active.runtime.session
+    session: PiAgentSession = active.runtime.session,
+    admission?: SessionOpenAdmission
   ): void {
+    this.assertSessionCreationAllowed(session, admission);
     active.unsubscribe();
     for (const [sessionId, candidate] of this.active.entries()) {
       if (candidate === active) {
@@ -5562,7 +5625,6 @@ export class PiSessionService implements SessionRouteService {
       this.publishStatus(session);
       this.updateSubsessionTracking(session);
     });
-    this.assertSessionWritable(session);
     this.active.set(session.sessionId, active);
   }
 

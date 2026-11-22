@@ -1058,6 +1058,147 @@ describe("PiSessionService archive and restore lifecycle races", () => {
     }
   });
 
+  it("rejects status opens that begin after service disposal starts", async () => {
+    const fixture = await makeFixture();
+    const laterManager = SessionManager.create(fixture.cwd, fixture.sessionDirectory);
+    laterManager.appendMessage({ role: "user", content: "later open", timestamp: 3 });
+    const laterFile = laterManager.getSessionFile();
+    if (laterFile === undefined) throw new Error("Expected a later session transcript");
+    const current = fakeRuntime(fixture.manager.getSessionId(), {
+      sessionManager: fixture.manager,
+      sessionFile: fixture.sessionFile,
+    });
+    const later = fakeRuntime(laterManager.getSessionId(), {
+      sessionManager: laterManager,
+      sessionFile: laterFile,
+    });
+    const createAgentRuntime = vi.fn<NonNullable<PiSessionServiceDependencies["createAgentRuntime"]>>(
+      (_factory, options) => Promise.resolve(
+        options.sessionManager.getSessionId() === fixture.manager.getSessionId()
+          ? current.runtime
+          : later.runtime
+      )
+    );
+    const disposalStarted = deferred();
+    const releaseDisposal = deferred();
+    const disposeRuntime = current.runtime.dispose.bind(current.runtime);
+    current.runtime.dispose = async () => {
+      disposalStarted.resolve();
+      await releaseDisposal.promise;
+      await disposeRuntime();
+    };
+    const service = serviceFor(fixture, undefined, { createAgentRuntime });
+    await service.status({ id: current.session.sessionId, cwd: fixture.cwd });
+
+    const disposing = service.dispose();
+    try {
+      await disposalStarted.promise;
+      await expect(
+        service.status({ id: later.session.sessionId, cwd: fixture.cwd })
+      ).rejects.toThrow("Session service is disposing");
+      expect(createAgentRuntime).toHaveBeenCalledOnce();
+      expect(service.activeCount()).toBe(0);
+    } finally {
+      releaseDisposal.resolve();
+      await disposing;
+    }
+  });
+
+  it("rejects a model mutation resumed after its session is retired by disposal", async () => {
+    const fixture = await makeFixture();
+    const fake = fakeRuntime(fixture.manager.getSessionId(), {
+      sessionManager: fixture.manager,
+      sessionFile: fixture.sessionFile,
+    });
+    const refreshStarted = deferred();
+    const releaseRefresh = deferred();
+    const originalRefresh = testModelRuntime.refresh.bind(testModelRuntime);
+    const refresh = vi.spyOn(testModelRuntime, "refresh").mockImplementationOnce(async (options) => {
+      refreshStarted.resolve();
+      await releaseRefresh.promise;
+      return originalRefresh(options);
+    });
+    const setModel = vi.spyOn(fake.session, "setModel");
+    const service = serviceFor(fixture, fake.runtime);
+    const ref = { id: fake.session.sessionId, cwd: fixture.cwd };
+    await service.status(ref);
+
+    const changing = service.setModel(ref, testModel().provider, testModel().id);
+    try {
+      await refreshStarted.promise;
+      await service.dispose();
+      releaseRefresh.resolve();
+      await expect(changing).rejects.toThrow("Session runtime is retired");
+      expect(setModel).not.toHaveBeenCalled();
+      expect(refresh).toHaveBeenCalledOnce();
+    } finally {
+      releaseRefresh.resolve();
+      await Promise.allSettled([changing]);
+    }
+  });
+
+  it("gives an active archive marker precedence over disposal retirement", async () => {
+    const fixture = await makeFixture();
+    const sessionId = fixture.manager.getSessionId();
+    const originalBytes = await readFile(fixture.sessionFile);
+    const fake = fakeRuntime(sessionId, {
+      sessionManager: fixture.manager,
+      sessionFile: fixture.sessionFile,
+    });
+    const factoryStarted = deferred();
+    const releaseFactory = deferred();
+    let lifecycle: Parameters<NonNullable<PiSessionServiceDependencies["createAgentRuntime"]>>[1]["sessionWriteLifecycle"] | undefined;
+    const service = serviceFor(fixture, undefined, {
+      createAgentRuntime: async (_factory, options) => {
+        lifecycle = options.sessionWriteLifecycle;
+        factoryStarted.resolve();
+        await releaseFactory.promise;
+        return fake.runtime;
+      },
+    });
+    const ref = { id: sessionId, cwd: fixture.cwd };
+    const close = observeArchiveClose(service);
+    const opening = Promise.allSettled([service.status(ref)]);
+    await factoryStarted.promise;
+    const disposing = service.dispose();
+    let archiving: ReturnType<PiSessionService["archiveMany"]> | undefined;
+
+    try {
+      archiving = service.archiveMany([ref]);
+      await close.marked;
+      const write = vi.fn(() => fixture.manager.appendSessionInfo("archive admission probe"));
+      lifecycle?.decorate(fixture.manager);
+      lifecycle?.register(fake.session);
+      expect(
+        privateService(service).writeSessionMetadata(
+          fake.session,
+          "command session name",
+          write
+        )
+      ).toEqual({ status: "suppressed", reason: "archiving" });
+      expect(write).not.toHaveBeenCalled();
+
+      releaseFactory.resolve();
+      expect(await opening).toMatchObject([
+        {
+          status: "rejected",
+          reason: { message: "Session archive or restore is in progress. Try again when it finishes." },
+        },
+      ]);
+      expect(await archiving).toMatchObject({ archivedSessionIds: [sessionId], failures: [] });
+      await disposing;
+      expect(fake.calls.dispose).toBe(1);
+      expect(service.activeCount()).toBe(0);
+      const record = await fixture.archiveStore.get(sessionId);
+      if (record?.archivePath === undefined) throw new Error("Expected an archived transcript");
+      await expectPathMissing(fixture.sessionFile);
+      expect(await readFile(record.archivePath)).toEqual(originalBytes);
+    } finally {
+      releaseFactory.resolve();
+      await Promise.allSettled([opening, archiving, disposing]);
+    }
+  });
+
   it("guards initial and SDK-created replacement managers before their first append", async () => {
     const fixture = await makeFixture();
     const { service, runtime, observedManagers } = makeRealSdkService(fixture, {
