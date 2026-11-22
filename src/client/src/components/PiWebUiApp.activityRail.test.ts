@@ -137,6 +137,17 @@ describe("PiWebUiApp activity rail orchestration", () => {
     expect(Reflect.get(context, "onRefreshMemory")).toEqual(expect.any(Function));
   });
 
+  it("shares one session-links service across activity contexts", () => {
+    const app = createApp();
+    setAppState(app, selectedActivityState());
+
+    const first = createActivityRailContext(app);
+    const second = createActivityRailContext(app, "example:other");
+
+    expect(first.sessionLinks).toBeDefined();
+    expect(first.sessionLinks).toBe(second.sessionLinks);
+  });
+
   it("provides selected-workspace file and terminal helpers to activity contexts", () => {
     const app = createApp();
     setAppState(app, selectedActivityState());

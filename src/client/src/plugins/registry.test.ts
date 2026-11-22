@@ -235,6 +235,24 @@ describe("PluginRegistry", () => {
     expect(scopedHost.close).toHaveBeenCalledOnce();
   });
 
+  it("advertises the optional session-links capability", () => {
+    let capability: true | undefined;
+    const registry = new PluginRegistry();
+    registry.register({
+      id: "session-links",
+      plugin: {
+        apiVersion: 1,
+        name: "Session Links",
+        activate: (context) => {
+          capability = context.capabilities?.sessionLinks;
+          return { contributions: {} };
+        },
+      },
+    });
+
+    expect(capability).toBe(true);
+  });
+
   it("lets plugins fall back when activation capabilities are absent", () => {
     const plugin: PiWebUiPlugin = {
       apiVersion: 1,

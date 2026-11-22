@@ -28,6 +28,7 @@ import { ProjectCatalogController } from "../controllers/projectCatalogControlle
 import { RecentProjectController } from "../controllers/recentProjectController";
 import { ProjectActivityOwnershipCoordinator } from "../controllers/projectActivityOwnershipCoordinator";
 import { PiWebUiStatusController } from "../controllers/piWebUiStatusController";
+import { SessionLinksController, probeSessionLinkUrl, readSessionLinkUrl } from "../controllers/sessionLinksController";
 import { SessionController, isClientPendingStartSessionInfo, type StarterModelPolicyConfirmedEvent, type StarterModelPolicySubstitutionEvent } from "../controllers/sessionController";
 import { SessionNotificationController } from "../controllers/sessionNotificationController";
 import "./SessionNotificationTray";
@@ -291,6 +292,31 @@ export class PiWebUiApp extends LitElement {
       if (this.hostSpeechSurfaceVisible()) this.requestUpdate();
     },
   });
+  private readonly sessionLinks: SessionLinksController = new SessionLinksController({
+    links: (machineId, sessionId, cwd, signal) => sessionsApi.links({ id: sessionId, cwd }, machineId, signal),
+    artifactProbe: async (link, maxBytes, signal) => {
+      const snapshot = this.sessionLinks.snapshot();
+      try {
+        const locator = await sessionsApi.locator({ id: link.sessionId, cwd: snapshot.sessionCwd }, snapshot.machineId, signal);
+        if (locator.sessionId !== link.sessionId) return { ok: false, link, text: "", bytes: 0, truncated: false, error: { code: "session-mismatch" as const, message: "The session identity changed." } };
+        return await sessionsApi.artifactProbe(link, snapshot.machineId, locator.cwd, maxBytes, signal);
+      } catch {
+        return { ok: false, link, text: "", bytes: 0, truncated: false, error: { code: "unavailable" as const, message: "The session or file service is unavailable." } };
+      }
+    },
+    artifactRead: async (link, bypassCache, signal) => {
+      const snapshot = this.sessionLinks.snapshot();
+      try {
+        const locator = await sessionsApi.locator({ id: link.sessionId, cwd: snapshot.sessionCwd }, snapshot.machineId, signal);
+        if (locator.sessionId !== link.sessionId) return { ok: false, link, error: { code: "session-mismatch" as const, message: "The session identity changed." } };
+        return await sessionsApi.artifactRead(link, snapshot.machineId, locator.cwd, bypassCache, signal);
+      } catch {
+        return { ok: false, link, error: { code: "unavailable" as const, message: "The session or file service is unavailable." } };
+      }
+    },
+    urlProbe: probeSessionLinkUrl,
+    urlRead: readSessionLinkUrl,
+  });
   private readonly sessions: SessionController = new SessionController(
     () => this.state,
     (patch) => { this.setState(patch); },
@@ -300,6 +326,7 @@ export class PiWebUiApp extends LitElement {
       refreshProjectSessionCatalog: () => this.workspaces.refreshSessionLists(),
       refreshSessionLists: (cwds, machineId, intent) => this.workspaces.refreshSessionLists(cwds, machineId, intent),
       notifications: this.notifications,
+      selectedSessionObserver: this.sessionLinks,
       onSelectedSessionReady: ({ machineId, session }) => {
         void this.commitReadyChatAfterRender(machineId, session);
       },
@@ -3720,6 +3747,7 @@ export class PiWebUiApp extends LitElement {
       reloadSession: () => this.sessions.reloadSession(),
       deleteCachedNewSession: () => this.sessions.deleteCachedNewSession(),
       stopActiveWork: () => this.sessions.stopActiveWork(),
+      sessionLinks: this.sessionLinks,
     }, createContext);
     return createContext(origin);
   }
