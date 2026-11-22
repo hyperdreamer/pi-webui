@@ -325,6 +325,7 @@ describe("Pi session manager gateway orphan recovery", () => {
       expect(sessions).not.toEqual(
         expect.arrayContaining([expect.objectContaining({ id: "orphan" })]),
       );
+      expect(sessions.map((session) => session.path)).not.toContain(stubPath);
     }
     await expect(readFile(stubPath)).resolves.toEqual(stubBytes);
   });
@@ -382,6 +383,7 @@ describe("Pi session manager gateway orphan recovery", () => {
       expect(sessions).toEqual(
         expect.arrayContaining([expect.objectContaining({ id: "healthy-session" })]),
       );
+      expect(sessions.map((session) => session.path)).not.toContain(invalidPath);
     }
     await expect(readFile(invalidPath, "utf8")).resolves.toBe(invalidBytes);
   });
