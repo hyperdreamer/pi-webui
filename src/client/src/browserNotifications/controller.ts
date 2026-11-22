@@ -187,6 +187,8 @@ export class BrowserNotificationController implements BrowserNotificationControl
     if (this.disposed) return;
     this.closing = true;
     this.viewerChannel?.setClosing(true);
+    this.viewerChannel?.close();
+    this.viewerChannel = undefined;
     this.generation += 1;
     this.invalidatePendingQueries();
     this.emitChange();
@@ -206,7 +208,7 @@ export class BrowserNotificationController implements BrowserNotificationControl
     const persisted = "persisted" in event && event.persisted === true;
     if (persisted) {
       this.closing = false;
-      this.viewerChannel?.setClosing(false);
+      this.createViewerChannel();
     }
     this.expireQueues();
     void this.refreshAvailabilitySafely();

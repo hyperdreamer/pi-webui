@@ -50,6 +50,19 @@ describe("settings route helpers", () => {
     expect(parseSettingsSection("unknown")).toBeUndefined();
   });
 
+  it("notifications_settings_route_round_trips", () => {
+    expect(parseSettingsSection("notifications")).toBe("notifications");
+    const first = installWindow("https://pi.example.test/nested/pi-webui/?project=p1&session=s1#part");
+    writeSettingsSection("notifications");
+    expect(first.pushed).toEqual(["https://pi.example.test/nested/pi-webui/?project=p1&session=s1&settings=notifications#part"]);
+    const pushedUrl = first.pushed[0];
+    if (pushedUrl === undefined) throw new Error("Settings route was not written");
+    const second = installWindow(pushedUrl);
+    expect(readSettingsSection()).toBe("notifications");
+    writeSettingsSection(undefined, { replace: true });
+    expect(second.replaced).toEqual(["https://pi.example.test/nested/pi-webui/?project=p1&session=s1#part"]);
+  });
+
   it("reads the settings section from the current URL", () => {
     installWindow("http://localhost/app?project=p1&settings=shortcuts");
 
