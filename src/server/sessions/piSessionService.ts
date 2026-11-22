@@ -1449,6 +1449,7 @@ export class PiSessionService implements SessionRouteService {
         sessions.add(session);
         this.registeredSessionsById.set(session.sessionId, sessions);
         if (
+          this.serviceDisposing ||
           this.closingSessionIds.has(session.sessionId) ||
           this.archivingSessionIds.has(session.sessionId)
         )
@@ -2762,27 +2763,38 @@ export class PiSessionService implements SessionRouteService {
   private async getOrOpenTrackedSubsession(
     sessionId: string
   ): Promise<PiAgentSession> {
+    this.assertArchiveInactive(sessionId);
     const link = this.subsessionLinks.get(sessionId);
     if (link === undefined) throw new Error("Session not found");
 
     const active = this.activeChildForSubsessionLink(link);
     if (active !== undefined) return active.runtime.session;
 
-    if (link.childSessionFile !== undefined) {
+    const childSessionFile = link.childSessionFile;
+    if (childSessionFile === undefined) throw new Error("Session not found");
+    const ref = link.cwd === undefined ? sessionId : { id: sessionId, cwd: link.cwd };
+    const opened = await this.reserveSessionOpen(ref, "lookup", async () => {
+      const header = await readSessionHeaderSummary(childSessionFile);
+      this.assertArchiveInactive(sessionId);
       if (
-        !(await sessionFileHeaderMatches(link.childSessionFile, {
-          sessionId,
-          parentSessionFile: link.parentSessionFile,
-        }))
+        header?.id !== sessionId ||
+        (link.parentSessionFile !== undefined &&
+          (header.parentSession === undefined ||
+            !sessionPathsEqual(header.parentSession, link.parentSessionFile)))
       )
         throw new Error("Session not found");
-      const sessionManager = this.sessionManager.open(link.childSessionFile);
-      return (
-        await this.create(sessionManager, link.cwd ?? sessionManager.getCwd())
-      ).runtime.session;
-    }
-
-    throw new Error("Session not found");
+      const listed = link.cwd === undefined
+        ? (await this.sessionManager.listAll?.()) ?? []
+        : await this.sessionManager.list(link.cwd);
+      this.assertArchiveInactive(sessionId);
+      const match = listed.find((session) =>
+        session.id === sessionId && sessionPathsEqual(session.path, childSessionFile)
+      );
+      const cwd = link.cwd ?? match?.cwd ?? header.cwd;
+      if (cwd === undefined) throw new Error("Session not found");
+      return this.openVerifiedSession(sessionId, cwd, childSessionFile);
+    });
+    return opened.runtime.session;
   }
 
   private async subsessionSummaryFields(
@@ -2868,6 +2880,7 @@ export class PiSessionService implements SessionRouteService {
     parentSessionId: string,
     childSessionId: string
   ): Promise<PiAgentSession> {
+    this.assertArchiveInactive(parentSessionId);
     const link = this.subsessionLinks.get(childSessionId);
     if (link?.parentSessionId !== parentSessionId)
       throw new Error(
@@ -2882,17 +2895,26 @@ export class PiSessionService implements SessionRouteService {
       throw new Error(
         `Parent session ${parentSessionId} is not available for subsession notification`
       );
-    if (
-      (await readSessionHeaderSummary(parentSessionFile))?.id !==
-      parentSessionId
-    ) {
-      throw new Error(
-        `Parent session ${parentSessionId} is not available for subsession notification`
+    const opened = await this.reserveSessionOpen(parentSessionId, "lookup", async () => {
+      const header = await readSessionHeaderSummary(parentSessionFile);
+      this.assertArchiveInactive(parentSessionId);
+      if (header?.id !== parentSessionId)
+        throw new Error(
+          `Parent session ${parentSessionId} is not available for subsession notification`
+        );
+      const listed = (await this.sessionManager.listAll?.()) ?? [];
+      this.assertArchiveInactive(parentSessionId);
+      const match = listed.find((session) =>
+        session.id === parentSessionId && sessionPathsEqual(session.path, parentSessionFile)
       );
-    }
-    const sessionManager = this.sessionManager.open(parentSessionFile);
-    return (await this.create(sessionManager, sessionManager.getCwd())).runtime
-      .session;
+      const cwd = match?.cwd ?? header.cwd;
+      if (cwd === undefined)
+        throw new Error(
+          `Parent session ${parentSessionId} is not available for subsession notification`
+        );
+      return this.openVerifiedSession(parentSessionId, cwd, parentSessionFile);
+    });
+    return opened.runtime.session;
   }
 
   /**
@@ -4847,11 +4869,26 @@ export class PiSessionService implements SessionRouteService {
     ref: PiSessionLookup,
     options: Pick<CreateSessionRuntimeOptions, "notificationGeneration"> = {}
   ): Promise<ActiveSession<PiSessionRuntime>> {
+    this.assertArchiveInactive(sessionIdFromLookup(ref));
     const active = this.activeForLookup(ref);
-    if (active !== undefined) return active;
+    if (active !== undefined) {
+      this.assertArchiveInactive(active.runtime.session.sessionId);
+      return active;
+    }
+    return this.reserveSessionOpen(ref, "lookup", () =>
+      this.resolveActiveSession(ref, options)
+    );
+  }
 
+  private async resolveActiveSession(
+    ref: PiSessionLookup,
+    options: Pick<CreateSessionRuntimeOptions, "notificationGeneration">
+  ): Promise<ActiveSession<PiSessionRuntime>> {
+    this.assertArchiveInactive(sessionIdFromLookup(ref));
     const archived = await this.getArchived(ref);
+    this.assertArchiveInactive(sessionIdFromLookup(ref));
     if (archived?.archivePath !== undefined) {
+      this.assertArchiveInactive(archived.sessionId);
       const { archivePath } = archived;
       return this.openExistingSession(
         archived.sessionId,
@@ -4868,12 +4905,36 @@ export class PiSessionService implements SessionRouteService {
       : ((await this.sessionManager.listAll?.()) ?? []).find(
           (s) => s.id === ref || s.id.startsWith(ref)
         );
+    this.assertArchiveInactive(sessionIdFromLookup(ref));
     if (!match) throw new Error("Session not found");
+    this.assertArchiveInactive(match.id);
     return this.openExistingSession(
       match.id,
       match.cwd,
       () => this.sessionManager.open(match.path),
       options
+    );
+  }
+
+  private openVerifiedSession(
+    sessionId: string,
+    cwd: string,
+    sessionFile: string
+  ): Promise<ActiveSession<PiSessionRuntime>> {
+    this.assertArchiveInactive(sessionId);
+    const active = this.active.get(sessionId);
+    // A tracked link authorizes its validated file even when a copied transcript
+    // with the same id already has a runtime.
+    if (active !== undefined && !activeSessionFileMatches(active, sessionFile)) {
+      return this.reserveSessionOpen({ id: sessionId, cwd }, "resolved", () => {
+        this.assertArchiveInactive(sessionId);
+        return this.create(this.sessionManager.open(sessionFile), cwd);
+      });
+    }
+    return this.openExistingSession(
+      sessionId,
+      cwd,
+      () => this.sessionManager.open(sessionFile)
     );
   }
 
@@ -4886,16 +4947,33 @@ export class PiSessionService implements SessionRouteService {
       "notificationGeneration" | "notifications"
     > = {}
   ): Promise<ActiveSession<PiSessionRuntime>> {
-    const active = this.activeForLookup({ id: sessionId, cwd });
-    if (active !== undefined) return Promise.resolve(active);
+    this.assertArchiveInactive(sessionId);
+    const active = this.active.get(sessionId);
+    if (active !== undefined && lookupMatchesActiveSession({ id: sessionId, cwd }, active))
+      return Promise.resolve(active);
 
-    const key = JSON.stringify([canonicalizeStoredCwd(cwd), sessionId]);
+    return this.reserveSessionOpen({ id: sessionId, cwd }, "resolved", () => {
+      this.assertArchiveInactive(sessionId);
+      const manager = openSessionManager();
+      this.assertArchiveInactive(sessionId);
+      return this.create(manager, cwd, options);
+    });
+  }
+
+  private reserveSessionOpen(
+    ref: PiSessionLookup,
+    kind: "lookup" | "resolved",
+    open: () => Promise<ActiveSession<PiSessionRuntime>>
+  ): Promise<ActiveSession<PiSessionRuntime>> {
+    const sessionId = sessionIdFromLookup(ref);
+    const cwd = isPiSessionRef(ref) ? canonicalizeStoredCwd(ref.cwd) : null;
+    const key = JSON.stringify([kind, cwd, sessionId]);
     const existing = this.pendingSessionOpens.get(key);
     if (existing !== undefined) return existing.promise;
 
     const pending: PendingSessionOpen = {
       sessionId,
-      promise: this.create(openSessionManager(), cwd, options),
+      promise: Promise.resolve().then(open),
     };
     pending.promise = pending.promise.finally(() => {
       if (this.pendingSessionOpens.get(key) === pending)
@@ -4908,11 +4986,13 @@ export class PiSessionService implements SessionRouteService {
   private pendingSessionOpenPromises(
     sessionId?: string
   ): Promise<ActiveSession<PiSessionRuntime>>[] {
-    return [...this.pendingSessionOpens.values()]
-      .filter(
-        (pending) => sessionId === undefined || pending.sessionId === sessionId
-      )
-      .map((pending) => pending.promise);
+    return [...new Set(
+      [...this.pendingSessionOpens.values()]
+        .filter(
+          (pending) => sessionId === undefined || sessionId.startsWith(pending.sessionId)
+        )
+        .map((pending) => pending.promise)
+    )];
   }
 
   private async getArchived(
@@ -7808,6 +7888,7 @@ function trackedLinkParentFileMatches(
 
 interface SessionHeaderSummary {
   id: string;
+  cwd?: string;
   parentSession?: string;
 }
 
@@ -7828,9 +7909,11 @@ async function readSessionHeaderSummary(
       typeof header["id"] !== "string"
     )
       return undefined;
+    const cwd = getString(header, "cwd");
     const parentSession = getString(header, "parentSession");
     return {
       id: header["id"],
+      ...(cwd === undefined ? {} : { cwd }),
       ...(parentSession === undefined ? {} : { parentSession }),
     };
   } catch {
