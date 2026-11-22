@@ -263,6 +263,7 @@ const SESSION_LINK_MATCH_LIMIT = 1_000;
 const SESSION_LINK_MESSAGE_BYTE_LIMIT = 256 * 1024;
 const SESSION_LINK_TOTAL_BYTE_LIMIT = 64 * 1024 * 1024;
 const SESSION_LINK_SCAN_WALL_BUDGET_MS = 60_000;
+const SESSION_LINK_SCAN_YIELD_WORK = 32;
 
 function noop(): void {
   // Intentionally empty default unsubscribe callback.
@@ -2815,57 +2816,74 @@ export class PiSessionService implements SessionRouteService {
     const messages = historyMessages(session);
     const messageCount = messages.length;
 
+    throwIfSessionLinkScanAborted(signal);
     const deadline = this.now().getTime() + SESSION_LINK_SCAN_WALL_BUDGET_MS;
     const encoder = new TextEncoder();
     const linksByIdentity = new Map<string, SessionLinkRecord>();
     let totalBytes = 0;
     let truncated = false;
     let oldestScannedIndex = 0;
-    let stopped = false;
+    let scanStopped = false;
+    let workSinceYield = 0;
 
-    scanMessages: for (let messageIndex = messageCount - 1; messageIndex >= 0; messageIndex -= 1) {
+    for (let messageIndex = messageCount - 1; messageIndex >= 0; messageIndex -= 1) {
+      oldestScannedIndex = messageIndex;
       if (sessionLinkScanExpired(this.now, deadline)) {
         truncated = true;
-        oldestScannedIndex = messageIndex;
         break;
       }
       throwIfSessionLinkScanAborted(signal);
 
       const parts = projectVisibleParts(messages[messageIndex]);
       let messageBytes = 0;
+      let messageStopped = false;
       const partLimit = Math.min(parts.length, SESSION_LINK_PART_LIMIT);
+      const assistantTextParts: string[] = [];
+      let assistantTextLength = 0;
+      const evidenceCandidates: SessionLinkEvidenceCandidate[] = [];
+
       for (let partIndex = 0; partIndex < partLimit; partIndex += 1) {
         if (sessionLinkScanExpired(this.now, deadline)) {
           truncated = true;
-          oldestScannedIndex = messageIndex;
-          stopped = true;
+          scanStopped = true;
           break;
         }
         throwIfSessionLinkScanAborted(signal);
 
         const part = parts[partIndex];
         if (part === undefined) continue;
-        const partByteLength = encoder.encode(part.text).byteLength;
         const remainingMessageBytes = SESSION_LINK_MESSAGE_BYTE_LIMIT - messageBytes;
         const remainingTotalBytes = SESSION_LINK_TOTAL_BYTE_LIMIT - totalBytes;
-        const byteAllowance = Math.min(remainingMessageBytes, remainingTotalBytes);
-        if (byteAllowance <= 0) {
+        if (remainingMessageBytes <= 0) {
           truncated = true;
-          oldestScannedIndex = messageIndex;
-          stopped = true;
+          break;
+        }
+        if (remainingTotalBytes <= 0) {
+          truncated = true;
+          scanStopped = true;
           break;
         }
 
-        const text = partByteLength <= byteAllowance
-          ? part.text
-          : new TextDecoder().decode(Buffer.from(part.text, "utf8").subarray(0, byteAllowance), { stream: true });
+        const byteAllowance = Math.min(remainingMessageBytes, remainingTotalBytes);
+        const limited = limitSessionLinkText(part.text, byteAllowance, encoder);
+        const text = limited.text;
         const textBytes = encoder.encode(text).byteLength;
         messageBytes += textBytes;
         totalBytes += textBytes;
+        const assistantTextOffset = assistantTextLength;
+        if (part.source.kind === "assistant") {
+          assistantTextParts.push(text);
+          assistantTextLength += text.length;
+        }
         const matches = extractSessionLinks(text);
         const matchLimit = Math.min(matches.length, SESSION_LINK_MATCH_LIMIT);
 
         for (let matchIndex = 0; matchIndex < matchLimit; matchIndex += 1) {
+          workSinceYield += 1;
+          if (workSinceYield >= SESSION_LINK_SCAN_YIELD_WORK) {
+            workSinceYield = 0;
+            await yieldSessionLinkScan(signal);
+          }
           const match = matches[matchIndex];
           if (match === undefined) continue;
           const canonical = canonicalSessionLinkTarget(match.target);
@@ -2876,13 +2894,9 @@ export class PiSessionService implements SessionRouteService {
           if (existing === undefined) {
             if (linksByIdentity.size >= SESSION_LINK_ROW_LIMIT) {
               truncated = true;
-              oldestScannedIndex = messageIndex;
-              stopped = true;
+              scanStopped = true;
               break;
             }
-            const verification = part.source.kind === "assistant"
-              ? sessionLinkVerification(canonical.path, text, match.start, ordinal)
-              : undefined;
             const record: SessionLinkRecord = {
               id: createHash("sha256").update(canonical.identity).digest("hex"),
               target: canonical.target,
@@ -2893,53 +2907,74 @@ export class PiSessionService implements SessionRouteService {
               sessionId: session.sessionId,
               source: sessionLinkSource(part.source, part.toolName),
               ...(match.label === undefined ? {} : { label: match.label }),
-              ...(verification === undefined ? {} : { verification }),
             };
             linksByIdentity.set(canonical.identity, record);
-            continue;
-          }
-
-          existing.occurrences += 1;
-          if (compareSessionLinkOrdinal(ordinal, existing.firstOrdinal) < 0) existing.firstOrdinal = ordinal;
-          if (compareSessionLinkOrdinal(ordinal, existing.lastOrdinal) > 0) {
-            existing.lastOrdinal = ordinal;
-            existing.target = canonical.target;
-            existing.kind = canonical.kind;
-            existing.source = sessionLinkSource(part.source, part.toolName);
-            if (match.label === undefined) delete existing.label;
-            else existing.label = match.label;
+          } else {
+            existing.occurrences += 1;
+            if (compareSessionLinkOrdinal(ordinal, existing.firstOrdinal) < 0) existing.firstOrdinal = ordinal;
+            if (compareSessionLinkOrdinal(ordinal, existing.lastOrdinal) > 0) {
+              existing.lastOrdinal = ordinal;
+              existing.target = canonical.target;
+              existing.kind = canonical.kind;
+              existing.source = sessionLinkSource(part.source, part.toolName);
+              if (match.label === undefined) delete existing.label;
+              else existing.label = match.label;
+            }
           }
 
           if (part.source.kind === "assistant") {
-            const verification = sessionLinkVerification(canonical.path, text, match.start, ordinal);
-            if (verification !== undefined && (existing.verification === undefined || compareSessionLinkOrdinal(verification.ordinal, existing.verification.ordinal) > 0)) {
-              existing.verification = verification;
-            }
+            evidenceCandidates.push({
+              identity: canonical.identity,
+              path: canonical.path,
+              matchStart: assistantTextOffset + match.start,
+              ordinal,
+            });
           }
         }
 
-        if (stopped) break;
+        if (scanStopped) break;
         const lastMatch = matches.at(-1);
         const sourceTruncatedMatches = matches.length === SESSION_LINK_MATCH_LIMIT
           && lastMatch !== undefined
           && extractSessionLinks(text.slice(lastMatch.end)).length > 0;
-        const textWasClipped = partByteLength > byteAllowance;
-        if (sourceTruncatedMatches || textWasClipped) {
+        if (sourceTruncatedMatches) truncated = true;
+        if (limited.truncated) {
           truncated = true;
-          oldestScannedIndex = messageIndex;
-          stopped = true;
-          break;
+          if (remainingTotalBytes <= remainingMessageBytes) scanStopped = true;
+          else messageStopped = true;
+        }
+        if (sourceTruncatedMatches) {
+          workSinceYield += 1;
+          if (workSinceYield >= SESSION_LINK_SCAN_YIELD_WORK) {
+            workSinceYield = 0;
+            await yieldSessionLinkScan(signal);
+          }
+        }
+        if (scanStopped || messageStopped) break;
+
+        workSinceYield += 1;
+        if (workSinceYield >= SESSION_LINK_SCAN_YIELD_WORK) {
+          workSinceYield = 0;
+          await yieldSessionLinkScan(signal);
         }
       }
 
-      if (stopped) break;
-      if (parts.length > SESSION_LINK_PART_LIMIT) {
-        truncated = true;
-        oldestScannedIndex = messageIndex;
-        break scanMessages;
+      if (parts.length > SESSION_LINK_PART_LIMIT) truncated = true;
+      const assistantText = assistantTextParts.join("");
+      for (const candidate of evidenceCandidates) {
+        const verification = sessionLinkVerification(candidate.path, assistantText, candidate.matchStart, candidate.ordinal);
+        if (verification === undefined) continue;
+        const record = linksByIdentity.get(candidate.identity);
+        if (record !== undefined && (record.verification === undefined || compareSessionLinkOrdinal(verification.ordinal, record.verification.ordinal) > 0)) {
+          record.verification = verification;
+        }
       }
+
+      if (scanStopped) break;
+      await yieldSessionLinkScan(signal);
     }
 
+    throwIfSessionLinkScanAborted(signal);
     const links = [...linksByIdentity.values()].sort((left, right) =>
       compareSessionLinkOrdinal(left.lastOrdinal, right.lastOrdinal)
       || left.id.localeCompare(right.id),
@@ -7664,6 +7699,35 @@ function buildPromptOptions(
 
 function stringValue(value: unknown): string {
   return typeof value === "string" ? value : "";
+}
+
+interface SessionLinkEvidenceCandidate {
+  identity: string;
+  path: string;
+  matchStart: number;
+  ordinal: SessionLinkOrdinal;
+}
+
+function limitSessionLinkText(text: string, maxBytes: number, encoder: TextEncoder): { text: string; truncated: boolean } {
+  const bytes = encoder.encode(text);
+  if (bytes.byteLength <= maxBytes) return { text, truncated: false };
+  if (maxBytes <= 0) return { text: "", truncated: true };
+
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  for (let byteLength = maxBytes; byteLength > 0; byteLength -= 1) {
+    try {
+      return { text: decoder.decode(bytes.subarray(0, byteLength)), truncated: true };
+    } catch {
+      // Back up over an incomplete trailing UTF-8 sequence.
+    }
+  }
+  return { text: "", truncated: true };
+}
+
+function yieldSessionLinkScan(signal: AbortSignal | undefined): Promise<void> {
+  return new Promise<void>((resolve) => setImmediate(resolve)).then(() => {
+    throwIfSessionLinkScanAborted(signal);
+  });
 }
 
 function compareSessionLinkOrdinal(left: SessionLinkOrdinal, right: SessionLinkOrdinal): number {

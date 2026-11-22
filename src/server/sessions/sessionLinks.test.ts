@@ -240,11 +240,81 @@ describe("PiSessionService session links", () => {
     await service.dispose();
   });
 
-  it("rejects an aborted scan without producing a response", async () => {
-    const { service } = serviceWith("full-session-id", [assistant("/tmp/a.txt")]);
+  it("rejects cancellation while a large scan is yielding", async () => {
+    const content = `/tmp/repeated.txt ${"x".repeat(100_000)}`;
+    const branch = Array.from({ length: 256 }, (_, index) => assistant(content, `large-${String(index)}`));
     const aborted = new AbortController();
-    aborted.abort(new Error("scan stopped"));
-    await expect(service.sessionLinks({ id: "full-session-id", cwd: "/repo" }, aborted.signal)).rejects.toThrow("scan stopped");
+    let scheduled = false;
+    const now = () => {
+      if (!scheduled) {
+        scheduled = true;
+        setImmediate(() => { aborted.abort(new Error("scan stopped during scan")); });
+      }
+      return new Date(0);
+    };
+    const { service } = serviceWith("yielding-cancellation", branch, { now });
+    const scan = service.sessionLinks({ id: "yielding-cancellation", cwd: "/repo" }, aborted.signal);
+    await expect(scan).rejects.toThrow("scan stopped during scan");
+    await service.dispose();
+  }, 15_000);
+
+  it("continues after per-part and per-message limits", async () => {
+    const repeated = Array.from({ length: 1001 }, () => "/tmp/repeated-limit.txt").join(" ");
+    const newest = message({
+      role: "assistant",
+      content: [
+        { type: "text", text: repeated },
+        { type: "text", text: "/tmp/next-part.txt" },
+      ],
+    }, "newest");
+    const byteLimited = assistant(`/tmp/newest-kept.txt ${"x".repeat(256 * 1024)} /tmp/newest-after.txt`, "byte-limited");
+    const { service: partService } = serviceWith("part-limit", [assistant("/tmp/older.txt", "older"), newest]);
+    const partResponse = await partService.sessionLinks({ id: "part-limit", cwd: "/repo" });
+    expect(partResponse.truncated).toBe(true);
+    expect(partResponse.links.find((link) => link.target === "/tmp/repeated-limit.txt")?.occurrences).toBe(1000);
+    expect(partResponse.links.map((link) => link.target)).toEqual(expect.arrayContaining(["/tmp/next-part.txt", "/tmp/older.txt"]));
+    await partService.dispose();
+
+    const { service: byteService } = serviceWith("message-limit", [assistant("/tmp/older-after-message.txt", "older"), byteLimited]);
+    const byteResponse = await byteService.sessionLinks({ id: "message-limit", cwd: "/repo" });
+    expect(byteResponse.truncated).toBe(true);
+    expect(byteResponse.links.map((link) => link.target)).toEqual(expect.arrayContaining(["/tmp/newest-kept.txt", "/tmp/older-after-message.txt"]));
+    expect(byteResponse.links.map((link) => link.target)).not.toContain("/tmp/newest-after.txt");
+    expect(byteResponse.oldestScannedIndex).toBe(0);
+    await byteService.dispose();
+
+    const { service: partsService } = serviceWith("parts-limit", [
+      assistant("/tmp/older-after-parts.txt", "older"),
+      message({
+        role: "assistant",
+        content: Array.from({ length: 1001 }, () => ({ type: "text", text: "/tmp/repeated-part-limit.txt" })),
+      }, "parts"),
+    ]);
+    const partsResponse = await partsService.sessionLinks({ id: "parts-limit", cwd: "/repo" });
+    expect(partsResponse.truncated).toBe(true);
+    expect(partsResponse.links.map((link) => link.target)).toEqual(expect.arrayContaining(["/tmp/repeated-part-limit.txt", "/tmp/older-after-parts.txt"]));
+    expect(partsResponse.links.find((link) => link.target === "/tmp/repeated-part-limit.txt")?.occurrences).toBe(1000);
+    expect(partsResponse.oldestScannedIndex).toBe(0);
+    await partsService.dispose();
+  });
+
+  it("carries assistant evidence across visible text parts", async () => {
+    const { service } = serviceWith("split-evidence", [assistant([
+      { type: "text", text: `[graph](${progressPath})\n` },
+      { type: "text", text: `Fingerprint: sha256:${F}` },
+    ])]);
+    const response = await service.sessionLinks({ id: "split-evidence", cwd: "/repo" });
+    expect(response.links[0]).toMatchObject({
+      verification: { digest: D, fingerprint: F, ordinal: { message: 0, part: 0, match: 0 } },
+    });
+    await service.dispose();
+  });
+
+  it("rejects a pre-aborted empty scan", async () => {
+    const { service } = serviceWith("empty-aborted", []);
+    const aborted = new AbortController();
+    aborted.abort(new Error("empty scan stopped"));
+    await expect(service.sessionLinks({ id: "empty-aborted", cwd: "/repo" }, aborted.signal)).rejects.toThrow("empty scan stopped");
     await service.dispose();
   });
 });
