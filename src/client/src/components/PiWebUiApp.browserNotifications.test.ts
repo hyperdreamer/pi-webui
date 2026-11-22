@@ -12,6 +12,7 @@ import type {
 import type { BrowserAlertSessionIdentity } from "../browserNotifications/completionCandidates";
 import type { BrowserRealtimeEvent } from "../sessionSocket";
 import { readRoute } from "../route";
+import { isTemplateResult, templateValueAfterMarker } from "../templateInspection.testSupport";
 import { PiWebUiApp, type PiWebUiAppDependencies } from "./PiWebUiApp";
 
 afterEach(() => {
@@ -256,6 +257,75 @@ describe("PiWebUiApp browser notifications", () => {
     await activation;
     expect(appState(fixture.app).mainView).toBe(view);
     expect(readRoute().view).toBe(view);
+  });
+
+  it("recent project selection supersedes a pending alert navigation", async () => {
+    const fixture = activationFixture("https://pi.example.test/nested/pi-webui/");
+    const pendingSessions = deferred<SessionInfo[]>();
+    const sessionsSpy = vi.spyOn(sessionsApi, "sessions").mockImplementation(() => pendingSessions.promise);
+    const navigate = fixture.recording.options[0]?.navigate;
+    if (navigate === undefined) throw new Error("Browser notification navigation was not captured");
+
+    const userProject = projectRecord("user-project", "/user-project");
+    const userWorkspace = workspaceRecord("user-workspace", userProject.id, userProject.path);
+    const userSession = session("user-session", userWorkspace.path);
+    const workspaces: unknown = Reflect.get(fixture.app, "workspaces");
+    if (typeof workspaces !== "object" || workspaces === null) throw new Error("Workspace controller is unavailable");
+    if (!Reflect.set(workspaces, "selectProject", (project: Project) => {
+      updateAppState(fixture.app, {
+        selectedProject: project,
+        selectedWorkspace: userWorkspace,
+        selectedSession: userSession,
+      });
+      invokePrivateVoid(fixture.app, "updateUrl");
+    })) throw new Error("Could not stub project selection");
+
+    const activation = navigate(alertIdentity("remote", fixture.calls.targetSession));
+    await vi.waitFor(() => { expect(sessionsSpy).toHaveBeenCalled(); });
+
+    // This node-environment fixture cannot render a DOM. Inspect the specific
+    // Recent Projects binding to exercise its selection and route effects.
+    const rendered = invokePrivate(fixture.app, "renderRecentProjectsTab");
+    if (!isTemplateResult(rendered)) throw new Error("Recent Projects did not render a template");
+    const openRegistered: unknown = templateValueAfterMarker(rendered, ".onOpenRegistered=");
+    if (typeof openRegistered !== "function") throw new Error("Recent Projects open action is unavailable");
+    Reflect.apply(openRegistered, undefined, [userProject]);
+
+    expect(readRoute().projectId).toBe(userProject.id);
+    pendingSessions.resolve([fixture.calls.targetSession]);
+    await activation;
+    expect(appState(fixture.app).selectedProject).toEqual(userProject);
+    expect(appState(fixture.app).selectedSession).toEqual(userSession);
+    expect(readRoute()).toMatchObject({ projectId: userProject.id, workspaceId: userWorkspace.id, sessionId: userSession.id });
+  });
+
+  it.each([
+    { supersede: false, expectedNotice: "start-failed" },
+    { supersede: true, expectedNotice: undefined },
+  ])("navigation start failure respects newer navigation (superseded: $supersede)", async ({ supersede, expectedNotice }) => {
+    const { app } = createApp();
+    const project = projectRecord("project", "/repo");
+    const workspace = workspaceRecord("workspace", project.id, project.path);
+    installSelectedState(app, session("selected", workspace.path), project, workspace, "navigation");
+    const sessions: unknown = Reflect.get(app, "sessions");
+    if (typeof sessions !== "object" || sessions === null) throw new Error("Session controller is unavailable");
+    let rejectStart: ((reason: Error) => void) | undefined;
+    const startRequest = new Promise<boolean>((_resolve, reject) => { rejectStart = reject; });
+    if (!Reflect.set(sessions, "startSession", () => startRequest)) throw new Error("Could not stub session start");
+    Object.defineProperty(app, "updateComplete", { configurable: true, value: Promise.resolve(true) });
+    vi.stubGlobal("requestAnimationFrame", (callback: FrameRequestCallback) => { callback(0); return 1; });
+
+    const start = invokePrivatePromise(app, "startSessionFromNavigation");
+    expect(appState(app).mainView).toBe("chat");
+    if (supersede) invokePrivateVoid(app, "selectMainView", "navigation");
+    if (rejectStart === undefined) throw new Error("Session start did not begin");
+    rejectStart(new Error("session daemon offline"));
+    await start;
+    await Promise.resolve();
+    await Promise.resolve();
+    const notice: unknown = Reflect.get(app, "starterNotice");
+    if (expectedNotice === undefined) expect(notice).toBeUndefined();
+    else expect(notice).toMatchObject({ kind: expectedNotice, message: "Could not start the session. session daemon offline" });
   });
 
   it("unexpected_alert_navigation_failure_rejects_to_the_browser_controller", async () => {

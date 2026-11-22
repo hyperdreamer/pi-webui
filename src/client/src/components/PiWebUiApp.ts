@@ -1746,12 +1746,12 @@ export class PiWebUiApp extends LitElement {
     return `${selectedMachineId(this.state)}:${workspace.path}`;
   }
 
-  private selectMainView(view: AppState["mainView"]) {
+  private selectMainView(view: AppState["mainView"], options?: { preserveNavigationSelection?: boolean }): void {
     if (view !== "navigation" && view !== "chat") {
       this.openWorkspaceTool(view);
       return;
     }
-    this.cancelPendingNavigationSelection();
+    if (options?.preserveNavigationSelection !== true) this.cancelPendingNavigationSelection();
     this.setState({ mainView: view });
     this.updateUrl();
     this.git.updatePolling();
@@ -2139,7 +2139,10 @@ export class PiWebUiApp extends LitElement {
         .workspacesByProjectId=${this.state.workspacesByProjectId}
         .activities=${this.state.workspaceActivities}
         .selectedProjectId=${this.state.selectedProject?.id}
-        .onOpenRegistered=${(project: Project) => { void this.workspaces.selectProject(project); }}
+        .onOpenRegistered=${(project: Project) => {
+          this.cancelPendingNavigationSelection();
+          void this.workspaces.selectProject(project);
+        }}
         .onOpenClosed=${(entry: RecentProjectEntry, restoreFocus: () => void) => {
           this.openRecentProjectDialog(entry, "closed-actions", restoreFocus, restoreFocus);
         }}
@@ -2991,10 +2994,13 @@ export class PiWebUiApp extends LitElement {
     const isCurrentSelection = () => seq === this.navigationSelectionSeq;
 
     this.navigationSections.advanceAfterSelection("sessions");
-    await this.startSessionAndOpenChat(isCurrentSelection);
+    await this.startSessionAndOpenChat(isCurrentSelection, { preserveNavigationSelection: true });
   }
 
-  private async startSessionAndOpenChat(shouldComplete: () => boolean = () => true): Promise<void> {
+  private async startSessionAndOpenChat(
+    shouldComplete: () => boolean = () => true,
+    options?: { preserveNavigationSelection?: boolean },
+  ): Promise<void> {
     const workspace = this.state.selectedWorkspace;
     if (workspace === undefined) return;
     const startMachineId = selectedMachineId(this.state);
@@ -3046,7 +3052,7 @@ export class PiWebUiApp extends LitElement {
         this.publishStarterNotice(starterFailureNotice("start-failed", `Could not start the session. ${errorMessage(error)}`, scope));
       }
     });
-    if (shouldComplete()) await this.focusChatComposer();
+    if (shouldComplete()) await this.focusChatComposer(options);
     void start;
   }
 
@@ -3071,8 +3077,8 @@ export class PiWebUiApp extends LitElement {
     await this.navigationPanel?.focusSection(section);
   }
 
-  private async focusChatComposer(): Promise<void> {
-    if (this.state.mainView !== "chat") this.selectMainView("chat");
+  private async focusChatComposer(options?: { preserveNavigationSelection?: boolean }): Promise<void> {
+    if (this.state.mainView !== "chat") this.selectMainView("chat", options);
     await this.updateComplete;
     await nextFrame();
     this.promptEditor?.focusInput();
