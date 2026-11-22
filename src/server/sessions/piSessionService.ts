@@ -1952,7 +1952,8 @@ export class PiSessionService implements SessionRouteService {
         ],
         async () => {
           for (const input of archiveCandidates) {
-            if (this.activeSessionHasWork(input.sessionId)) {
+            const session = this.active.get(input.sessionId)?.runtime.session;
+            if (session !== undefined && this.hasArchiveBlockingWork(session)) {
               skippedBusySessionIds.add(input.sessionId);
               continue;
             }
@@ -1967,7 +1968,8 @@ export class PiSessionService implements SessionRouteService {
           await this.forgetUnreadSessions(readyArchiveInputs);
 
           for (const record of deleteCandidates) {
-            if (this.activeSessionHasWork(record.sessionId)) {
+            const session = this.active.get(record.sessionId)?.runtime.session;
+            if (session !== undefined && this.hasArchiveBlockingWork(session)) {
               skippedBusySessionIds.add(record.sessionId);
               continue;
             }
@@ -2027,7 +2029,8 @@ export class PiSessionService implements SessionRouteService {
       deleteCandidates.map((record) => record.sessionId),
       async () => {
         for (const record of deleteCandidates) {
-          if (this.activeSessionHasWork(record.sessionId)) {
+          const session = this.active.get(record.sessionId)?.runtime.session;
+          if (session !== undefined && this.hasArchiveBlockingWork(session)) {
             skippedBusySessionIds.add(record.sessionId);
             continue;
           }
@@ -3889,6 +3892,8 @@ export class PiSessionService implements SessionRouteService {
         async () => {
           const archiveInput = await this.archiveInputForSession(session);
           await this.withArchiveMarkers([session.sessionId], async () => {
+            if (this.hasArchiveBlockingWork(session))
+              throw new Error("Stop current session activity before archiving");
             await this.closeActive(session.sessionId, {
               kind: "clear",
               reason: "archive",
@@ -3991,6 +3996,9 @@ export class PiSessionService implements SessionRouteService {
             async () => {
               for (const item of readyPlanItems) {
                 try {
+                  const session = this.active.get(item.input.sessionId)?.runtime.session;
+                  if (session !== undefined && this.hasArchiveBlockingWork(session))
+                    throw new Error("Stop current session activity before archiving");
                   await this.closeActive(item.input.sessionId, {
                     kind: "clear",
                     reason: "archive",
@@ -4077,18 +4085,24 @@ export class PiSessionService implements SessionRouteService {
                     this.notificationStore.clearSession(target.id, "archive")
                   );
               }
-              for (const input of archiveInputs)
+              for (const input of archiveInputs) {
+                const active = this.active.get(input.sessionId)?.runtime.session;
+                if (active !== undefined && this.hasArchiveBlockingWork(active))
+                  throw new Error(
+                    `Stop current session activity before archiving ${sessionDisplayName(active)}`
+                  );
                 await this.closeActive(input.sessionId, {
                   kind: "clear",
                   reason: "archive",
                 });
+              }
               await this.archiveStoreArchiveMany(archiveInputs);
+              await this.forgetUnreadSessions(
+                plan.targets.map((target) => ({ sessionId: target.id, cwd: target.cwd }))
+              );
             }
           );
         }
-      );
-      await this.forgetUnreadSessions(
-        plan.targets.map((target) => ({ sessionId: target.id, cwd: target.cwd }))
       );
 
       return {
@@ -4181,7 +4195,8 @@ export class PiSessionService implements SessionRouteService {
       planItems.map(({ record }) => record.sessionId),
       async () => {
         for (const item of planItems) {
-          if (this.activeSessionHasWork(item.record.sessionId)) {
+          const session = this.active.get(item.record.sessionId)?.runtime.session;
+          if (session !== undefined && this.hasArchiveBlockingWork(session)) {
             failures.push({
               sessionId: item.record.sessionId,
               error: "Stop current session activity before deleting archived session",
@@ -4886,8 +4901,8 @@ export class PiSessionService implements SessionRouteService {
     if (active !== undefined)
       this.assertArchiveInactive(active.runtime.session.sessionId);
     const archived = await this.getArchived(ref);
+    this.assertArchiveInactive(archived?.sessionId ?? sessionIdFromLookup(ref));
     if (archived !== undefined) {
-      this.assertArchiveInactive(archived.sessionId);
       throw new Error(
         "Archived sessions are read-only. Restore the session to continue."
       );

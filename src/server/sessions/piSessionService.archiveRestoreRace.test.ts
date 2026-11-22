@@ -1,7 +1,8 @@
 import * as fs from "node:fs/promises";
-import { access, mkdir, mkdtemp, readFile, rm, unlink } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { access, mkdir, mkdtemp, readFile, readdir, rm, unlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   createAssistantMessageEventStream,
   type AssistantMessage,
@@ -28,7 +29,14 @@ import {
   type PiSessionServiceDependencies,
 } from "./piSessionService.js";
 import { createPiSessionManagerGateway } from "./piSessionManagerGateway.js";
-import { SessionArchiveStore } from "./sessionArchiveStore.js";
+import {
+  SessionArchiveStore,
+  SessionArchiveIndexWriteError,
+  type ArchiveSessionInput,
+  type ArchivedSessionRecord,
+  type SessionArchiveDiagnostic,
+} from "./sessionArchiveStore.js";
+import { SessionMetadataStore } from "./sessionMetadataStore.js";
 import type { MetadataWriteResult } from "./sessionManagerWriteGuard.js";
 import {
   CapturingSessionEventHub,
@@ -41,7 +49,12 @@ import type { ResolvedUtilityModel } from "./utilityModelResolver.js";
 
 vi.mock("node:fs/promises", async (importOriginal) => {
   const actual = await importOriginal<typeof fs>();
-  return { ...actual, open: vi.fn(actual.open) };
+  return {
+    ...actual,
+    open: vi.fn(actual.open),
+    rename: vi.fn(actual.rename),
+    unlink: vi.fn(actual.unlink),
+  };
 });
 
 const roots: string[] = [];
@@ -55,6 +68,10 @@ function deferred<T = void>() {
     reject = promiseReject;
   });
   return { promise, resolve, reject };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function utilityResolverFor(
@@ -130,6 +147,8 @@ async function makeFixture(sessionName = "session-race") {
     userEntryId,
     sessionFile,
     archiveStore,
+    archiveIndex,
+    archiveDirectory,
     sessionName,
   };
 }
@@ -162,6 +181,25 @@ function privateService(service: PiSessionService) {
   // eslint-disable-next-line @typescript-eslint/consistent-type-assertions -- exercise the service's private lifecycle seams without widening production exports.
   return service as unknown as {
     beginArchive(sessionId: string): void;
+    endArchive(sessionId: string): void;
+    archivingSessionIds: Map<string, number>;
+    assertWritable(ref: { id: string; cwd: string }): Promise<void>;
+    withArchiveMarkers<T>(ids: readonly string[], operation: () => Promise<T>): Promise<T>;
+    active: Map<string, { runtime: PiSessionRuntime; unsubscribe: () => void }>;
+    getOrOpen(ref: { id: string; cwd: string }): Promise<PiAgentSession>;
+    reserveSessionOpen(
+      ref: { id: string; cwd: string },
+      kind: "lookup",
+      open: () => Promise<{ runtime: PiSessionRuntime; unsubscribe: () => void }>
+    ): Promise<{ runtime: PiSessionRuntime; unsubscribe: () => void }>;
+    isSessionEntryMutationActive(session: PiAgentSession): boolean;
+    isModelPolicyMutationActive(session: PiAgentSession): boolean;
+    forgetUnreadSessions(identities: readonly { sessionId: string; cwd: string }[]): Promise<void>;
+    reportArchiveDiagnostic(diagnostic: SessionArchiveDiagnostic): void;
+    resolveAvailableExactSelection(
+      session: PiAgentSession,
+      selection: ExactModelSelection
+    ): Promise<{ model: ReturnType<typeof testModel>; selection: ExactModelSelection }>;
     closeActive(sessionId: string, policy?: { kind: "clear"; reason: "archive" }): Promise<void>;
     getOrOpenParentForSubsession(parentSessionId: string, childSessionId: string): Promise<PiAgentSession>;
     events: CapturingSessionEventHub;
@@ -213,7 +251,10 @@ function requireSessionManager(manager: PiSessionManager): SessionManager {
 
 function makeRealSdkService(
   fixture: Awaited<ReturnType<typeof makeFixture>>,
-  options: { appendDuringFactory?: boolean } = {}
+  options: {
+    appendDuringFactory?: boolean;
+    dependencies?: Partial<PiSessionServiceDependencies>;
+  } = {}
 ): {
   service: PiSessionService;
   runtime: { current?: PiSessionRuntime };
@@ -246,6 +287,7 @@ function makeRealSdkService(
   const service = serviceFor(fixture, undefined, {
     createRuntime,
     createAgentRuntime,
+    ...options.dependencies,
   });
   return { service, runtime: runtimeRef, observedManagers };
 }
@@ -338,15 +380,948 @@ async function makeTrackedFixture() {
   return { fixture, service, parent, child, childFile, createRuntime };
 }
 
+type ArchiveEntryPoint = "single" | "bulk" | "tree" | "cleanup";
+
+async function addPersistedSession(
+  fixture: Awaited<ReturnType<typeof makeFixture>>,
+  options: { parentSession?: string; cwd?: string } = {}
+) {
+  const cwd = options.cwd ?? fixture.cwd;
+  await mkdir(cwd, { recursive: true });
+  const manager = SessionManager.create(cwd, fixture.sessionDirectory,
+    options.parentSession === undefined ? undefined : { parentSession: options.parentSession });
+  manager.appendMessage({ role: "user", content: "Additional persisted work", timestamp: 2 });
+  const path = manager.getSessionFile();
+  if (path === undefined) throw new Error("Expected additional persisted transcript");
+  return { manager, path, id: manager.getSessionId(), cwd };
+}
+
+async function archiveExecution(entryPoint: ArchiveEntryPoint) {
+  const fixture = await makeFixture();
+  const targets = [{ manager: fixture.manager, path: fixture.sessionFile,
+    id: fixture.manager.getSessionId(), cwd: fixture.cwd }];
+  if (entryPoint !== "single") {
+    targets.push(await addPersistedSession(fixture, {
+      ...(entryPoint === "tree" ? { parentSession: fixture.sessionFile } : {}),
+    }));
+  }
+  const unaffected = await addPersistedSession(fixture, { cwd: join(fixture.root, "other-workspace") });
+  const { service, observedManagers } = makeRealSdkService(fixture, {
+    dependencies: { now: () => new Date("2099-01-01T00:00:00Z") },
+  });
+  for (const target of targets) await service.status({ id: target.id, cwd: target.cwd });
+  const refs = targets.map(({ id, cwd }) => ({ id, cwd }));
+  const rootRef = refs[0];
+  if (rootRef === undefined) throw new Error("Expected an archive target");
+  const run = () => {
+    switch (entryPoint) {
+      case "single": return service.archive(rootRef);
+      case "bulk": return service.archiveMany(refs);
+      case "tree": return service.archiveTree(rootRef);
+      case "cleanup": return service.cleanup({ thresholds: { archiveIdleDays: 1 }, projectCwds: [fixture.cwd] });
+    }
+  };
+  return { fixture, targets, unaffected, service, observedManagers, run };
+}
+
+async function expectFreshMetadataWrite(
+  service: PiSessionService,
+  target: { id: string; cwd: string; path: string }
+): Promise<void> {
+  await expect(service.runCommand({ id: target.id, cwd: target.cwd }, "/name reopened after failure"))
+    .resolves.toMatchObject({ type: "done" });
+  expect(SessionManager.open(target.path).getEntries()).toContainEqual(
+    expect.objectContaining({ type: "session_info", name: "reopened after failure" })
+  );
+}
+
+async function expectArchiveFailureRelease(
+  entryPoint: ArchiveEntryPoint,
+  phase: "pre-commit" | "post-commit"
+): Promise<void> {
+  const execution = await archiveExecution(entryPoint);
+  const { fixture, service, targets, unaffected, observedManagers } = execution;
+  const originalBytes = await Promise.all(targets.map(({ path }) => readFile(path)));
+  const failure = new Error(`${phase} ${entryPoint} failure`);
+  const actualFs = await vi.importActual<typeof fs>("node:fs/promises");
+  if (phase === "pre-commit") {
+    vi.mocked(fs.rename).mockImplementation(async (from, to) => {
+      if (to === fixture.archiveIndex) throw failure;
+      return actualFs.rename(from, to);
+    });
+  } else {
+    vi.mocked(fs.unlink).mockImplementation(async (path) => {
+      if (path === targets[0]?.path) throw failure;
+      return actualFs.unlink(path);
+    });
+  }
+  if (entryPoint === "bulk") {
+    await expect(execution.run()).resolves.toMatchObject({
+      archivedSessionIds: [],
+      failures: targets.map(({ id }) => ({ sessionId: id, error: failure.message })),
+    });
+  } else {
+    await expect(execution.run()).rejects.toThrow(failure.message);
+  }
+  vi.mocked(fs.rename).mockImplementation(actualFs.rename);
+  vi.mocked(fs.unlink).mockImplementation(actualFs.unlink);
+  expect(privateService(service).archivingSessionIds.size).toBe(0);
+  for (const [index, target] of targets.entries()) {
+    const sourceBytes = await readFile(target.path).catch((error: unknown) => {
+      expect(error).toMatchObject({ code: "ENOENT" });
+      return undefined;
+    });
+    if (sourceBytes !== undefined || phase === "pre-commit") expect(sourceBytes).toEqual(originalBytes[index]);
+    const manager = observedManagers[index];
+    if (manager === undefined) throw new Error("Expected a retired runtime manager");
+    manager.appendSessionInfo("old runtime stays fenced");
+    if (sourceBytes === undefined) await expectPathMissing(target.path);
+    else expect(await readFile(target.path)).toEqual(sourceBytes);
+    const record = await fixture.archiveStore.get(target.id);
+    if (phase === "pre-commit") {
+      expect(record).toBeUndefined();
+      await expectFreshMetadataWrite(service, target);
+    } else {
+      if (record?.archivePath === undefined) throw new Error("Expected committed archive");
+      expect(await readFile(record.archivePath)).toEqual(originalBytes[index]);
+      await expect(service.runCommand({ id: target.id, cwd: target.cwd }, "/name refused"))
+        .rejects.toThrow(new Error("Archived sessions are read-only. Restore the session to continue."));
+    }
+  }
+  await expectFreshMetadataWrite(service, unaffected);
+}
+
+async function postArchiveSweep(
+  mode: "single" | "native-batch" | "fallback-batch",
+  candidate: "historical" | "other" | "root-sync-failure"
+) {
+  const fixture = await makeFixture();
+  const receivers: unknown[] = [];
+  const logger = {
+    info: vi.fn<(details: Record<string, unknown>, message: string) => void>(function (this: unknown) { receivers.push(this); }),
+    warn: vi.fn<(details: Record<string, unknown>, message: string) => void>(function (this: unknown) { receivers.push(this); }),
+  };
+  const diagnostics: SessionArchiveDiagnostic[] = [];
+  const store = new SessionArchiveStore(fixture.archiveIndex, fixture.archiveDirectory, {
+    onDiagnostic: (diagnostic) => {
+      diagnostics.push(diagnostic);
+      privateService(service).reportArchiveDiagnostic(diagnostic);
+    },
+  });
+  const repository = {
+    list: store.list.bind(store), get: store.get.bind(store), archive: store.archive.bind(store),
+    restore: store.restore.bind(store), isArchived: store.isArchived.bind(store),
+    reclaimOrphan: store.reclaimOrphan.bind(store),
+    ...(mode === "fallback-batch" ? {} : { archiveMany: store.archiveMany.bind(store) }),
+  };
+  const { service } = makeRealSdkService(fixture, { dependencies: { archiveStore: repository, logger } });
+  const sessionId = fixture.manager.getSessionId();
+  const ref = { id: sessionId, cwd: fixture.cwd };
+  await service.status(ref);
+  const archiveBytes = await readFile(fixture.sessionFile);
+  let candidateBytes = Buffer.alloc(0);
+  const archiveMany = store.archiveMany.bind(store);
+  const failure = new Error("orphan root directory sync failed");
+  const actualFs = await vi.importActual<typeof fs>("node:fs/promises");
+  vi.spyOn(store, "archiveMany").mockImplementation(async (inputs) => {
+    const records = await archiveMany(inputs);
+    const record = records[0];
+    if (record?.archivePath === undefined) throw new Error("Expected archived source");
+    const parentId = SessionManager.open(record.archivePath).getLeafId();
+    candidateBytes = Buffer.from(candidate === "other" ? "ordinary post-archive file\n" : `${JSON.stringify({
+      type: "session_info", id: "orphan-entry", parentId,
+      timestamp: "2026-11-21T12:00:03.000Z", name: "Generated session title",
+    })}\n`);
+    await writeFile(fixture.sessionFile, candidateBytes);
+    if (candidate === "root-sync-failure") {
+      vi.mocked(fs.open).mockImplementation(async (...args) => {
+        const handle = await actualFs.open(...args);
+        if (args[0] === fixture.archiveDirectory)
+          vi.spyOn(handle, "sync").mockRejectedValue(failure);
+        return handle;
+      });
+    }
+    return records;
+  });
+  // Bind after installing the observer so native and fallback batches exercise the same disk barrier.
+  if ("archiveMany" in repository) repository.archiveMany = store.archiveMany.bind(store);
+  const reclaim = vi.spyOn(repository, "reclaimOrphan");
+  if (mode === "single") await service.archive(ref);
+  else await expect(service.archiveMany([ref])).resolves.toMatchObject({ archivedSessionIds: [sessionId], failures: [] });
+  expect(reclaim).toHaveBeenCalledExactlyOnceWith(sessionId);
+  expect(privateService(service).archivingSessionIds.size).toBe(0);
+  expect(receivers.every((receiver) => receiver === logger)).toBe(true);
+  const record = await store.get(sessionId);
+  if (record?.archivePath === undefined) throw new Error("Expected retained archive record");
+  expect(await readFile(record.archivePath)).toEqual(archiveBytes);
+  return { fixture, service, record, archiveBytes, candidateBytes, diagnostics, logger, failure };
+}
+
 afterEach(async () => {
   vi.restoreAllMocks();
   const actualFs = await vi.importActual<typeof fs>("node:fs/promises");
   vi.mocked(fs.open).mockReset().mockImplementation(actualFs.open);
+  vi.mocked(fs.rename).mockReset().mockImplementation(actualFs.rename);
+  vi.mocked(fs.unlink).mockReset().mockImplementation(actualFs.unlink);
   await Promise.all(services.splice(0).map((service) => service.dispose()));
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })));
 });
 
 describe("PiSessionService archive and restore lifecycle races", () => {
+  it("rejects a deferred policy append after archive releases its marker", async () => {
+    const fixture = await makeFixture();
+    const { service, runtime } = makeRealSdkService(fixture);
+    const sessionId = fixture.manager.getSessionId();
+    const ref = { id: sessionId, cwd: fixture.cwd };
+    await service.status(ref);
+    if (runtime.current === undefined) throw new Error("Expected SDK runtime");
+    const oldSession = runtime.current.session;
+    vi.spyOn(testModelRuntime, "getAvailableSnapshot").mockReturnValue([testModel()]);
+    const setModel = vi.spyOn(oldSession, "setModel");
+    const surface = privateService(service);
+    const validation = surface.resolveAvailableExactSelection.bind(surface);
+    const started = deferred();
+    const release = deferred();
+    vi.spyOn(surface, "resolveAvailableExactSelection").mockImplementationOnce(async (session, selection) => {
+      const target = await validation(session, selection);
+      started.resolve();
+      await release.promise;
+      return target;
+    });
+    const selection: ExactModelSelection = {
+      model: { provider: testModel().provider, id: testModel().id }, thinkingLevel: "off",
+    };
+    const changing = Promise.allSettled([service.setModelPolicy(ref, { mode: "exact", exact: selection })]);
+    try {
+      await started.promise;
+      const bytes = await readFile(fixture.sessionFile);
+      await service.archive(ref);
+      expect(surface.archivingSessionIds.size).toBe(0);
+      release.resolve();
+      expect(await changing).toMatchObject([
+        { status: "rejected", reason: { message: "Session runtime is retired. Open the session again to continue." } },
+      ]);
+      expect(setModel).not.toHaveBeenCalled();
+      await expectArchivedTranscriptRestorable(fixture, service, sessionId, fixture.sessionFile, bytes);
+    } finally {
+      release.resolve();
+      await changing;
+    }
+  });
+
+  it("rejects a deferred Exact model route after archive releases its marker", async () => {
+    const fixture = await makeFixture();
+    const { service, runtime } = makeRealSdkService(fixture);
+    const sessionId = fixture.manager.getSessionId();
+    const ref = { id: sessionId, cwd: fixture.cwd };
+    await service.status(ref);
+    if (runtime.current === undefined) throw new Error("Expected SDK runtime");
+    const setter = vi.spyOn(runtime.current.session, "setModel");
+    const started = deferred();
+    const release = deferred();
+    const refresh = testModelRuntime.refresh.bind(testModelRuntime);
+    vi.spyOn(testModelRuntime, "refresh").mockImplementationOnce(async (options) => {
+      const result = await refresh(options);
+      started.resolve();
+      await release.promise;
+      return result;
+    });
+    const changing = Promise.allSettled([service.setModel(ref, testModel().provider, testModel().id)]);
+    try {
+      await started.promise;
+      const bytes = await readFile(fixture.sessionFile);
+      await service.archive(ref);
+      expect(privateService(service).archivingSessionIds.size).toBe(0);
+      release.resolve();
+      expect(await changing).toMatchObject([
+        { status: "rejected", reason: { message: "Session runtime is retired. Open the session again to continue." } },
+      ]);
+      expect(setter).not.toHaveBeenCalled();
+      await expectArchivedTranscriptRestorable(fixture, service, sessionId, fixture.sessionFile, bytes);
+    } finally {
+      release.resolve();
+      await changing;
+    }
+  });
+
+  it("suppresses an SDK custom-message drain after teardown and marker release", async () => {
+    const fixture = await makeFixture();
+    const { service, runtime } = makeRealSdkService(fixture);
+    const sessionId = fixture.manager.getSessionId();
+    const ref = { id: sessionId, cwd: fixture.cwd };
+    await service.status(ref);
+    if (runtime.current === undefined) throw new Error("Expected SDK runtime");
+    // Drive the real SDK settled-action queue while holding its extension event boundary.
+    // eslint-disable-next-line @typescript-eslint/consistent-type-assertions -- the SDK settled boundary is private and has no public idle-event trigger.
+    const sdk = runtime.current.session as PiAgentSession & {
+      _emitAgentSettled(): Promise<void>;
+      extensionRunner: { emit(event: { type: string }): Promise<unknown> };
+    };
+    const settled = deferred();
+    const release = deferred();
+    const emit = sdk.extensionRunner.emit.bind(sdk.extensionRunner);
+    vi.spyOn(sdk.extensionRunner, "emit").mockImplementation(async (event) => {
+      if (event.type === "agent_settled") {
+        settled.resolve();
+        await release.promise;
+      }
+      return emit(event);
+    });
+    const append = vi.spyOn(requireSessionManager(sdk.sessionManager), "appendCustomMessageEntry");
+    const draining = sdk._emitAgentSettled();
+    try {
+      await settled.promise;
+      const delivery = { triggerTurn: true };
+      await sdk.sendCustomMessage({ customType: "test.settled", content: "queued notice", display: true }, delivery);
+      expect(append).not.toHaveBeenCalled();
+      const bytes = await readFile(fixture.sessionFile);
+      await service.archive(ref);
+      expect(privateService(service).archivingSessionIds.size).toBe(0);
+      // The SDK captures delivery options by reference. Drain as a non-turn message
+      // so the real append runs even after dispose disconnected agent-event persistence.
+      delivery.triggerTurn = false;
+      release.resolve();
+      await draining;
+      expect(append).toHaveBeenCalled();
+      await expectArchivedTranscriptRestorable(fixture, service, sessionId, fixture.sessionFile, bytes);
+    } finally {
+      release.resolve();
+      await draining;
+    }
+  });
+
+  it("suppresses a parent notification after its asynchronous open was retired", async () => {
+    const { fixture, service, parent, child } = await makeTrackedFixture();
+    await service.status({ id: child.session.sessionId, cwd: fixture.cwd });
+    const surface = privateService(service);
+    const getParent = surface.getOrOpenParentForSubsession.bind(surface);
+    const started = deferred();
+    const release = deferred();
+    const open = vi.spyOn(surface, "getOrOpenParentForSubsession").mockImplementationOnce(async (...args) => {
+      const session = await getParent(...args);
+      started.resolve();
+      await release.promise;
+      return session;
+    });
+    child.session.isStreaming = true;
+    child.emit({ type: "agent_start" });
+    child.session.isStreaming = false;
+    child.emit({ type: "agent_end" });
+    try {
+      await started.promise;
+      const bytes = await readFile(fixture.sessionFile);
+      await service.archive({ id: parent.session.sessionId, cwd: fixture.cwd });
+      expect(surface.archivingSessionIds.size).toBe(0);
+      release.resolve();
+      await open.mock.results[0]?.value;
+      await settleMicrotasks();
+      expect(parent.calls.sendCustomMessage).toEqual([]);
+      await expectArchivedTranscriptRestorable(fixture, service, parent.session.sessionId, fixture.sessionFile, bytes);
+    } finally {
+      release.resolve();
+    }
+  });
+
+  it("finishes retired runtime teardown when a pending open reveals busy archive work", async () => {
+    const fixture = await makeFixture();
+    const fake = fakeRuntime(fixture.manager.getSessionId(), {
+      sessionManager: fixture.manager, sessionFile: fixture.sessionFile,
+    });
+    let first = true;
+    const service = serviceFor(fixture, undefined, {
+      createAgentRuntime: (_factory, options) => {
+        if (first) {
+          first = false;
+          return Promise.resolve(fake.runtime);
+        }
+        const manager = requireSessionManager(options.sessionManager);
+        const fresh = fakeRuntime(manager.getSessionId(), {
+          sessionManager: manager,
+          sessionFile: fixture.sessionFile,
+          setSessionName: (name) => { manager.appendSessionInfo(name); },
+        });
+        return Promise.resolve(fresh.runtime);
+      },
+    });
+    const ref = { id: fake.session.sessionId, cwd: fixture.cwd };
+    await service.status(ref);
+    const surface = privateService(service);
+    const active = surface.active.get(ref.id);
+    if (active === undefined) throw new Error("Expected an active runtime");
+    const started = deferred();
+    const release = deferred();
+    const pending = surface.reserveSessionOpen({ ...ref, id: ref.id.slice(0, 8) }, "lookup", async () => {
+      started.resolve();
+      await release.promise;
+      fake.session.isStreaming = true;
+      return active;
+    });
+    await started.promise;
+    const close = observeArchiveClose(service);
+    const archive = vi.spyOn(fixture.archiveStore, "archiveMany");
+    const archiving = service.archiveMany([ref]);
+    try {
+      await close.marked;
+      await settleMicrotasks();
+      expect(close.observation.finished).toBe(false);
+      release.resolve();
+      await pending;
+      await expect(archiving).resolves.toMatchObject({ archivedSessionIds: [], failures: [
+        { sessionId: ref.id, error: "Stop current session activity before archiving" },
+      ] });
+      expect(fake.calls.abort).toBe(1);
+      expect(fake.calls.dispose).toBe(1);
+      expect(archive).not.toHaveBeenCalled();
+      expect(await fixture.archiveStore.get(ref.id)).toBeUndefined();
+      expect(service.activeCount()).toBe(0);
+      expect(surface.archivingSessionIds.size).toBe(0);
+      await expectFreshMetadataWrite(service, { ...ref, path: fixture.sessionFile });
+    } finally {
+      release.resolve();
+      await Promise.allSettled([pending, archiving]);
+    }
+  });
+
+  it("refuses create binding while its id is being archived", async () => {
+    for (const barrier of ["construction", "binding"] as const) {
+      const fixture = await makeFixture();
+      const bytes = await readFile(fixture.sessionFile);
+      const started = deferred();
+      const release = deferred();
+      const fake = fakeRuntime(fixture.manager.getSessionId(), {
+        sessionManager: fixture.manager, sessionFile: fixture.sessionFile,
+      });
+      if (barrier === "binding") fake.session.bindExtensions = async () => {
+        started.resolve();
+        await release.promise;
+      };
+      const service = serviceFor(fixture, undefined, {
+        createAgentRuntime: async () => {
+          if (barrier === "construction") { started.resolve(); await release.promise; }
+          return fake.runtime;
+        },
+      });
+      const ref = { id: fake.session.sessionId, cwd: fixture.cwd };
+      const opening = Promise.allSettled([service.status(ref)]);
+      const close = observeArchiveClose(service);
+      let archiving: ReturnType<PiSessionService["archiveMany"]> | undefined;
+      try {
+        await started.promise;
+        archiving = service.archiveMany([ref]);
+        await close.marked;
+        await settleMicrotasks();
+        expect(close.observation.finished).toBe(false);
+        release.resolve();
+        expect(await opening).toMatchObject([
+          { status: "rejected", reason: { message: "Session archive or restore is in progress. Try again when it finishes." } },
+        ]);
+        expect(await archiving).toMatchObject({ archivedSessionIds: [ref.id], failures: [] });
+        expect(fake.calls.dispose).toBe(1);
+        expect(service.activeCount()).toBe(0);
+        fixture.manager.appendSessionInfo("late factory append");
+        await expectArchivedTranscriptRestorable(fixture, service, ref.id, fixture.sessionFile, bytes);
+      } finally {
+        release.resolve();
+        await Promise.allSettled([opening, archiving]);
+      }
+    }
+  });
+
+  it("refuses archive while an entry mutation is active", async () => {
+    const fixture = await makeFixture();
+    const shellStarted = deferred();
+    const releaseShell = deferred();
+    const fake = fakeRuntime(fixture.manager.getSessionId(), {
+      sessionManager: fixture.manager, sessionFile: fixture.sessionFile,
+      executeBash: async () => {
+        shellStarted.resolve();
+        await releaseShell.promise;
+        fixture.manager.appendCustomEntry("test.shell", {});
+        return { output: "done", exitCode: 0, cancelled: false, truncated: false };
+      },
+    });
+    const service = serviceFor(fixture, fake.runtime);
+    const ref = { id: fake.session.sessionId, cwd: fixture.cwd };
+    await service.status(ref);
+    const inputStarted = deferred();
+    const releaseInput = deferred();
+    const list = fixture.gateway.list.bind(fixture.gateway);
+    vi.spyOn(fixture.gateway, "list").mockImplementationOnce(async (cwd) => {
+      const sessions = await list(cwd);
+      inputStarted.resolve();
+      await releaseInput.promise;
+      return sessions;
+    });
+    const archive = vi.spyOn(fixture.archiveStore, "archive");
+    const archiving = Promise.allSettled([service.archive(ref)]);
+    try {
+      await inputStarted.promise;
+      await service.shell(ref, "!fixture-command");
+      await shellStarted.promise;
+      releaseInput.resolve();
+      expect(await archiving).toMatchObject([
+        { status: "rejected", reason: { message: "Stop current session activity before archiving" } },
+      ]);
+      expect(archive).not.toHaveBeenCalled();
+      expect(fake.calls.abort).toBe(0);
+      expect(fake.calls.dispose).toBe(0);
+      releaseShell.resolve();
+      await settleMicrotasks();
+      expect(SessionManager.open(fixture.sessionFile).getEntries()).toContainEqual(
+        expect.objectContaining({ type: "custom", customType: "test.shell" })
+      );
+      await service.archive(ref);
+      await service.restore(ref);
+    } finally {
+      releaseInput.resolve();
+      releaseShell.resolve();
+      await archiving;
+    }
+  });
+
+  it("refuses archive while a model-policy mutation is active", async () => {
+    const fixture = await makeFixture();
+    const started = deferred();
+    const release = deferred();
+    const fake = fakeRuntime(fixture.manager.getSessionId(), {
+      sessionManager: fixture.manager, sessionFile: fixture.sessionFile,
+      setModel: async () => { started.resolve(); await release.promise; },
+    });
+    const service = serviceFor(fixture, fake.runtime);
+    const ref = { id: fake.session.sessionId, cwd: fixture.cwd };
+    const archive = vi.spyOn(fixture.archiveStore, "archive");
+    vi.spyOn(testModelRuntime, "getAvailableSnapshot").mockReturnValue([testModel()]);
+    const changing = Promise.allSettled([service.setModelPolicy(ref, { mode: "exact", exact: {
+      model: { provider: testModel().provider, id: testModel().id }, thinkingLevel: "off",
+    } })]);
+    try {
+      await started.promise;
+      expect(privateService(service).isModelPolicyMutationActive(fake.session)).toBe(true);
+      expect(privateService(service).isSessionEntryMutationActive(fake.session)).toBe(true);
+      await expect(service.archive(ref)).rejects.toThrow("Stop current session activity before archiving");
+      expect(archive).not.toHaveBeenCalled();
+      expect(fake.calls.dispose).toBe(0);
+      release.resolve();
+      expect(await changing).toMatchObject([{ status: "fulfilled" }]);
+      expect(fixture.manager.getEntries()).toContainEqual(
+        expect.objectContaining({ type: "custom", customType: "pi-webui.model-policy" })
+      );
+      await service.archive(ref);
+      await service.restore(ref);
+    } finally {
+      release.resolve();
+      await changing;
+    }
+  });
+
+  it("archives successfully while holding its own tree-exclusive reservation", async () => {
+    const fixture = await makeFixture();
+    const { service } = makeRealSdkService(fixture);
+    const sessionId = fixture.manager.getSessionId();
+    await service.status({ id: sessionId, cwd: fixture.cwd });
+    const bytes = await readFile(fixture.sessionFile);
+    await service.archive({ id: sessionId, cwd: fixture.cwd });
+    await expectArchivedTranscriptRestorable(fixture, service, sessionId, fixture.sessionFile, bytes);
+  });
+
+  it("serializes detach-parent file rewriting before archive removal", async () => {
+    const fixture = await makeFixture();
+    const child = await addPersistedSession(fixture, { parentSession: fixture.sessionFile });
+    const started = deferred();
+    const release = deferred();
+    let rewritten: Buffer | undefined;
+    const metadataStore = new SessionMetadataStore(join(fixture.root, "state", "session-metadata.json"));
+    const { service } = makeRealSdkService(fixture, { dependencies: {
+      metadataStore,
+      clearParentSession: async (path) => {
+        const content = await readFile(path, "utf8");
+        const lines = content.trimEnd().split("\n");
+        const header: unknown = JSON.parse(lines[0] ?? "{}");
+        if (!isRecord(header)) throw new Error("Expected a session header");
+        delete header["parentSession"];
+        lines[0] = JSON.stringify(header);
+        started.resolve();
+        await release.promise;
+        rewritten = Buffer.from(`${lines.join("\n")}\n`);
+        await writeFile(path, rewritten);
+      },
+    } });
+    const ref = { id: child.id, cwd: fixture.cwd };
+    const detach = service.detachParent(ref);
+    const archive = vi.spyOn(fixture.archiveStore, "archive");
+    let archiving: Promise<void> | undefined;
+    try {
+      await started.promise;
+      const opening = vi.spyOn(privateService(service), "getOrOpen");
+      archiving = service.archive(ref);
+      await settleMicrotasks();
+      expect(opening).not.toHaveBeenCalled();
+      expect(archive).not.toHaveBeenCalled();
+      expect(await readFile(child.path, "utf8")).toContain('"parentSession"');
+      release.resolve();
+      await Promise.all([detach, archiving]);
+      expect(await metadataStore.get(child.path)).toEqual({});
+      if (rewritten === undefined) throw new Error("Expected completed detach rewrite");
+      await expectArchivedTranscriptRestorable(fixture, service, child.id, child.path, rewritten);
+      expect(SessionManager.open(child.path).getHeader()?.parentSession).toBeUndefined();
+    } finally {
+      release.resolve();
+      await Promise.allSettled([detach, archiving]);
+    }
+  });
+
+  it("releases the marker after a pre-commit single archive failure", async () => {
+    await expectArchiveFailureRelease("single", "pre-commit");
+  });
+
+  it("releases the marker after a pre-commit bulk archive failure", async () => {
+    await expectArchiveFailureRelease("bulk", "pre-commit");
+  });
+
+  it("releases the marker after a pre-commit tree archive failure", async () => {
+    await expectArchiveFailureRelease("tree", "pre-commit");
+  });
+
+  it("releases the marker after a pre-commit cleanup failure", async () => {
+    await expectArchiveFailureRelease("cleanup", "pre-commit");
+  });
+
+  it("keeps a session read-only after a post-commit single archive failure", async () => {
+    await expectArchiveFailureRelease("single", "post-commit");
+  });
+
+  it("keeps sessions read-only after a post-commit bulk archive failure", async () => {
+    await expectArchiveFailureRelease("bulk", "post-commit");
+  });
+
+  it("keeps sessions read-only after a post-commit tree archive failure", async () => {
+    await expectArchiveFailureRelease("tree", "post-commit");
+  });
+
+  it("keeps sessions read-only after a post-commit cleanup failure", async () => {
+    await expectArchiveFailureRelease("cleanup", "post-commit");
+  });
+
+  it("reports the affected-record state for each index write operation", async () => {
+    const actualFs = await vi.importActual<typeof fs>("node:fs/promises");
+    for (const operation of ["archive", "restore", "delete"] as const) {
+      for (const state of ["intended", "previous", "mixed", "unknown"] as const) {
+        vi.mocked(fs.open).mockImplementation(actualFs.open);
+        const fixture = await makeFixture();
+        const additional = await addPersistedSession(fixture);
+        const listed = await fixture.gateway.list(fixture.cwd);
+        const inputs: ArchiveSessionInput[] = listed.map((entry) => ({
+          sessionId: entry.id, cwd: entry.cwd, path: entry.path,
+          created: entry.created.toISOString(), modified: entry.modified.toISOString(),
+          messageCount: entry.messageCount, firstMessage: entry.firstMessage,
+        }));
+        // Archive controls update an existing ID and add another ID in the same write.
+        if (operation === "archive") {
+          const input = inputs.find((item) => item.sessionId === fixture.manager.getSessionId());
+          if (input === undefined) throw new Error("Expected the existing archive input");
+          const source = await readFile(input.path);
+          await fixture.archiveStore.archive(input);
+          await writeFile(input.path, source);
+          input.name = "updated archive record";
+        } else {
+          await fixture.archiveStore.archiveMany(inputs);
+        }
+        const previous = await fixture.archiveStore.list();
+        const sessionId = fixture.manager.getSessionId();
+        const affectedIds = operation === "restore" ? [sessionId] : inputs.map((input) => input.sessionId);
+        const failure = new Error(`${operation} index directory sync failed`);
+        vi.mocked(fs.open).mockImplementation(async (...args) => {
+          const handle = await actualFs.open(...args);
+          if (args[0] === dirname(fixture.archiveIndex)) {
+            vi.spyOn(handle, "sync").mockImplementation(async () => {
+              const index: unknown = JSON.parse(await readFile(fixture.archiveIndex, "utf8"));
+              if (!isRecord(index) || !Array.isArray(index["sessions"])) throw new Error("Expected archive records");
+              const intended = index["sessions"].filter((record): record is ArchivedSessionRecord =>
+                isRecord(record) && typeof record["sessionId"] === "string" && typeof record["cwd"] === "string" && typeof record["archivedAt"] === "string"
+              );
+              expect(intended).toHaveLength(index["sessions"].length);
+              if (state === "previous") await writeFile(fixture.archiveIndex, JSON.stringify({ sessions: previous }));
+              if (state === "unknown") await writeFile(fixture.archiveIndex, "unreadable index JSON");
+              if (state === "mixed") {
+                let mixed: ArchivedSessionRecord[];
+                switch (operation) {
+                  case "archive":
+                    mixed = intended.filter((record) => record.sessionId === sessionId);
+                    break;
+                  case "delete":
+                    mixed = previous.slice(0, 1);
+                    break;
+                  case "restore":
+                    mixed = previous.map((record) => record.sessionId === sessionId
+                      ? { ...record, name: "third record version" } : record);
+                    break;
+                }
+                await writeFile(fixture.archiveIndex, JSON.stringify({ sessions: mixed }));
+              }
+              throw failure;
+            });
+          }
+          return handle;
+        });
+        let error: unknown;
+        if (operation === "archive") error = await fixture.archiveStore.archiveMany(inputs).catch((caught: unknown) => caught);
+        if (operation === "restore") error = await fixture.archiveStore.restore(sessionId).catch((caught: unknown) => caught);
+        if (operation === "delete") error = await fixture.archiveStore.deleteArchivedMany([sessionId, additional.id]).catch((caught: unknown) => caught);
+        let indexFailure = error;
+        while (indexFailure instanceof Error && !(indexFailure instanceof SessionArchiveIndexWriteError))
+          indexFailure = indexFailure.cause;
+        expect(indexFailure).toBeInstanceOf(SessionArchiveIndexWriteError);
+        expect(indexFailure).toMatchObject({ operation, affectedSessionIds: affectedIds,
+          archiveIndexPath: fixture.archiveIndex, observedIndexState: state, cause: failure });
+        if (operation === "restore") {
+          const expectedMessage = `Restored session is durable at ${fixture.sessionFile}, but the archive record could not be removed from ${fixture.archiveIndex}: ${failure.message}`;
+          expect(error).toHaveProperty("message", state === "unknown"
+            ? expect.stringContaining(`${expectedMessage} (archive index re-read failed: `) : expectedMessage);
+          expect(indexFailure).toMatchObject({ originalPath: fixture.sessionFile });
+        } else expect(error).toHaveProperty("message", expect.stringContaining(failure.message));
+        if (state === "unknown") expect(indexFailure).toHaveProperty("message", expect.stringContaining("archive index re-read failed"));
+      }
+    }
+  });
+
+  it("preserves the candidate when the orphan root cannot be synchronized", async () => {
+    const { fixture, service, candidateBytes, diagnostics, logger, failure } = await postArchiveSweep("single", "root-sync-failure");
+    expect(await readFile(fixture.sessionFile)).toEqual(candidateBytes);
+    expect(await readdir(join(fixture.archiveDirectory, "orphans"))).toEqual([]);
+    expect(diagnostics).toContainEqual({ code: "orphan-reclaim-failed", sessionId: fixture.manager.getSessionId(),
+      originalPath: fixture.sessionFile, error: failure });
+    expect(logger.warn).toHaveBeenCalledWith({ sessionId: fixture.manager.getSessionId(), originalPath: fixture.sessionFile, err: failure },
+      "could not reclaim archived session metadata orphan");
+    await expect(service.runCommand({ id: fixture.manager.getSessionId(), cwd: fixture.cwd }, "/name refused"))
+      .rejects.toThrow("Archived sessions are read-only");
+  });
+
+  it("quarantines a historical stub during the bounded post-archive sweep", async () => {
+    for (const mode of ["single", "native-batch", "fallback-batch"] as const) {
+      const { fixture, service, record, archiveBytes, candidateBytes, diagnostics, logger } = await postArchiveSweep(mode, "historical");
+      const diagnostic = diagnostics.find((item) => item.code === "orphan-quarantined");
+      if (diagnostic?.code !== "orphan-quarantined") throw new Error("Expected successful quarantine");
+      expect(await readFile(diagnostic.quarantinePath)).toEqual(candidateBytes);
+      expect(diagnostic).toMatchObject({ sessionId: record.sessionId, originalPath: fixture.sessionFile,
+        byteLength: candidateBytes.length, sha256: createHash("sha256").update(candidateBytes).digest("hex") });
+      expect(logger.info).toHaveBeenCalledWith({ sessionId: record.sessionId, originalPath: fixture.sessionFile,
+        quarantinePath: diagnostic.quarantinePath, byteLength: candidateBytes.length,
+        sha256: createHash("sha256").update(candidateBytes).digest("hex") }, "quarantined archived session metadata orphan");
+      expect(logger.warn).not.toHaveBeenCalled();
+      await expectArchivedTranscriptRestorable(fixture, service, record.sessionId, fixture.sessionFile, archiveBytes);
+    }
+  });
+
+  it("preserves and reports a non-matching post-archive file", async () => {
+    const { fixture, service, record, archiveBytes, candidateBytes, diagnostics, logger } = await postArchiveSweep("single", "other");
+    expect(await readFile(fixture.sessionFile)).toEqual(candidateBytes);
+    const diagnostic = diagnostics.find((item) => item.code === "orphan-preserved");
+    if (diagnostic?.code !== "orphan-preserved") throw new Error("Expected preservation diagnostic");
+    const invalidJsonError: unknown = expect.any(SyntaxError);
+    expect(logger.warn).toHaveBeenCalledWith({ sessionId: record.sessionId, originalPath: fixture.sessionFile,
+      reason: "candidate-invalid-json", err: invalidJsonError },
+      "preserved file blocking archived session restore");
+    const ref = { id: record.sessionId, cwd: fixture.cwd };
+    await expect(service.runCommand(ref, "/name refused")).rejects.toThrow("Archived sessions are read-only");
+    await expect(service.restore(ref)).rejects.toThrow(`Cannot restore archived session because a session already exists at ${fixture.sessionFile}`);
+    expect(await readFile(fixture.sessionFile)).toEqual(candidateBytes);
+    expect(await fixture.archiveStore.get(record.sessionId)).toEqual(record);
+    if (record.archivePath === undefined) throw new Error("Expected retained archive");
+    expect(await readFile(record.archivePath)).toEqual(archiveBytes);
+  });
+
+  it("keeps a committed archive when targeted recovery rejects", async () => {
+    const fixture = await makeFixture();
+    const logger = { info: vi.fn<(details: Record<string, unknown>, message: string) => void>() };
+    const { service } = makeRealSdkService(fixture, { dependencies: { logger } });
+    const ref = { id: fixture.manager.getSessionId(), cwd: fixture.cwd };
+    await service.status(ref);
+    const bytes = await readFile(fixture.sessionFile);
+    const failure = new Error("targeted recovery rejected");
+    vi.spyOn(fixture.archiveStore, "reclaimOrphan").mockRejectedValueOnce(failure);
+    await service.archive(ref);
+    const record = await fixture.archiveStore.get(ref.id);
+    if (record?.archivePath === undefined) throw new Error("Expected committed archive");
+    expect(logger.info).toHaveBeenCalledWith({ sessionId: ref.id, originalPath: fixture.sessionFile,
+      quarantinePath: record.archivePath, err: failure }, "could not reclaim archived session metadata orphan");
+    expect(logger.info.mock.contexts.every((receiver) => receiver === logger)).toBe(true);
+    expect(privateService(service).archivingSessionIds.size).toBe(0);
+    await expectArchivedTranscriptRestorable(fixture, service, ref.id, fixture.sessionFile, bytes);
+  });
+
+  it("releases one archive marker reference without releasing another owner", async () => {
+    const fixture = await makeFixture();
+    const { service } = makeRealSdkService(fixture);
+    const sessionId = fixture.manager.getSessionId();
+    const ref = { id: sessionId, cwd: fixture.cwd };
+    const surface = privateService(service);
+    const first = deferred();
+    const second = deferred();
+    const ownerOne = surface.withArchiveMarkers([sessionId, sessionId], () => first.promise);
+    const ownerTwo = surface.withArchiveMarkers([sessionId], () => second.promise);
+    try {
+      expect(surface.archivingSessionIds.get(sessionId)).toBe(2);
+      await expect(service.status(ref)).rejects.toThrow("archive or restore is in progress");
+      first.resolve();
+      await ownerOne;
+      expect(surface.archivingSessionIds.get(sessionId)).toBe(1);
+      await expect(service.runCommand({ ...ref, id: sessionId.slice(0, 8) }, "/name refused"))
+        .rejects.toThrow("archive or restore is in progress");
+      second.resolve();
+      await ownerTwo;
+      expect(surface.archivingSessionIds.size).toBe(0);
+      await expectFreshMetadataWrite(service, { ...ref, path: fixture.sessionFile });
+    } finally {
+      first.resolve();
+      second.resolve();
+      await Promise.allSettled([ownerOne, ownerTwo]);
+    }
+  });
+
+  it("releases restore markers after success and failure", async () => {
+    const fixture = await makeFixture();
+    const { service } = makeRealSdkService(fixture);
+    const ref = { id: fixture.manager.getSessionId(), cwd: fixture.cwd };
+    await service.archive(ref);
+    const failure = new Error("restore before publication failed");
+    const restore = vi.spyOn(fixture.archiveStore, "restore").mockRejectedValueOnce(failure);
+    await expect(service.restore(ref)).rejects.toBe(failure);
+    expect(privateService(service).archivingSessionIds.size).toBe(0);
+    await expect(service.runCommand(ref, "/name refused")).rejects.toThrow("Archived sessions are read-only");
+    restore.mockRestore();
+    await service.restore(ref);
+    expect(privateService(service).archivingSessionIds.size).toBe(0);
+    await expectFreshMetadataWrite(service, { ...ref, path: fixture.sessionFile });
+  });
+
+  it("releases deletion markers while keeping retired managers fenced", async () => {
+    for (const bulk of [false, true]) {
+      for (const fails of [false, true]) {
+        const fixture = await makeFixture();
+        const { service, runtime } = makeRealSdkService(fixture);
+        const ref = { id: fixture.manager.getSessionId(), cwd: fixture.cwd };
+        await service.archive(ref);
+        await service.status(ref);
+        if (runtime.current === undefined) throw new Error("Expected archived runtime");
+        const oldManager = requireSessionManager(runtime.current.session.sessionManager);
+        const oldPath = oldManager.getSessionFile();
+        if (oldPath === undefined) throw new Error("Expected archived runtime path");
+        const bytes = await readFile(oldPath);
+        const failure = new Error("delete before index removal failed");
+        const deletion = vi.spyOn(fixture.archiveStore, "deleteArchivedMany");
+        if (fails) deletion.mockRejectedValueOnce(failure);
+        if (bulk) await expect(service.deleteArchivedMany([ref])).resolves.toMatchObject({
+          deletedSessionIds: fails ? [] : [ref.id],
+          failures: fails ? [{ sessionId: ref.id, error: failure.message }] : [],
+        });
+        else if (fails) await expect(service.deleteArchived(ref)).rejects.toBe(failure);
+        else await service.deleteArchived(ref);
+        expect(privateService(service).archivingSessionIds.size).toBe(0);
+        oldManager.appendSessionInfo("deleted runtime stays fenced");
+        if (fails) {
+          expect(await readFile(oldPath)).toEqual(bytes);
+          await expect(service.runCommand(ref, "/name refused")).rejects.toThrow("Archived sessions are read-only");
+        } else {
+          await expectPathMissing(oldPath);
+          await expect(service.status(ref)).rejects.toThrow(new Error("Session not found"));
+        }
+      }
+    }
+  });
+
+  it("releases force-cleanup markers after failure while retaining archived read-only state", async () => {
+    const fixture = await makeFixture();
+    const { service } = makeRealSdkService(fixture);
+    const ref = { id: fixture.manager.getSessionId(), cwd: fixture.cwd };
+    await service.archive(ref);
+    const record = await fixture.archiveStore.get(ref.id);
+    if (record?.archivePath === undefined) throw new Error("Expected committed archive");
+    const bytes = await readFile(record.archivePath);
+    const failure = new Error("force cleanup deletion failed");
+    vi.spyOn(fixture.archiveStore, "deleteArchivedMany").mockRejectedValueOnce(failure);
+    await expect(service.forceCleanup()).rejects.toBe(failure);
+    expect(privateService(service).archivingSessionIds.size).toBe(0);
+    expect(await fixture.archiveStore.get(ref.id)).toEqual(record);
+    expect(await readFile(record.archivePath)).toEqual(bytes);
+    await expect(service.runCommand(ref, "/name refused")).rejects.toThrow("Archived sessions are read-only");
+  });
+
+  it("releases every marker when runtime teardown or unread cleanup fails", async () => {
+    for (const entryPoint of ["single", "bulk", "tree", "cleanup"] as const) {
+      for (const failurePoint of ["abort", "dispose", "unread"] as const) {
+        const { fixture, service, targets, unaffected, run } = await archiveExecution(entryPoint);
+        const surface = privateService(service);
+        const failure = new Error(`${entryPoint} ${failurePoint} failed`);
+        const started = deferred();
+        const release = deferred();
+        const fail = async () => { started.resolve(); await release.promise; throw failure; };
+        const first = targets[0];
+        if (first === undefined) throw new Error("Expected archive target");
+        if (failurePoint === "unread") vi.spyOn(surface, "forgetUnreadSessions").mockImplementationOnce(fail);
+        else {
+          const runtime = surface.active.get(first.id)?.runtime;
+          if (runtime === undefined) throw new Error("Expected active SDK runtime");
+          if (failurePoint === "abort") vi.spyOn(runtime.session, "abort").mockImplementationOnce(fail);
+          else {
+            const dispose = runtime.dispose.bind(runtime);
+            vi.spyOn(runtime, "dispose").mockImplementationOnce(async () => { await dispose(); await fail(); });
+          }
+        }
+        const executing = Promise.allSettled([run()]);
+        try {
+          await started.promise;
+          for (const target of targets) {
+            await expect(service.status({ id: target.id, cwd: target.cwd })).rejects.toThrow("archive or restore is in progress");
+          }
+          release.resolve();
+          const outcomes = await executing;
+          if (entryPoint === "bulk" && failurePoint !== "unread") {
+            expect(outcomes).toMatchObject([{ status: "fulfilled", value: { failures: [{ sessionId: first.id, error: failure.message }] } }]);
+          } else expect(outcomes).toMatchObject([{ status: "rejected", reason: { message: failure.message } }]);
+          expect(surface.archivingSessionIds.size).toBe(0);
+          for (const target of targets) {
+            const record = await fixture.archiveStore.get(target.id);
+            if (record === undefined) await expectFreshMetadataWrite(service, target);
+            else await expect(service.runCommand({ id: target.id, cwd: target.cwd }, "/name refused"))
+              .rejects.toThrow("Archived sessions are read-only");
+          }
+          await expectFreshMetadataWrite(service, unaffected);
+        } finally {
+          release.resolve();
+          await executing;
+        }
+      }
+    }
+  });
+
+  it("rechecks marker admission after an archive lookup returns no record", async () => {
+    const fixture = await makeFixture();
+    const { service } = makeRealSdkService(fixture);
+    const surface = privateService(service);
+    const ref = { id: fixture.manager.getSessionId(), cwd: fixture.cwd };
+    const started = deferred();
+    const release = deferred();
+    vi.spyOn(fixture.archiveStore, "get").mockImplementationOnce(async () => {
+      started.resolve();
+      await release.promise;
+      return undefined;
+    });
+    const checking = Promise.allSettled([surface.assertWritable(ref)]);
+    try {
+      await started.promise;
+      surface.beginArchive(ref.id);
+      release.resolve();
+      expect(await checking).toMatchObject([
+        { status: "rejected", reason: { message: "Session archive or restore is in progress. Try again when it finishes." } },
+      ]);
+    } finally {
+      release.resolve();
+      if (surface.archivingSessionIds.has(ref.id)) surface.endArchive(ref.id);
+      await checking;
+    }
+    await expectFreshMetadataWrite(service, { ...ref, path: fixture.sessionFile });
+  });
+
   it("tracks an open before archive lookup and retires or refuses its late runtime", async () => {
     const fixture = await makeFixture();
     const sessionId = fixture.manager.getSessionId();
