@@ -257,6 +257,37 @@ describe("durable mutation followed by failure", () => {
     await expect(actual.readFile(join(dirname(indexPath), "archive", "b.jsonl"), "utf8")).resolves.toBe("b\n");
   });
 
+  it("invalidates the previous workspace when a mixed archive index replacement changes cwd", async () => {
+    const { service, changed, archiveStore, records, inputs, indexPath } = await diskFixture();
+    const firstInput = inputs[0];
+    const firstRecord = records[0];
+    if (firstInput === undefined || firstRecord === undefined) throw new Error("Missing first archived fixture record");
+    await archiveStore.archive({ ...firstInput, cwd: "/old" });
+    const actual = await vi.importActual<typeof fs>("node:fs/promises");
+    await actual.writeFile(firstRecord.path, "a\n");
+    const failure = new Error("index directory sync failed");
+    vi.mocked(fs.open).mockImplementation(async (path, flags, mode) => {
+      const handle = await actual.open(path, flags, mode);
+      if (path === dirname(indexPath)) {
+        vi.spyOn(handle, "sync").mockImplementation(async () => {
+          const indexedRecords = await archiveStore.list();
+          await actual.writeFile(indexPath, JSON.stringify({ sessions: indexedRecords.slice(0, 1) }));
+          throw failure;
+        });
+      }
+      return handle;
+    });
+
+    const result = await service.archiveMany(records.map((record) => sessionRef(record.id, record.cwd)));
+
+    expect(result.failures).toHaveLength(2);
+    expect(changed()).toEqual([
+      { type: "sessions.changed", cwd: "/one" },
+      { type: "sessions.changed", cwd: "/two" },
+      { type: "sessions.changed", cwd: "/old" },
+    ]);
+  });
+
   it("does not broadcast if archive persistence never commits", async () => {
     const { service, changed, archiveStore, records, indexPath } = await diskFixture();
     const actual = await vi.importActual<typeof fs>("node:fs/promises");

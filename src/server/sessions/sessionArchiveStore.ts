@@ -162,10 +162,12 @@ export class SessionArchiveStore {
       const data = await this.read();
       const records: ArchivedSessionRecord[] = [];
       const filesToRemove = new Map<string, PreparedArchiveFile>();
+      const previousCwds = new Set<string>();
 
       for (const session of sessions) {
         const existingIndex = data.sessions.findIndex((record) => record.sessionId === session.sessionId);
         const existing = existingIndex === -1 ? undefined : data.sessions[existingIndex];
+        if (existing !== undefined) previousCwds.add(existing.cwd);
         const archivePath = existing?.archivePath ?? this.archivePathFor(session);
         const prepared = await copySessionFileToArchive(session.path, archivePath, existing);
         const record = existing !== undefined && prepared.source === undefined && session.path !== archivePath
@@ -182,7 +184,10 @@ export class SessionArchiveStore {
         filesToRemove.set(session.path, prepared);
       }
 
-      const changedCwds = [...new Set(records.map((record) => record.cwd))];
+      const changedCwds = [...new Set([
+        ...records.map((record) => record.cwd),
+        ...previousCwds,
+      ])];
       try {
         await this.write(data, { operation: "archive", affectedSessionIds: records.map((record) => record.sessionId) });
       } catch (error: unknown) {
