@@ -4,7 +4,8 @@
 
 import type { TemplateResult } from "lit";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ActivityRailContext, PluginSessionLink, PluginSessionLinkSnapshot, PluginSessionLinks } from "@hyperdreamer/pi-webui/plugin-api";
+import { readSessionLinkUrl } from "../../src/client/src/controllers/sessionLinksController";
+import type { ActivityRailContext, PluginSessionArtifactResult, PluginSessionLink, PluginSessionLinkSnapshot, PluginSessionLinks } from "@hyperdreamer/pi-webui/plugin-api";
 import plugin from "./pi-webui-plugin.js";
 
 const F = "f".repeat(64);
@@ -81,6 +82,7 @@ function createFakeLinks(initial: PluginSessionLinkSnapshot = snapshot()): Plugi
 describe("session graph Activity Rail plugin", () => {
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     document.body.replaceChildren();
   });
 
@@ -262,6 +264,45 @@ describe("session graph Activity Rail plugin", () => {
     expect(readCall?.[0]).toEqual(graphLink);
     expect(readCall?.[1]?.bypassCache).toBe(true);
     expect(readCall?.[1]?.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("refreshes URL reads with no-store when artifact metadata is unchanged", async () => {
+    const urlLink = link(urlGraphTarget);
+    const fakeLinks = createFakeLinks({ ...snapshot(), links: [urlLink] });
+    const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(() => Promise.resolve(new Response(pmFullRenderText, {
+      status: 200,
+      headers: {
+        "content-type": "text/plain; charset=utf-8",
+        "last-modified": "Sun, 22 Nov 2026 00:00:00 GMT",
+      },
+    })));
+    vi.stubGlobal("fetch", fetchMock);
+    const readResults: PluginSessionArtifactResult[] = [];
+    fakeLinks.read = vi.fn(async (candidate: PluginSessionLink, options?: { bypassCache?: boolean; signal?: AbortSignal }) => {
+      const result = await readSessionLinkUrl(candidate, options?.bypassCache === true, options?.signal);
+      readResults.push(result);
+      return result;
+    });
+    const host = { requestRender: vi.fn(), close: vi.fn() };
+    const element = document.createElement("session-linked-graph") as HTMLElement & { context?: ActivityRailContext };
+    element.context = { state: { selectedSession: { id: "session-1" } }, sessionLinks: fakeLinks, host } as unknown as ActivityRailContext;
+    document.body.append(element);
+    await vi.waitFor(() => {
+      expect(readResults).toHaveLength(1);
+    });
+    const artifactSize = new TextEncoder().encode(pmFullRenderText).byteLength;
+    expect(readResults[0]).toMatchObject({ ok: true, size: artifactSize, modifiedAt: "Sun, 22 Nov 2026 00:00:00 GMT" });
+
+    element.shadowRoot?.querySelector<HTMLButtonElement>("[data-refresh]")?.click();
+    await vi.waitFor(() => {
+      expect(readResults).toHaveLength(2);
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ cache: "default" });
+    expect(fetchMock.mock.calls[1]?.[1]).toMatchObject({ cache: "no-store" });
+    expect(readResults[1]).toMatchObject({ ok: true, size: artifactSize, modifiedAt: "Sun, 22 Nov 2026 00:00:00 GMT" });
+    expect(fakeLinks.read).toHaveBeenLastCalledWith(urlLink, expect.objectContaining({ bypassCache: true }));
   });
 
   it("renders the selected artifact metadata", async () => {

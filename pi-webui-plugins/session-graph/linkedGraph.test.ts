@@ -100,7 +100,19 @@ function graphProbe(link: PluginSessionLink, text = nonPmGraphText): PluginSessi
 }
 
 describe("resolveLatestGraph", () => {
-  it("finds an older content-shaped graph after more than twelve newer non-graph links", async () => {
+  it("uses the mandated graph fixtures with more than twelve newer links", async () => {
+    probeText.mockClear();
+    readGraph.mockClear();
+    const result = await resolveLatestGraph(snapshotWith([...newerNonGraphLinks, pmFullRenderLink]), probeText, readGraph);
+    expect(result.status).toBe("ready");
+    expect(result.link).toBe(newerNonGraphLinks[0]);
+    expect(result.title).toBe("latest graph");
+    expect(probeText).toHaveBeenCalledTimes(1);
+    expect(readGraph).toHaveBeenCalledTimes(1);
+  });
+
+  it("falls back to an older graph after more than twelve newer probe failures", async () => {
+    probeText.mockClear();
     const result = await resolveLatestGraph(snapshotWith([...newerNonGraphLinks, pmFullRenderLink]), probeNonGraphCandidates, readGraphAfterNonGraphCandidates);
     expect(result.status).toBe("ready");
     expect(result.link).toBe(pmFullRenderLink);
