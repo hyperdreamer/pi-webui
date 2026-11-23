@@ -231,7 +231,7 @@ export function registerSessionRoutes(app: FastifyInstance, sessions: SessionRou
     try {
       lookup = sessionLinkLookup(request.params.sessionId, request.query);
     } catch (error) {
-      return reply.code(400).send({ error: { code: "invalid-request", message: errorMessage(error) } });
+      return reply.code(400).send({ error: { code: "malformed", message: errorMessage(error) } });
     }
     const disconnect = createReplyDisconnectScope(reply);
     try {
@@ -251,7 +251,7 @@ export function registerSessionRoutes(app: FastifyInstance, sessions: SessionRou
     try {
       lookup = sessionLinkLookup(request.params.sessionId, request.query);
     } catch (error) {
-      return reply.code(400).send({ error: { code: "invalid-request", message: errorMessage(error) } });
+      return reply.code(400).send({ error: { code: "malformed", message: errorMessage(error) } });
     }
     try {
       return await sessions.sessionLocator(lookup);

@@ -20,7 +20,7 @@ import {
 import type { PiWebUiConfigService } from "./configRoutes.js";
 import type { SessionArtifactErrorResponse } from "./sessionArtifactReader.js";
 
-const NOT_FOUND_MESSAGE = "The requested artifact was not found.";
+const NOT_FOUND_MESSAGE = "The linked file was not found.";
 const SESSION_NOT_FOUND_MESSAGE = "The session was not found.";
 const SESSION_MISMATCH_MESSAGE = "The requested session identity did not match.";
 const UNAVAILABLE_MESSAGE = "The session or file service is unavailable.";
@@ -167,7 +167,7 @@ function mapArtifactRouteError(error: unknown): SessionArtifactRouteError {
       case "denied": return { code: "denied", message: DENIED_MESSAGE, status: 403 };
       case "not-found": return { code: "not-found", message: NOT_FOUND_MESSAGE, status: 404 };
       case "unsupported": return { code: "unsupported", message: "This target cannot be displayed as a text graph.", status: 415 };
-      case "too-large": return { code: "too-large", message: "The target is too large to display.", status: 413 };
+      case "too-large": return { code: "too-large", message: "The linked file is larger than the 2 MiB readable limit.", status: 413 };
       case "malformed": return { code: "malformed", message: MALFORMED_MESSAGE, status: 400 };
     }
   }

@@ -116,7 +116,7 @@ describe("resolveLatestGraph", () => {
     const probe = vi.fn(async (link: PluginSessionLink) => link === pmFullRenderLink
       ? graphProbe(link, pmFullRenderText, true)
       : graphProbe(link, "ordinary prose", false));
-    const read = vi.fn(async (link: PluginSessionLink) => graphArtifact(link, pmFullRenderText));
+    const read = vi.fn(async (link: PluginSessionLink) => graphArtifact(link, link === pmFullRenderLink ? pmFullRenderText : "ordinary prose"));
 
     const result = await resolveLatestGraph(snapshotWith([...newer, pmFullRenderLink]), probe, read);
 
@@ -125,8 +125,8 @@ describe("resolveLatestGraph", () => {
     expect(result.title).toBe("latest graph");
     expect(probe).toHaveBeenCalledTimes(8);
     expect(probe.mock.calls.length).toBeLessThanOrEqual(24);
-    expect(read).toHaveBeenCalledTimes(1);
-    expect(read).toHaveBeenCalledWith(pmFullRenderLink);
+    expect(read).toHaveBeenCalledTimes(8);
+    expect(read).toHaveBeenLastCalledWith(pmFullRenderLink);
   });
 
   it("falls back to an older graph after more than twelve newer probe failures", async () => {
@@ -175,15 +175,15 @@ describe("resolveLatestGraph", () => {
     expect(deniedResult).toMatchObject({ status: "error", error: { code: "denied" } });
   });
 
-  it("does not full-read a complete graphless probe", async () => {
+  it("full-reads a complete graphless probe before classifying the artifact", async () => {
     const link = linkFor("/tmp/ordinary-prose.txt", 4);
     const probe = vi.fn(async (candidate: PluginSessionLink) => graphProbe(candidate, "ordinary prose", false));
     const read = vi.fn(async (candidate: PluginSessionLink) => graphArtifact(candidate, nonPmGraphText));
 
     const result = await resolveLatestGraph(snapshotWith([link]), probe, read);
 
-    expect(result).toEqual({ status: "empty" });
-    expect(read).not.toHaveBeenCalled();
+    expect(result).toMatchObject({ status: "ready", link, text: nonPmGraphText, artifact: { sha256: "a".repeat(64) } });
+    expect(read).toHaveBeenCalledExactlyOnceWith(link);
   });
 
   it("full-reads a truncated graphless probe before classifying the artifact", async () => {
@@ -208,16 +208,16 @@ describe("resolveLatestGraph", () => {
     expect(read).toHaveBeenCalledTimes(1);
   });
 
-  it("uses a complete graph probe directly without a full read", async () => {
+  it("treats a complete graph probe's full-read failure as terminal", async () => {
     const link = linkFor("/tmp/complete-graph.txt", 4);
     const probe = vi.fn(async (candidate: PluginSessionLink) => graphProbe(candidate, nonPmGraphText, false));
     const read = vi.fn(async (candidate: PluginSessionLink) => errorRead(candidate, "not-found"));
 
     const result = await resolveLatestGraph(snapshotWith([link]), probe, read);
 
-    expect(result).toMatchObject({ status: "ready", link, text: nonPmGraphText, title: "latest graph" });
+    expect(result).toMatchObject({ status: "error", error: { code: "not-found" } });
     expect(result.artifact).toBeUndefined();
-    expect(read).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledExactlyOnceWith(link);
   });
 
   it("reads truncated graph prefixes and classifies the full artifact", async () => {
@@ -274,17 +274,17 @@ describe("resolveLatestGraph", () => {
     expect(result.title).toBeUndefined();
   });
 
-  it("stops at the probe cap for complete prose before reaching an older graph", async () => {
+  it("stops at the read cap for complete prose before reaching an older graph", async () => {
     const newer = Array.from({ length: 24 }, (_, index) => linkFor(`/tmp/prose-${String(index)}`, 100 - index));
     const probe = vi.fn(async (link: PluginSessionLink) => graphProbe(link, link === pmFullRenderLink ? pmFullRenderText : "ordinary prose"));
-    const read = vi.fn(async (link: PluginSessionLink) => graphArtifact(link, pmFullRenderText));
+    const read = vi.fn(async (link: PluginSessionLink) => graphArtifact(link, link === pmFullRenderLink ? pmFullRenderText : "ordinary prose"));
 
     const result = await resolveLatestGraph(snapshotWith([...newer, pmFullRenderLink]), probe, read);
 
-    expect(probe).toHaveBeenCalledTimes(24);
-    expect(result).toMatchObject({ status: "incomplete", incompleteReason: "probe-budget" });
+    expect(probe).toHaveBeenCalledTimes(8);
+    expect(result).toMatchObject({ status: "incomplete", incompleteReason: "read-budget" });
     expect(result.title).toBeUndefined();
-    expect(read).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledTimes(8);
   });
 
   it("stops after the full-read budget without claiming a latest graph", async () => {

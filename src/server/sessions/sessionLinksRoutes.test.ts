@@ -47,8 +47,15 @@ describe("session link and locator routes", () => {
       oldestScannedIndex: 0,
     });
     expect(response.statusCode).toBe(200);
-    expect((await app.inject({ method: "GET", url: "/sessions/full-session-id/links" })).statusCode).toBe(400);
-    expect((await app.inject({ method: "GET", url: "/sessions/full-session-id/links?cwd=%2Frepo&cwd=%2Frepo" })).statusCode).toBe(400);
+    for (const route of ["links", "locator"] as const) {
+      const malformed = { error: { code: "malformed", message: "Exactly one non-empty cwd query parameter is required." } };
+      expect(await app.inject({ method: "GET", url: `/sessions/full-session-id/${route}` })).toMatchObject({ statusCode: 400, body: JSON.stringify(malformed) });
+      expect(await app.inject({ method: "GET", url: `/sessions/full-session-id/${route}?cwd=%2Frepo&cwd=%2Frepo` })).toMatchObject({ statusCode: 400, body: JSON.stringify(malformed) });
+      expect(await app.inject({ method: "GET", url: `/sessions/full-session-id/${route}?cwd=relative` })).toMatchObject({
+        statusCode: 400,
+        body: JSON.stringify({ error: { code: "malformed", message: "cwd must be an absolute path" } }),
+      });
+    }
     expect((await app.inject({ method: "GET", url: "/sessions/missing/locator?cwd=%2Frepo" })).json()).toEqual({ error: { code: "not-found", message: "The session was not found." } });
 
     const prefixResponse = await app.inject({ method: "GET", url: "/sessions/full/locator?cwd=%2Frepo" });

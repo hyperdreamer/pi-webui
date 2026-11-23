@@ -480,7 +480,7 @@ async function readSessionArtifact(
   signal: AbortSignal | undefined,
 ): Promise<PluginSessionArtifactResult> {
   const path = artifactPathForLink(link);
-  if (path === undefined) return { ok: false, link, error: { code: "malformed", message: "The artifact link is malformed." } };
+  if (path === undefined) return { ok: false, link, error: { code: "malformed", message: "The link is not a valid file or URL target." } };
   try {
     const response = await requestJson(sessionArtifactPath(machineId, link.sessionId, path, { cwd }), artifactRequestInit(signal, bypassCache));
     return parseSessionArtifactResponse(response.body, link, response.status);
@@ -497,7 +497,7 @@ async function probeSessionArtifact(
   signal: AbortSignal | undefined,
 ): Promise<PluginSessionProbeResult> {
   const path = artifactPathForLink(link);
-  if (path === undefined) return { ok: false, link, text: "", bytes: 0, truncated: false, error: { code: "malformed", message: "The artifact link is malformed." } };
+  if (path === undefined) return { ok: false, link, text: "", bytes: 0, truncated: false, error: { code: "malformed", message: "The link is not a valid file or URL target." } };
   try {
     const response = await requestJson(sessionArtifactPath(machineId, link.sessionId, path, { cwd, mode: "probe", maxBytes }), artifactRequestInit(signal));
     return parseSessionArtifactProbeResponse(response.body, link, response.status);

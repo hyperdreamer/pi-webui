@@ -17,6 +17,7 @@ const GRAPH_METER = /\[[^\]\r\n]*[░#][^\]\r\n]*\]|\b(?:100|[1-9]?\d)%\b/u;
 const GRAPH_SUMMARY = /\bPROGRESS\b|\b(?:done|pending|running|blocked)\s*[:=]?\s*\d+(?:\s*\/\s*\d+)?\b/iu;
 
 interface Failure {
+  readonly link: PluginSessionLink;
   readonly target: string;
   readonly code: PluginSessionArtifactErrorCode;
   readonly message: string;
@@ -58,18 +59,10 @@ export async function resolveLatestGraph(
       continue;
     }
 
-    if (!probeResult.truncated) {
-      if (graphSignals(probeResult.text) < 2) {
-        if (probeCount >= PROBE_BUDGET) return incomplete("probe-budget");
-        continue;
-      }
-      return readyFromProbe(link, probeResult.text, newerUnreadable);
-    }
-
     if (readCount >= READ_BUDGET) return incomplete("read-budget");
     readCount += 1;
     const artifact = await read(link);
-    if (!artifact.ok) return errorResult(artifact.error);
+    if (!artifact.ok) return errorResult(artifact.error, link);
 
     const signals = graphSignals(artifact.text);
     if (signals >= 2) {
@@ -101,16 +94,6 @@ export async function resolveLatestGraph(
   }
 }
 
-function readyFromProbe(link: PluginSessionLink, text: string, newerUnreadable: Failure | undefined): GraphResolution {
-  return {
-    status: "ready",
-    link,
-    text,
-    title: newerUnreadable === undefined ? "latest graph" : "latest readable graph",
-    ...(newerUnreadable === undefined ? {} : { newerUnreadable: { target: newerUnreadable.target, code: newerUnreadable.code } }),
-  };
-}
-
 function graphSignals(text: string): number {
   const signalText = text.replace(/(?:https?:\/\/|file:\/\/|(?:[a-z]:[\\/])|\/)[^\s]+|(?<!\w)[\w.-]+\.[a-z\d]{1,16}(?!\w)/giu, " ");
   let count = 0;
@@ -128,6 +111,7 @@ function compareOrdinal(left: PluginSessionLink["lastOrdinal"], right: PluginSes
 function failureFromProbe(result: PluginSessionProbeResult): Failure {
   const error = result.error;
   return {
+    link: result.link,
     target: result.link.target,
     code: error?.code ?? "unavailable",
     message: error?.message ?? "The linked artifact could not be probed.",
@@ -135,9 +119,11 @@ function failureFromProbe(result: PluginSessionProbeResult): Failure {
   };
 }
 
-function errorResult(error: Failure | { code: PluginSessionArtifactErrorCode; message: string; status?: number }): GraphResolution {
+function errorResult(error: Failure | { code: PluginSessionArtifactErrorCode; message: string; status?: number }, link?: PluginSessionLink): GraphResolution {
+  const errorLink = link ?? ("link" in error ? error.link : undefined);
   return {
     status: "error",
+    ...(errorLink === undefined ? {} : { link: errorLink }),
     error: {
       code: error.code,
       message: error.message,

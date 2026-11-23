@@ -39,6 +39,12 @@ describe("session link extraction", () => {
     ]);
   });
 
+  it("rejects extensionless slash-relative paths and empty local targets", () => {
+    expect(extractSessionLinks("dir/plain src/plain/file")).toEqual([]);
+    expect(canonicalSessionLinkTarget("")).toBeUndefined();
+    expect(canonicalSessionLinkTarget("#section")).toBeUndefined();
+  });
+
   it("trims only unbalanced punctuation and trailing sentence punctuation", () => {
     expect(extractSessionLinks("https://example.test/a_(b). https://example.test/a_(b))")).toEqual([
       { target: "https://example.test/a_(b)", kind: "url", start: 0, end: 26 },

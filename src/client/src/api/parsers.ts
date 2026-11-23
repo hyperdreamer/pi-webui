@@ -718,6 +718,7 @@ export function parseSessionArtifactResponse(value: unknown, link: PluginSession
   if (status >= 200 && status < 300) {
     try {
       const artifact = parseSessionArtifactBody(value);
+      if (artifact.truncated) return unavailableArtifactResult(link, status);
       return {
         ok: true,
         link,

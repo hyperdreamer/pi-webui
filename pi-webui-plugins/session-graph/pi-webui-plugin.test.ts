@@ -6,7 +6,7 @@ import { createHash } from "node:crypto";
 import type { TemplateResult } from "lit";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readSessionLinkUrl } from "../../src/client/src/controllers/sessionLinksController";
-import type { ActivityRailContext, PluginSessionArtifactResult, PluginSessionLink, PluginSessionLinkSnapshot, PluginSessionLinks } from "@hyperdreamer/pi-webui/plugin-api";
+import type { ActivityRailContext, PluginSessionArtifactErrorCode, PluginSessionArtifactResult, PluginSessionLink, PluginSessionLinkSnapshot, PluginSessionLinks } from "@hyperdreamer/pi-webui/plugin-api";
 import plugin from "./pi-webui-plugin.js";
 
 const F = "f".repeat(64);
@@ -195,6 +195,35 @@ describe("session graph Activity Rail plugin", () => {
     expect(graphElement.shadowRoot?.textContent).toContain("A newer graph could not be read.");
   });
 
+  it("maps every capability error code at the presentation boundary", async () => {
+    const target = "/tmp/missing-graph.txt";
+    const cases: readonly [PluginSessionArtifactErrorCode, number | undefined, string | undefined][] = [
+      ["denied", undefined, "PI WEBUI is not allowed to read this path. Add its root under Settings → General → External path access."],
+      ["not-found", undefined, `The linked file no longer exists at ${target}.`],
+      ["session-mismatch", undefined, "This link belongs to a session that is no longer selected."],
+      ["unsupported", undefined, "This target cannot be displayed as a text graph."],
+      ["too-large", undefined, "The linked file is larger than the 2 MiB readable limit."],
+      ["malformed", undefined, "The link is not a valid file or URL target."],
+      ["network", undefined, "The browser could not fetch this URL (network or CORS)."],
+      ["status", 418, "The URL answered 418."],
+      ["unavailable", undefined, "The session or file service is unavailable."],
+      ["stale", undefined, undefined],
+    ];
+    for (const [code, status, message] of cases) {
+      const candidate = link(target);
+      const fakeLinks = createFakeLinks({ ...snapshot(), links: [candidate] });
+      fakeLinks.probe = vi.fn(async () => ({ ok: false as const, link: candidate, text: "", bytes: 0, truncated: false, error: { code, message: "lower-layer error", ...(status === undefined ? {} : { status }) } }));
+      const host = { requestRender: vi.fn(), close: vi.fn() };
+      const element = document.createElement("session-linked-graph") as HTMLElement & { context?: ActivityRailContext };
+      element.context = { state: { selectedSession: { id: "session-1" } }, sessionLinks: fakeLinks, host } as unknown as ActivityRailContext;
+      document.body.append(element);
+      await flush();
+      if (message === undefined) expect(element.shadowRoot?.textContent).not.toContain("lower-layer error");
+      else expect(element.shadowRoot?.textContent).toContain(message);
+      element.remove();
+    }
+  });
+
   it("invalidates cached artifacts when the session identity changes", async () => {
     const fakeLinks = createFakeLinks();
     const host = { requestRender: vi.fn(), close: vi.fn() };
@@ -218,6 +247,24 @@ describe("session graph Activity Rail plugin", () => {
     expect(read.mock.calls.length).toBeGreaterThanOrEqual(2);
     expect(read.mock.calls.at(-1)?.[0]).toMatchObject({ sessionId: "session-2", branchEpoch: 2 });
     expect(element.shadowRoot?.querySelector("pre")?.textContent).toContain(secondText);
+  });
+
+  it("refreshes ordinary resolution when the same target is republished", async () => {
+    const candidate = link("/tmp/changing-graph.txt");
+    const firstText = `${pmFullRenderText}\nFIRST`;
+    const secondText = `${pmFullRenderText}\nSECOND`;
+    const fakeLinks = createFakeLinks({ ...snapshot(), links: [candidate] });
+    const read = vi.fn<PluginSessionLinks["read"]>().mockResolvedValueOnce(graphArtifact(candidate, firstText)).mockResolvedValueOnce(graphArtifact(candidate, secondText));
+    fakeLinks.read = read;
+    const host = { requestRender: vi.fn(), close: vi.fn() };
+    const element = document.createElement("session-linked-graph") as HTMLElement & { context?: ActivityRailContext };
+    element.context = { state: { selectedSession: { id: "session-1" } }, sessionLinks: fakeLinks, host } as unknown as ActivityRailContext;
+    document.body.append(element);
+    await vi.waitFor(() => { expect(element.shadowRoot?.querySelector("pre")?.textContent).toBe(firstText); });
+
+    fakeLinks.emit({ ...snapshot(), revision: 2, links: [candidate] });
+    await vi.waitFor(() => { expect(element.shadowRoot?.querySelector("pre")?.textContent).toBe(secondText); });
+    expect(read).toHaveBeenCalledTimes(2);
   });
 
   it("resolves retained links from an incomplete snapshot and keeps its banner", async () => {

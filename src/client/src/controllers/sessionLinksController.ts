@@ -861,13 +861,13 @@ function linkFromRecord(record: SessionLinkRecord, branchEpoch: number): PluginS
 }
 
 function rebaseRows(rows: readonly PluginSessionLink[], messageCount: number, pendingIndex: number): PluginSessionLink[] {
-  return rows.map((row) => {
-    const ordinal = { message: messageCount + pendingIndex, part: row.lastOrdinal.part, match: row.lastOrdinal.match };
+  return rows.map((row, match) => {
+    const ordinal = { message: messageCount + pendingIndex, part: 0, match };
     return {
       ...row,
       firstOrdinal: ordinal,
       lastOrdinal: ordinal,
-      ...(row.verification === undefined ? {} : { verification: { ...row.verification, ordinal: { ...row.verification.ordinal, message: messageCount + pendingIndex } } }),
+      ...(row.verification === undefined ? {} : { verification: { ...row.verification, ordinal } }),
     };
   });
 }

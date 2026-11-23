@@ -71,6 +71,21 @@ describe("sessionsApi session artifacts", () => {
     expect(lastArtifactRequestPath()).toContain("path=%2Ftmp%2Fa%252520b.txt");
   });
 
+  it("rejects a truncated artifact read and retains truncation for probes", async () => {
+    vi.mocked(requestJson).mockResolvedValue({ status: 200, body: { ...successBody, truncated: true } });
+    const fileLink = link({ target: "/tmp/a.txt", kind: "file" });
+
+    await expect(sessionsApi.artifactRead(fileLink, "local", "/repo", false)).resolves.toMatchObject({
+      ok: false,
+      error: { code: "unavailable", status: 200 },
+    });
+    await expect(sessionsApi.artifactProbe(fileLink, "local", "/repo", 8192)).resolves.toMatchObject({
+      ok: true,
+      text: successBody.content,
+      truncated: true,
+    });
+  });
+
   it("preserves nested errors and maps transport failures", async () => {
     vi.mocked(requestJson).mockResolvedValueOnce({ status: 403, body: deniedBody });
     await expect(sessionsApi.artifactRead(link({ target: "/outside/denied.txt", kind: "file" }), "local", "/repo", false)).resolves.toMatchObject({
@@ -88,7 +103,7 @@ describe("sessionsApi session artifacts", () => {
   it("does not request malformed file targets and uses URL targets directly", async () => {
     vi.mocked(requestJson).mockResolvedValue({ status: 200, body: successBody });
     const malformed = await sessionsApi.artifactRead(link({ target: "file://other-host/tmp/a.txt", kind: "file" }), "local", "/repo", false);
-    expect(malformed).toMatchObject({ ok: false, error: { code: "malformed" } });
+    expect(malformed).toMatchObject({ ok: false, error: { code: "malformed", message: "The link is not a valid file or URL target." } });
     expect(requestJson).not.toHaveBeenCalled();
 
     await sessionsApi.artifactProbe(link({ target: "https://example.test/a.txt#section", kind: "url" }), "local", "/repo", 8192);

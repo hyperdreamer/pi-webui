@@ -55,6 +55,8 @@ const FILE_SCHEME_PATTERN = /^file:/iu;
 const UNSUPPORTED_SCHEME_PATTERN = /^[a-z][a-z\d+.-]*:/iu;
 const WINDOWS_PATH_PATTERN = /^[a-z]:[\\/]/iu;
 const LINE_SUFFIX_PATTERN = /^(.*?)(?::\d+)(?::\d+)?$/u;
+const RELATIVE_PATH_PATTERN = /^(?:\.\.?\/)?(?:[^/\s]+\/)*[^/\s]+\.[A-Za-z0-9][A-Za-z0-9._-]*$/u;
+const RELATIVE_LINE_PATH_PATTERN = /^(?:\.\.?\/)?(?:[^/\s]+\/)*[^/\s]+$/u;
 const SENTENCE_PUNCTUATION = ".,;:!?";
 
 type UnknownRecord = Record<string, unknown>;
@@ -293,10 +295,8 @@ function stripLineSuffix(value: string): { path: string; hadLineSuffix: boolean 
 }
 
 function hasSupportedRelativeShape(value: string, hadLineSuffix: boolean): boolean {
-  if (hadLineSuffix) return true;
-  if (value.includes("/")) return true;
-  const lastSegment = value.slice(value.lastIndexOf("/") + 1);
-  return /\.[^./\\]+$/u.test(lastSegment);
+  const normalized = value.replaceAll("\\", "/");
+  return (hadLineSuffix ? RELATIVE_LINE_PATH_PATTERN : RELATIVE_PATH_PATTERN).test(normalized);
 }
 
 function classifyRawTarget(raw: string): SessionLinkKind | undefined {
@@ -591,6 +591,7 @@ export function canonicalSessionLinkTarget(raw: string): CanonicalSessionLinkTar
   const rawPath = hashIndex < 0 ? raw : raw.slice(0, hashIndex);
   const fragment = hashIndex < 0 ? undefined : raw.slice(hashIndex + 1);
   const path = normalizePath(rawPath);
+  if (path === "") return undefined;
   return {
     kind: "file",
     target: raw,

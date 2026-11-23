@@ -517,7 +517,7 @@ describe("session links regression coverage", () => {
     expect(artifactRead).toHaveBeenCalledOnce();
   });
 
-  it("uses the restored part and match indices for live assistant messages", async () => {
+  it("flattens live assistant parts into completion-local match ordinals", async () => {
     const dependencies = createDependencies((resolve) => { resolve({ ...authoritative, links: [] }); });
     const controller = new SessionLinksController(dependencies);
     controller.selected(select);
@@ -530,8 +530,47 @@ describe("session links regression coverage", () => {
     expect(controller.snapshot().links.map((link) => link.lastOrdinal)).toEqual([
       { message: 4, part: 0, match: 0 },
       { message: 4, part: 0, match: 1 },
-      { message: 4, part: 1, match: 0 },
+      { message: 4, part: 0, match: 2 },
     ]);
+  });
+
+  it("rebases multi-part completions and verification after a delayed authoritative read", async () => {
+    const pending = deferred<SessionLinksResponse>();
+    const dependencies = createDependencies(() => undefined);
+    dependencies.links = vi.fn(() => pending.promise);
+    const controller = new SessionLinksController(dependencies);
+    const digest = "d".repeat(64);
+    const fingerprint = "f".repeat(64);
+    const verifiedPath = `/tmp/report-${fingerprint}-${digest}.txt`;
+    controller.selected(select);
+    controller.liveEvent(target, {
+      type: "message.end",
+      message: { role: "assistant", content: [
+        { type: "text", text: "[a](/tmp/a.txt) [b](/tmp/b.txt)" },
+        { type: "text", text: `[verified](${verifiedPath})\nFingerprint: sha256:${fingerprint}` },
+      ] },
+      seq: 11,
+    }, { socketIncarnation: 1, seq: 11 });
+    controller.liveEvent(target, {
+      type: "message.end", message: { role: "assistant", content: "[next](/tmp/next.txt)" }, seq: 12,
+    }, { socketIncarnation: 1, seq: 12 });
+
+    pending.resolve({ ...authoritative, links: [] });
+    await flush();
+    const expectedOrdinals = [
+      { message: 4, part: 0, match: 0 },
+      { message: 4, part: 0, match: 1 },
+      { message: 4, part: 0, match: 2 },
+      { message: 5, part: 0, match: 0 },
+    ];
+    expect(controller.snapshot().links.map((link) => link.lastOrdinal)).toEqual(expectedOrdinals);
+    expect(controller.snapshot().links.find((link) => link.target === verifiedPath)?.verification).toEqual({
+      digest, fingerprint, ordinal: { message: 4, part: 0, match: 2 },
+    });
+    dependencies.links = vi.fn(() => Promise.resolve({ ...authoritative, readRevision: 2, links: [] }));
+    await controller.refresh();
+    expect(controller.snapshot().links.map((link) => link.firstOrdinal)).toEqual(expectedOrdinals);
+    expect(controller.snapshot().links.map((link) => link.occurrences)).toEqual([1, 1, 1, 1]);
   });
 
   it("projects and rebases assistant fingerprint evidence", async () => {

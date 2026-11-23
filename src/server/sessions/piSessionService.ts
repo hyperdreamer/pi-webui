@@ -2822,7 +2822,7 @@ export class PiSessionService implements SessionRouteService {
     const linksByIdentity = new Map<string, SessionLinkRecord>();
     let totalBytes = 0;
     let truncated = false;
-    let oldestScannedIndex = 0;
+    let oldestScannedIndex = -1;
     let scanStopped = false;
     let workSinceYield = 0;
 

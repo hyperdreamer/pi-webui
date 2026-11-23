@@ -138,6 +138,17 @@ describe("PiSessionService session links", () => {
     await service.dispose();
   });
 
+  it("reports -1 for an empty branch watermark", async () => {
+    const { service } = serviceWith("empty-branch", []);
+    try {
+      const response = await service.sessionLinks({ id: "empty-branch", cwd: "/repo" });
+      expect(response.messageCount).toBe(0);
+      expect(response.oldestScannedIndex).toBe(-1);
+    } finally {
+      await service.dispose();
+    }
+  });
+
   it("round-trips producer message ordinals at and beyond the first thousand messages through the client parser", async () => {
     const branch = [
       ...Array.from({ length: 1000 }, (_, index) => assistant("history", `history-${String(index)}`)),

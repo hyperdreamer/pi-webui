@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { PluginSessionLink } from "../plugins/types";
-import { parseSessionArtifactResponse, parseSessionLinksResponse } from "./parsers";
+import { parseSessionArtifactProbeResponse, parseSessionArtifactResponse, parseSessionLinksResponse } from "./parsers";
 import { parseSessionArtifactResponse as parsePublicSessionArtifactResponse } from "../api";
 
 const successBody = {
@@ -63,6 +63,22 @@ describe("parseSessionArtifactResponse", () => {
       ok: false,
       link: fileLink,
       error: { code: "unavailable", message: "The session or file service is unavailable.", status: 502 },
+    });
+  });
+
+  it("rejects a truncated full-read body while accepting the same probe prefix", () => {
+    const fileLink = link({ target: "/tmp/a.txt", kind: "file" });
+    const prefix = { ...successBody, truncated: true };
+
+    expect(parseSessionArtifactResponse(prefix, fileLink, 200)).toEqual({
+      ok: false,
+      link: fileLink,
+      error: { code: "unavailable", message: "The session or file service is unavailable.", status: 200 },
+    });
+    expect(parseSessionArtifactProbeResponse(prefix, fileLink, 200)).toMatchObject({
+      ok: true,
+      text: prefix.content,
+      truncated: true,
     });
   });
 

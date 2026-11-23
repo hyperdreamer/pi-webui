@@ -260,7 +260,7 @@ describe("session artifact route", () => {
     await expectArtifact("path=nul.txt", 415, { code: "unsupported", message: unsupportedMessage });
     await expectArtifact("path=invalid-utf8.txt", 415, { code: "unsupported", message: unsupportedMessage });
     await expectArtifact("path=directory", 415, { code: "unsupported", message: unsupportedMessage });
-    await expectArtifact("path=missing.txt", 404, { code: "not-found", message: "The requested artifact was not found." });
+    await expectArtifact("path=missing.txt", 404, { code: "not-found", message: "The linked file was not found." });
     await expectArtifact("path=extensionless-graph&mode=read&maxBytes=1048576", 400, { code: "malformed", message: "The request is malformed." });
     await expectArtifact("path=extensionless-graph&mode=probe", 400, { code: "malformed", message: "The request is malformed." });
     await expectArtifact("path=extensionless-graph&mode=probe&maxBytes=0", 400, { code: "malformed", message: "The request is malformed." });
@@ -281,7 +281,7 @@ describe("session artifact route", () => {
     expect(encodedTarget.json()).toMatchObject({ path: join(externalRoot, "a%20b.txt"), content: "encoded target" });
 
     await writeFile(join(workspaceRoot, "large.txt"), Buffer.alloc(2 * 1024 * 1024 + 1, 0x61));
-    await expectArtifact("path=large.txt", 413, { code: "too-large", message: "The target is too large to display." });
+    await expectArtifact("path=large.txt", 413, { code: "too-large", message: "The linked file is larger than the 2 MiB readable limit." });
     const prefix = await app.inject({ method: "GET", url: "/api/session-artifacts/session-full?cwd=%2Frejected-hint&path=large.txt&mode=probe&maxBytes=1048576" });
     expect(prefix.statusCode).toBe(200);
     expect(prefix.json()).toMatchObject({ size: 1_048_576, truncated: true, content: "a".repeat(1_048_576) });

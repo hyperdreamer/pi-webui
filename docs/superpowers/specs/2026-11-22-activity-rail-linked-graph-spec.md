@@ -306,7 +306,7 @@ Markdown angle destinations are scanned as one candidate and may contain spaces.
 
 Code-fence bodies are scanned. A fence opening line's language tag is not scanned. The opening and closing fence markers themselves are not scanned. Inline code spans are scanned as text. A candidate inside a code span or fenced body is therefore discovered when it satisfies the same grammar.
 
-`extractSessionLinks()` returns matches in source order. It retains at most 1,000 matches from one text block. The daemon treats each visible text part as one part and retains at most 1,000 visible parts from one message. A retained match's zero-based `match` is its position within that part. The daemon's `part` is the zero-based visible-part position. The `message` component is the original zero-based index in the complete history and may reach or exceed 1,000. The `part` and `match` components remain below 1,000, so tuple arithmetic cannot collide within a message.
+`extractSessionLinks()` returns matches in source order. It retains at most 1,000 matches from one text block. The daemon treats each visible text part as one part and retains at most 1,000 visible parts from one message. A retained match's zero-based `match` is its position within that part. The daemon's `part` is the zero-based visible-part position. No ordinal component reaches 1,000, so tuple arithmetic cannot collide.
 
 `canonicalSessionLinkTarget()` returns `undefined` for an unsupported scheme, a malformed URL, a non-local `file:` host, or an empty target. Its algorithm is fixed.
 

@@ -14,13 +14,6 @@ interface CachedArtifact {
   readonly artifact: PluginSessionArtifactResult & { ok: true };
 }
 
-interface CacheIdentity {
-  readonly service: PluginSessionLinks;
-  readonly machineId: string;
-  readonly sessionId: string;
-  readonly branchEpoch: number;
-}
-
 interface ElementState {
   readonly kind: "idle" | "loading" | "empty" | "ready" | "error" | "incomplete";
   readonly resolution?: GraphResolution;
@@ -55,9 +48,6 @@ class SessionLinkedGraphElement extends BaseElement {
   private operationController: AbortController | undefined;
   private refreshGeneration = 0;
   private refreshInFlightToken: number | undefined;
-  private readonly cache = new Map<string, CachedArtifact>();
-  private readonly latestCacheKeyByTarget = new Map<string, string>();
-  private cacheIdentity: CacheIdentity | undefined;
   private readonly root: ShadowRoot;
 
   constructor() {
@@ -86,7 +76,6 @@ class SessionLinkedGraphElement extends BaseElement {
       this.unsubscribe = undefined;
       this.service = nextService;
     }
-    this.clearArtifactCache();
     this.snapshotValue = nextService?.snapshot();
     this.state = stateForSnapshot(this.snapshotValue);
     if (this.connected && identityChanged && nextService !== undefined) this.subscribe(nextService);
@@ -144,8 +133,8 @@ class SessionLinkedGraphElement extends BaseElement {
     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
     if (machineId !== undefined && machineId !== snapshot.machineId) return;
 
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-    this.ensureCacheIdentity(service, snapshot, machineId ?? snapshot.machineId);
+    const operationCache = new Map<string, CachedArtifact>();
+    const operationCacheKeyByTarget = new Map<string, string>();
     const revision = ++this.operationRevision;
     const controller = new AbortController();
     this.operationController?.abort();
@@ -156,12 +145,18 @@ class SessionLinkedGraphElement extends BaseElement {
     const branchEpoch = snapshot.branchEpoch;
     const read = async (link: PluginSessionLink): Promise<PluginSessionArtifactResult> => {
       if (!bypassCache) {
-        const cached = this.cachedArtifact(link);
-        if (cached !== undefined) return cached;
+        const cachedKey = operationCacheKeyByTarget.get(link.target);
+        const cached = cachedKey === undefined ? undefined : operationCache.get(cachedKey);
+        const expectedDigest = link.verification?.digest;
+        if (cached !== undefined && (expectedDigest === undefined || cached.artifact.sha256.toLowerCase() === expectedDigest.toLowerCase())) {
+          return { ...cached.artifact, link };
+        }
       }
       const result = await service.read(link, bypassCache ? { bypassCache: true, signal: controller.signal } : { signal: controller.signal });
-      if (result.ok && this.isCurrentOperation(revision, service, sessionId, branchEpoch, controller)) {
-        this.cacheArtifact(result);
+      if (result.ok && !bypassCache && this.isCurrentOperation(revision, service, sessionId, branchEpoch, controller)) {
+        const key = cacheKey(result);
+        operationCache.set(key, { key, artifact: result });
+        operationCacheKeyByTarget.set(result.link.target, key);
       }
       return result;
     };
@@ -192,6 +187,7 @@ class SessionLinkedGraphElement extends BaseElement {
         }
       }
       if (!this.isCurrentOperation(revision, service, sessionId, branchEpoch, controller)) return;
+      if (resolution.status === "error" && resolution.error?.code === "stale") return;
       this.state = resolution.status === "ready"
         ? { kind: "ready", resolution, ...(snapshot.status === "incomplete" ? { incompleteSnapshot: true, ...(snapshot.incompleteReason === undefined ? {} : { incompleteReason: snapshot.incompleteReason }) } : {}) }
         : resolution.status === "error"
@@ -230,48 +226,6 @@ class SessionLinkedGraphElement extends BaseElement {
     this.operationRevision += 1;
     this.operationController?.abort();
     this.operationController = undefined;
-  }
-
-  private ensureCacheIdentity(service: PluginSessionLinks, snapshot: PluginSessionLinkSnapshot, machineId: string): void {
-    const current: CacheIdentity = {
-      service,
-      machineId,
-      sessionId: snapshot.sessionId,
-      branchEpoch: snapshot.branchEpoch,
-    };
-    const previous = this.cacheIdentity;
-    if (previous?.service !== current.service
-      || previous.machineId !== current.machineId
-      || previous.sessionId !== current.sessionId
-      || previous.branchEpoch !== current.branchEpoch) {
-      this.clearArtifactCache();
-      this.cacheIdentity = current;
-    }
-  }
-
-  private clearArtifactCache(): void {
-    this.cache.clear();
-    this.latestCacheKeyByTarget.clear();
-    this.cacheIdentity = undefined;
-  }
-
-  private cachedArtifact(link: PluginSessionLink): (PluginSessionArtifactResult & { ok: true }) | undefined {
-    const key = this.latestCacheKeyByTarget.get(link.target);
-    if (key === undefined) return undefined;
-    const cached = this.cache.get(key);
-    if (cached === undefined) {
-      this.latestCacheKeyByTarget.delete(link.target);
-      return undefined;
-    }
-    const expectedDigest = link.verification?.digest;
-    if (expectedDigest !== undefined && cached.artifact.sha256.toLowerCase() !== expectedDigest.toLowerCase()) return undefined;
-    return { ...cached.artifact, link };
-  }
-
-  private cacheArtifact(artifact: PluginSessionArtifactResult & { ok: true }): void {
-    const key = cacheKey(artifact);
-    this.cache.set(key, { key, artifact });
-    this.latestCacheKeyByTarget.set(artifact.link.target, key);
   }
 
   private contextSessionId(): string | undefined {
@@ -360,7 +314,7 @@ function selectedSessionId(context: ActivityRailContext | undefined): string | u
 function stateForSnapshot(snapshot: PluginSessionLinkSnapshot | undefined): ElementState {
   if (snapshot === undefined || snapshot.status === "idle") return { kind: "idle" };
   if (snapshot.status === "loading") return { kind: "loading" };
-  if (snapshot.status === "error") return { kind: "error", message: snapshot.error ?? "The session links could not be loaded." };
+  if (snapshot.status === "error") return { kind: "error", message: "The session or file service is unavailable." };
   if (snapshot.status === "incomplete") {
     return snapshot.incompleteReason === undefined
       ? { kind: "incomplete" }
@@ -373,7 +327,10 @@ function renderState(state: ElementState): string {
   if (state.kind === "idle") return `<section class="empty-state"><h2>Session graph</h2><p>Select a session to find a progress graph.</p></section>`;
   if (state.kind === "loading") return `<section class="loading-state" aria-busy="true"><div class="skeleton"></div><div class="skeleton short"></div><p>Loading progress graph...</p></section>`;
   if (state.kind === "empty") return `<section class="empty-state"><h2>No progress graph found</h2><p>Linked artifacts did not contain a graph.</p></section>`;
-  if (state.kind === "error") return `<section class="error-state" role="alert"><h2>Progress graph unavailable</h2><p>${escapeHtml(state.resolution?.error?.message ?? state.message ?? "The graph could not be loaded.")}</p><button type="button" data-refresh>Refresh</button></section>`;
+  if (state.kind === "error") {
+    const message = capabilityErrorMessage(state.resolution?.error, state.resolution?.link) ?? state.message ?? "The session or file service is unavailable.";
+    return `<section class="error-state" role="alert"><h2>Progress graph unavailable</h2><p>${escapeHtml(message)}</p><button type="button" data-refresh>Refresh</button></section>`;
+  }
   if (state.kind === "incomplete") return `<section class="incomplete-state" role="status"><h2>Graph search incomplete</h2><p>${escapeHtml(state.resolution?.incompleteReason ?? state.incompleteReason ?? state.message ?? "The graph search reached its budget.")}</p><button type="button" data-refresh>Refresh</button></section>`;
 
   const resolution = state.resolution;
@@ -431,6 +388,26 @@ function isHttpUrl(target: string): boolean {
     return url.protocol === "http:" || url.protocol === "https:";
   } catch {
     return false;
+  }
+}
+
+function capabilityErrorMessage(
+  error: GraphResolution["error"] | undefined,
+  link: PluginSessionLink | undefined,
+): string | undefined {
+  if (error === undefined) return undefined;
+  switch (error.code) {
+    case "denied": return "PI WEBUI is not allowed to read this path. Add its root under Settings → General → External path access.";
+    case "not-found": return `The linked file no longer exists at ${link?.target ?? "the selected target"}.`;
+    case "session-mismatch": return "This link belongs to a session that is no longer selected.";
+    case "unsupported": return "This target cannot be displayed as a text graph.";
+    case "too-large": return "The linked file is larger than the 2 MiB readable limit.";
+    case "malformed": return "The link is not a valid file or URL target.";
+    case "network":
+    case "cors": return "The browser could not fetch this URL (network or CORS).";
+    case "status": return `The URL answered ${String(error.status ?? "unknown")}.`;
+    case "unavailable": return "The session or file service is unavailable.";
+    case "stale": return undefined;
   }
 }
 
