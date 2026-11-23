@@ -2,6 +2,7 @@
 
 /* eslint-disable @typescript-eslint/consistent-type-assertions, @typescript-eslint/require-await, @typescript-eslint/unbound-method */
 
+import { createHash } from "node:crypto";
 import type { TemplateResult } from "lit";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { readSessionLinkUrl } from "../../src/client/src/controllers/sessionLinksController";
@@ -266,6 +267,55 @@ describe("session graph Activity Rail plugin", () => {
     });
   });
 
+  it.each(["success", "failure"] as const)("ignores a retired refresh %s after reconnect while a newer refresh is pending", async (outcome) => {
+    const candidate = link("/tmp/refresh-generation.txt");
+    const initial = { ...snapshot(), links: [candidate] };
+    const fakeLinks = createFakeLinks(initial);
+    const refreshA = pendingRefresh();
+    const refreshB = pendingRefresh();
+    fakeLinks.refresh = vi.fn().mockReturnValueOnce(refreshA.promise).mockReturnValueOnce(refreshB.promise);
+    const oldText = `${pmFullRenderText}\nOLD REFRESH BYTES`;
+    const newText = `${pmFullRenderText}\nNEW REFRESH BYTES`;
+    const modifiedAt = "2026-11-22T00:00:00Z";
+    const oldArtifact = { ...graphArtifact(candidate, oldText), sha256: createHash("sha256").update(oldText).digest("hex"), modifiedAt };
+    const newArtifact = { ...graphArtifact(candidate, newText), sha256: createHash("sha256").update(newText).digest("hex"), modifiedAt };
+    expect(newArtifact.size).toBe(oldArtifact.size);
+    expect(newArtifact.modifiedAt).toBe(oldArtifact.modifiedAt);
+    expect(newArtifact.sha256).not.toBe(oldArtifact.sha256);
+    const read = vi.fn<PluginSessionLinks["read"]>().mockResolvedValue(oldArtifact);
+    fakeLinks.read = read;
+    const host = { requestRender: vi.fn(), close: vi.fn() };
+    const element = document.createElement("session-linked-graph") as HTMLElement & { context?: ActivityRailContext };
+    element.context = { state: { selectedSession: { id: "session-1" } }, sessionLinks: fakeLinks, host } as unknown as ActivityRailContext;
+    document.body.append(element);
+    await vi.waitFor(() => { expect(element.shadowRoot?.querySelector("pre")?.textContent).toBe(oldText); });
+
+    element.shadowRoot?.querySelector<HTMLButtonElement>("[data-refresh]")?.click();
+    expect(fakeLinks.refresh).toHaveBeenCalledTimes(1);
+    element.remove();
+    document.body.append(element);
+    await vi.waitFor(() => { expect(element.shadowRoot?.querySelector("pre")?.textContent).toBe(oldText); });
+    read.mockClear();
+    element.shadowRoot?.querySelector<HTMLButtonElement>("[data-refresh]")?.click();
+    expect(fakeLinks.refresh).toHaveBeenCalledTimes(2);
+
+    if (outcome === "success") refreshA.resolve();
+    else refreshA.reject(new Error("Retired refresh failed"));
+    await flush();
+    await flush();
+    expect(read).not.toHaveBeenCalled();
+    expect(element.shadowRoot?.querySelector("pre")?.textContent).toBe(oldText);
+    expect(element.shadowRoot?.textContent).not.toContain("Retired refresh failed");
+
+    read.mockResolvedValue(newArtifact);
+    fakeLinks.emit({ ...initial, revision: 2 });
+    refreshB.resolve();
+    await vi.waitFor(() => { expect(element.shadowRoot?.querySelector("pre")?.textContent).toBe(newText); });
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read).toHaveBeenCalledWith(candidate, expect.objectContaining({ bypassCache: true }));
+    expect(read.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+  });
+
   it("renders a graph without newer failures as the latest graph", async () => {
     const fakeLinks = createFakeLinks({ ...snapshot(), links: [graphLink] });
     const host = { requestRender: vi.fn(), close: vi.fn() };
@@ -384,6 +434,17 @@ describe("session graph Activity Rail plugin", () => {
     expect(element.shadowRoot?.querySelector("main")?.className).toContain("stacked");
   });
 });
+
+function pendingRefresh(): { promise: Promise<void>; resolve: () => void; reject: (error: Error) => void } {
+  let resolve: (() => void) | undefined;
+  let reject: ((error: Error) => void) | undefined;
+  const promise = new Promise<void>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  if (resolve === undefined || reject === undefined) throw new Error("Expected refresh controls");
+  return { promise, resolve, reject };
+}
 
 async function flush(): Promise<void> {
   await Promise.resolve();

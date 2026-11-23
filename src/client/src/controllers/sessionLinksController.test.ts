@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { resolveLatestGraph } from "../../../../pi-webui-plugins/session-graph/graphResolver";
 import { describe, expect, it, vi } from "vitest";
 import { canonicalSessionLinkTarget, extractSessionLinks, projectVisibleParts } from "../../../shared/sessionLinks";
 import type { SessionLinksResponse, SessionUiEvent } from "../../../shared/apiTypes";
@@ -633,6 +634,53 @@ describe("session links regression coverage", () => {
         verification: { digest, fingerprint, ordinal: { message: expectedMessage, part: 0, match: 0 } },
       });
     }
+  });
+
+  it("publishes verification-ordinal changes between otherwise identical merged aggregates and verifies their bytes", async () => {
+    const text = "Build progress\n├─ contracts done\n└─ tests pending\nPROGRESS done: 3/4";
+    const digest = createHash("sha256").update(text).digest("hex");
+    const path = `/tmp/graph-${digest}.txt`;
+    const earlier = {
+      ...graphLink,
+      id: `file\u0000${path}`,
+      target: path,
+      occurrences: 2,
+      firstOrdinal: { message: 1, part: 0, match: 0 },
+      lastOrdinal: { message: 6, part: 0, match: 0 },
+      verification: { digest, ordinal: { message: 1, part: 0, match: 0 } },
+    };
+    const later = { ...earlier, verification: { digest, ordinal: { message: 5, part: 0, match: 0 } } };
+    expect(later).toEqual({ ...earlier, verification: { ...earlier.verification, ordinal: later.verification.ordinal } });
+    const dependencies = createDependencies((resolve) => { resolve({ ...authoritative, links: [earlier] }); });
+    dependencies.artifactProbe = vi.fn<SessionLinksControllerDependencies["artifactProbe"]>((link) => Promise.resolve({ ok: true, link, text, bytes: Buffer.byteLength(text), truncated: false }));
+    const read = vi.fn<SessionLinksControllerDependencies["artifactRead"]>((link) => Promise.resolve({ ok: true, link, text, size: Buffer.byteLength(text), sha256: digest, fetchedAt: "2026-11-22T00:00:00.000Z" }));
+    dependencies.artifactRead = read;
+    const controller = new SessionLinksController(dependencies);
+    controller.selected(select);
+    await flush();
+    // Replay the same live evidence against both authoritative aggregates without changing their totals or bounds.
+    controller.liveEvent(target, { type: "message.end", message: { role: "assistant", content: `[graph](${path})` }, seq: 11 }, { socketIncarnation: 1, seq: 11 });
+    const before = controller.snapshot().links[0];
+    if (before === undefined) throw new Error("Expected the earlier merged aggregate");
+    expect(before).toMatchObject({ occurrences: 3, firstOrdinal: { message: 1 }, lastOrdinal: { message: 6 }, verification: { digest, ordinal: { message: 4, part: 0, match: 0 } } });
+
+    dependencies.links = vi.fn(() => Promise.resolve({ ...authoritative, readRevision: 2, links: [later] }));
+    await controller.refresh();
+    const after = controller.snapshot().links[0];
+    if (after === undefined) throw new Error("Expected the later merged aggregate");
+    expect(after).toEqual({ ...before, verification: later.verification });
+    expect(after.verification?.ordinal).toEqual({ message: 5, part: 0, match: 0 });
+
+    const resolved = await resolveLatestGraph(controller.snapshot(), controller.probe.bind(controller), controller.read.bind(controller));
+    expect(read).toHaveBeenLastCalledWith(after, false, expect.any(AbortSignal));
+    expect(resolved).toMatchObject({ status: "ready", link: after, verified: true, artifact: { sha256: digest } });
+
+    const mismatched = { ...later, verification: { ...later.verification, digest: "b".repeat(64) } };
+    dependencies.links = vi.fn(() => Promise.resolve({ ...authoritative, readRevision: 3, links: [mismatched] }));
+    await controller.refresh();
+    const wrongBytes = await resolveLatestGraph(controller.snapshot(), controller.probe.bind(controller), controller.read.bind(controller));
+    expect(wrongBytes).toMatchObject({ status: "ready", verified: false, link: { verification: mismatched.verification }, artifact: { sha256: digest } });
+    controller.deselected();
   });
 
   it("uses the newest verification evidence when an assistant repeats a citation", async () => {

@@ -58,6 +58,12 @@ export async function resolveLatestGraph(
       continue;
     }
 
+    // Reserve full reads for graph-shaped candidates after probe classification.
+    if (graphSignals(probeResult.text) < 2) {
+      if (probeCount >= PROBE_BUDGET) return incomplete("probe-budget");
+      continue;
+    }
+
     if (readCount >= READ_BUDGET) return incomplete("read-budget");
     readCount += 1;
     const artifact = await read(link);

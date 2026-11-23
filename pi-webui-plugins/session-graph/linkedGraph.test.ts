@@ -77,15 +77,12 @@ const graphArtifact = (link: PluginSessionLink, text: string, sha256 = "a".repea
   fetchedAt: "2026-11-22T00:00:00.000Z",
 });
 
-const probeText = vi.fn(async (link: PluginSessionLink) => ({ ok: true as const, link, text: nonPmGraphText, bytes: nonPmGraphText.length, truncated: false }));
-const readGraph = vi.fn(async (link: PluginSessionLink) => graphArtifact(link, link.target === pmFullRenderTarget ? pmFullRenderText : nonPmGraphText));
 const newerNonGraphLinks = Array.from({ length: 13 }, (_, index) => linkFor(`/tmp/newer-${String(index)}.txt`, 30 - index));
-const probeNonGraphCandidates = vi.fn(async (link: PluginSessionLink) => {
-  const result = await probeText(link);
-  return link.id === pmFullRenderLink.id ? result : errorProbe(link, "unsupported");
-});
-const readGraphAfterNonGraphCandidates = vi.fn(async (link: PluginSessionLink) => readGraph(link));
-
+// Controller ruling R1 replaces the conflicting helpers with complete prose probes for the newer files.
+const fixtureTextByTarget = new Map(newerNonGraphLinks.map((link) => [link.target, graphlessPmNamedText]));
+fixtureTextByTarget.set(pmFullRenderTarget, pmFullRenderText);
+const probeText = vi.fn(async (link: PluginSessionLink) => graphProbe(link, fixtureTextByTarget.get(link.target) ?? nonPmGraphText));
+const readGraph = vi.fn(async (link: PluginSessionLink) => graphArtifact(link, fixtureTextByTarget.get(link.target) ?? nonPmGraphText));
 
 function errorProbe(link: PluginSessionLink, code: PluginSessionArtifactErrorCode): PluginSessionProbeResult {
   return { ok: false, link, text: "", bytes: 0, truncated: false, error: { code, message: code } };
@@ -95,30 +92,34 @@ function errorRead(link: PluginSessionLink, code: PluginSessionArtifactErrorCode
   return { ok: false, link, error: { code, message: code } };
 }
 
-function graphProbe(link: PluginSessionLink, text = nonPmGraphText): PluginSessionProbeResult {
-  return { ok: true, link, text, bytes: new TextEncoder().encode(text).byteLength, truncated: false };
+function graphProbe(link: PluginSessionLink, text = nonPmGraphText, truncated = false): PluginSessionProbeResult {
+  return { ok: true, link, text, bytes: new TextEncoder().encode(text).byteLength, truncated };
 }
 
 describe("resolveLatestGraph", () => {
-  // The exact mandated helper body returns graph-shaped text for every target. The direct fixture test therefore records the newest-link result, while the older-graph fallback is covered with explicit probe failures below.
-  it("uses the mandated graph fixtures with more than twelve newer links", async () => {
+  it("finds an older content-shaped graph after more than twelve newer non-graph links", async () => {
     probeText.mockClear();
     readGraph.mockClear();
     const result = await resolveLatestGraph(snapshotWith([...newerNonGraphLinks, pmFullRenderLink]), probeText, readGraph);
     expect(result.status).toBe("ready");
-    expect(result.link).toBe(newerNonGraphLinks[0]);
+    expect(result.link).toBe(pmFullRenderLink);
     expect(result.title).toBe("latest graph");
-    expect(probeText).toHaveBeenCalledTimes(1);
+    expect(result.newerUnreadable).toBeUndefined();
+    expect(probeText).toHaveBeenCalledTimes(14);
+    expect(probeText.mock.calls.length).toBeLessThanOrEqual(24);
     expect(readGraph).toHaveBeenCalledTimes(1);
+    expect(readGraph).toHaveBeenCalledWith(pmFullRenderLink);
   });
 
   it("falls back to an older graph after more than twelve newer probe failures", async () => {
-    probeText.mockClear();
-    const result = await resolveLatestGraph(snapshotWith([...newerNonGraphLinks, pmFullRenderLink]), probeNonGraphCandidates, readGraphAfterNonGraphCandidates);
+    const probe = vi.fn(async (link: PluginSessionLink) => link === pmFullRenderLink
+      ? graphProbe(link, pmFullRenderText)
+      : errorProbe(link, "unsupported"));
+    const result = await resolveLatestGraph(snapshotWith([...newerNonGraphLinks, pmFullRenderLink]), probe, readGraph);
     expect(result.status).toBe("ready");
     expect(result.link).toBe(pmFullRenderLink);
     expect(result.title).toBe("latest readable graph");
-    expect(probeText).toHaveBeenCalledTimes(14);
+    expect(probe).toHaveBeenCalledTimes(14);
   });
 
   it("accepts extensionless and non-PM graph content", async () => {
@@ -156,18 +157,29 @@ describe("resolveLatestGraph", () => {
     expect(deniedResult).toMatchObject({ status: "error", error: { code: "denied" } });
   });
 
-  it("reads every successful text probe and classifies the full artifact", async () => {
-    const link = linkFor("/tmp/graph-with-late-signals.txt", 4);
-    const prefix = "ordinary text ".repeat(700);
-    const fullText = `${prefix}\n${nonPmGraphText}`;
-    const probe = vi.fn(async (candidate: PluginSessionLink) => graphProbe(candidate, prefix));
+  it.each([false, true])("skips graphless probes without a full read when truncated is %s", async (truncated) => {
+    const link = linkFor("/tmp/ordinary-prose.txt", 4);
+    const probe = vi.fn(async (candidate: PluginSessionLink) => graphProbe(candidate, "ordinary prose", truncated));
+    const read = vi.fn(async (candidate: PluginSessionLink) => graphArtifact(candidate, nonPmGraphText));
+
+    const result = await resolveLatestGraph(snapshotWith([link]), probe, read);
+
+    expect(result).toEqual({ status: "empty" });
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it("reads truncated graph prefixes and classifies the full artifact", async () => {
+    const link = linkFor("/tmp/large-graph.txt", 4);
+    const fullText = `${nonPmGraphText}\n${"graph detail ".repeat(700)}`;
+    const probe = vi.fn(async (candidate: PluginSessionLink) => graphProbe(candidate, nonPmGraphText, true));
     const read = vi.fn(async (candidate: PluginSessionLink) => graphArtifact(candidate, fullText));
 
     const result = await resolveLatestGraph(snapshotWith([link]), probe, read);
 
-    expect(result).toMatchObject({ status: "ready", link });
+    expect(result).toMatchObject({ status: "ready", link, text: fullText });
     expect(read).toHaveBeenCalledTimes(1);
   });
+
   it("treats a newer accepted-text full-read failure as terminal", async () => {
     const newerAcceptedText = linkFor("/tmp/newer-accepted.txt", 30);
     const probeAcceptedThenFail = vi.fn(async (link: PluginSessionLink) => graphProbe(link, nonPmGraphText));
@@ -210,9 +222,22 @@ describe("resolveLatestGraph", () => {
     expect(result.title).toBeUndefined();
   });
 
+  it("stops at the probe cap for complete prose before reaching an older graph", async () => {
+    const newer = Array.from({ length: 24 }, (_, index) => linkFor(`/tmp/prose-${String(index)}`, 100 - index));
+    const probe = vi.fn(async (link: PluginSessionLink) => graphProbe(link, link === pmFullRenderLink ? pmFullRenderText : "ordinary prose"));
+    const read = vi.fn(async (link: PluginSessionLink) => graphArtifact(link, pmFullRenderText));
+
+    const result = await resolveLatestGraph(snapshotWith([...newer, pmFullRenderLink]), probe, read);
+
+    expect(probe).toHaveBeenCalledTimes(24);
+    expect(result).toMatchObject({ status: "incomplete", incompleteReason: "probe-budget" });
+    expect(result.title).toBeUndefined();
+    expect(read).not.toHaveBeenCalled();
+  });
+
   it("stops after the full-read budget without claiming a latest graph", async () => {
     const links = Array.from({ length: 10 }, (_, index) => linkFor(`/tmp/read-${String(index)}.txt`, 100 - index));
-    const probe = vi.fn(async (link: PluginSessionLink) => graphProbe(link, nonPmGraphText));
+    const probe = vi.fn(async (link: PluginSessionLink) => graphProbe(link, nonPmGraphText, true));
     const read = vi.fn(async (link: PluginSessionLink) => graphArtifact(link, "ordinary text"));
     const result = await resolveLatestGraph(snapshotWith(links), probe, read);
     expect(read).toHaveBeenCalledTimes(8);
@@ -226,7 +251,7 @@ describe("resolveLatestGraph", () => {
     if (final === undefined) throw new Error("Expected final candidate");
     const result = await resolveLatestGraph(
       snapshotWith(links),
-      async (link) => graphProbe(link, nonPmGraphText),
+      async (link) => graphProbe(link, nonPmGraphText, true),
       async (link) => graphArtifact(link, link === final ? nonPmGraphText : "ordinary text"),
     );
     expect(result).toMatchObject({ status: "ready", link: final });

@@ -53,7 +53,7 @@ class SessionLinkedGraphElement extends BaseElement {
   private connected = false;
   private operationRevision = 0;
   private operationController: AbortController | undefined;
-  private forceRead = 0;
+  private refreshGeneration = 0;
   private refreshInFlightToken: number | undefined;
   private readonly cache = new Map<string, CachedArtifact>();
   private readonly latestCacheKeyByTarget = new Map<string, string>();
@@ -126,11 +126,9 @@ class SessionLinkedGraphElement extends BaseElement {
       this.state = stateForSnapshot(next);
       this.stopOperation();
       const refreshPending = this.refreshInFlightToken !== undefined;
-      const forceRead = this.forceRead;
-      if (!refreshPending) this.forceRead = 0;
       this.render();
       this.contextValue?.host.requestRender();
-      if (!refreshPending) void this.resolveCurrent(forceRead > 0);
+      if (!refreshPending) void this.resolveCurrent(false);
     });
   }
 
@@ -290,29 +288,29 @@ class SessionLinkedGraphElement extends BaseElement {
   private async refresh(): Promise<void> {
     const service = this.service;
     if (service === undefined) return;
-    const refreshToken = ++this.forceRead;
+    const refreshToken = ++this.refreshGeneration;
     this.refreshInFlightToken = refreshToken;
+    this.stopOperation();
     try {
       await service.refresh();
-      if (!this.connected || service !== this.service || this.refreshInFlightToken !== refreshToken) return;
+      if (!this.isCurrentRefresh(service, refreshToken)) return;
       this.snapshotValue = service.snapshot();
       this.state = stateForSnapshot(this.snapshotValue);
       this.render();
       void this.resolveRefresh(service, refreshToken);
     } catch (error) {
-      if (this.refreshInFlightToken !== refreshToken) return;
-      this.forceRead = 0;
-      this.refreshInFlightToken = undefined;
+      if (!this.isCurrentRefresh(service, refreshToken)) return;
+      this.cancelRefresh();
       this.state = { kind: "error", message: formatError(error) };
       this.render();
     }
   }
 
   private async resolveRefresh(service: PluginSessionLinks, refreshToken: number): Promise<void> {
-    while (this.connected && service === this.service && this.refreshInFlightToken === refreshToken) {
+    while (this.isCurrentRefresh(service, refreshToken)) {
       const revision = this.snapshotValue?.revision;
       await this.resolveCurrent(true);
-      if (service !== this.service || this.refreshInFlightToken !== refreshToken) return;
+      if (!this.isCurrentRefresh(service, refreshToken)) return;
       if (this.snapshotValue?.revision === revision) {
         this.cancelRefresh();
         return;
@@ -320,8 +318,11 @@ class SessionLinkedGraphElement extends BaseElement {
     }
   }
 
+  private isCurrentRefresh(service: PluginSessionLinks, refreshToken: number): boolean {
+    return this.connected && service === this.service && this.refreshInFlightToken === refreshToken;
+  }
+
   private cancelRefresh(): void {
-    this.forceRead = 0;
     this.refreshInFlightToken = undefined;
   }
 
