@@ -70,7 +70,7 @@ function createFakeLinks(initial: PluginSessionLinkSnapshot = snapshot()): Plugi
       return () => listeners.delete(listener);
     }),
     refresh: vi.fn(async () => undefined),
-    probe: vi.fn(async (candidate: PluginSessionLink) => ({ ok: true, link: candidate, text: pmFullRenderText, bytes: pmFullRenderText.length, truncated: false })),
+    probe: vi.fn(async (candidate: PluginSessionLink) => ({ ok: true, link: candidate, text: pmFullRenderText, bytes: pmFullRenderText.length, truncated: true })),
     read: vi.fn(async (candidate: PluginSessionLink) => graphArtifact(candidate)),
     emit(next) {
       current = next;
@@ -141,6 +141,7 @@ describe("session graph Activity Rail plugin", () => {
     document.body.append(element);
     await flush();
     expect(element.shadowRoot?.querySelector("pre")?.textContent).toContain("PROGRESS done: 3/4");
+    expect(element.shadowRoot?.querySelector("[data-open-url]")).toBeNull();
     expect(element.shadowRoot?.querySelector("pre")?.style.whiteSpace).toBe("pre");
     expect(element.shadowRoot?.textContent).toContain("↔ scroll");
     expect(element.shadowRoot?.querySelector(".edge-fade")).not.toBeNull();
@@ -180,7 +181,7 @@ describe("session graph Activity Rail plugin", () => {
     const graphLinks = createFakeLinks({ ...snapshot(), links: [newer, graphLink] });
     graphLinks.probe = vi.fn(async (candidate: PluginSessionLink) => candidate === newer
       ? { ok: false as const, link: candidate, text: "", bytes: 0, truncated: false, error: { code: "denied" as const, message: "denied" } }
-      : { ok: true as const, link: candidate, text: pmFullRenderText, bytes: pmFullRenderText.length, truncated: false });
+      : { ok: true as const, link: candidate, text: pmFullRenderText, bytes: pmFullRenderText.length, truncated: true });
     graphLinks.read = vi.fn(async (candidate: PluginSessionLink) => graphArtifact(candidate));
     const graphHost = { requestRender: vi.fn(), close: vi.fn() };
     const graphElement = document.createElement("session-linked-graph") as HTMLElement & { context?: ActivityRailContext };
@@ -366,7 +367,8 @@ describe("session graph Activity Rail plugin", () => {
   it("refreshes URL reads with no-store when artifact metadata is unchanged", async () => {
     const urlLink = link(urlGraphTarget);
     const fakeLinks = createFakeLinks({ ...snapshot(), links: [urlLink] });
-    const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(() => Promise.resolve(new Response(pmFullRenderText, {
+    const urlGraphText = `${pmFullRenderText}\n${"graph detail ".repeat(700)}`;
+    const fetchMock = vi.fn<(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>>(() => Promise.resolve(new Response(urlGraphText, {
       status: 200,
       headers: {
         "content-type": "text/plain; charset=utf-8",
@@ -387,7 +389,7 @@ describe("session graph Activity Rail plugin", () => {
     await vi.waitFor(() => {
       expect(readResults).toHaveLength(1);
     });
-    const artifactSize = new TextEncoder().encode(pmFullRenderText).byteLength;
+    const artifactSize = new TextEncoder().encode(urlGraphText).byteLength;
     expect(readResults[0]).toMatchObject({ ok: true, size: artifactSize, modifiedAt: "Sun, 22 Nov 2026 00:00:00 GMT" });
 
     element.shadowRoot?.querySelector<HTMLButtonElement>("[data-refresh]")?.click();
@@ -420,6 +422,11 @@ describe("session graph Activity Rail plugin", () => {
     expect(metadata).toContain("Size");
     expect(metadata).toContain("SHA-256");
     expect(metadata).toContain(D);
+    expect(element.shadowRoot?.querySelector("[data-open-url]")).toBeNull();
+    const layout = element.shadowRoot?.querySelector("style")?.textContent ?? "";
+    expect(layout).toContain("grid-template-columns: minmax(190px, 212px)");
+    expect(layout).toContain("max-width: 212px");
+    expect(element.shadowRoot?.querySelector("main")?.className).not.toContain("stacked");
   });
 
   it("renders the narrow stacked layout", async () => {

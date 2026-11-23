@@ -167,7 +167,30 @@ class SessionLinkedGraphElement extends BaseElement {
     };
 
     try {
-      const resolution = await resolveLatestGraph(snapshot, (link, options) => service.probe(link, { ...options, signal: controller.signal }), read);
+      let resolution = await resolveLatestGraph(snapshot, (link, options) => service.probe(link, { ...options, signal: controller.signal }), read);
+      if (!this.isCurrentOperation(revision, service, sessionId, branchEpoch, controller)) return;
+      if (resolution.status === "ready" && resolution.artifact === undefined && resolution.link !== undefined) {
+        const selectedResolution = resolution;
+        const selectedLink: PluginSessionLink = resolution.link;
+        const artifact = await read(selectedLink);
+        if (!this.isCurrentOperation(revision, service, sessionId, branchEpoch, controller)) return;
+        if (!artifact.ok) {
+          resolution = { status: "error", error: artifact.error };
+        } else {
+          const hydrated = await resolveLatestGraph(
+            { ...snapshot, links: [selectedLink] },
+            (link) => Promise.resolve({ ok: true as const, link, text: artifact.text, bytes: artifact.size, truncated: true }),
+            () => Promise.resolve(artifact),
+          );
+          resolution = hydrated.status === "ready"
+            ? {
+              ...hydrated,
+              ...(selectedResolution.title === undefined ? {} : { title: selectedResolution.title }),
+              ...(selectedResolution.newerUnreadable === undefined ? {} : { newerUnreadable: selectedResolution.newerUnreadable }),
+            }
+            : hydrated;
+        }
+      }
       if (!this.isCurrentOperation(revision, service, sessionId, branchEpoch, controller)) return;
       this.state = resolution.status === "ready"
         ? { kind: "ready", resolution, ...(snapshot.status === "incomplete" ? { incompleteSnapshot: true, ...(snapshot.incompleteReason === undefined ? {} : { incompleteReason: snapshot.incompleteReason }) } : {}) }

@@ -652,7 +652,7 @@ describe("session links regression coverage", () => {
     const later = { ...earlier, verification: { digest, ordinal: { message: 5, part: 0, match: 0 } } };
     expect(later).toEqual({ ...earlier, verification: { ...earlier.verification, ordinal: later.verification.ordinal } });
     const dependencies = createDependencies((resolve) => { resolve({ ...authoritative, links: [earlier] }); });
-    dependencies.artifactProbe = vi.fn<SessionLinksControllerDependencies["artifactProbe"]>((link) => Promise.resolve({ ok: true, link, text, bytes: Buffer.byteLength(text), truncated: false }));
+    dependencies.artifactProbe = vi.fn<SessionLinksControllerDependencies["artifactProbe"]>((link) => Promise.resolve({ ok: true, link, text, bytes: Buffer.byteLength(text), truncated: true }));
     const read = vi.fn<SessionLinksControllerDependencies["artifactRead"]>((link) => Promise.resolve({ ok: true, link, text, size: Buffer.byteLength(text), sha256: digest, fetchedAt: "2026-11-22T00:00:00.000Z" }));
     dependencies.artifactRead = read;
     const controller = new SessionLinksController(dependencies);

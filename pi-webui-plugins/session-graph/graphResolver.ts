@@ -58,10 +58,12 @@ export async function resolveLatestGraph(
       continue;
     }
 
-    // Reserve full reads for graph-shaped candidates after probe classification.
-    if (graphSignals(probeResult.text) < 2) {
-      if (probeCount >= PROBE_BUDGET) return incomplete("probe-budget");
-      continue;
+    if (!probeResult.truncated) {
+      if (graphSignals(probeResult.text) < 2) {
+        if (probeCount >= PROBE_BUDGET) return incomplete("probe-budget");
+        continue;
+      }
+      return readyFromProbe(link, probeResult.text, newerUnreadable);
     }
 
     if (readCount >= READ_BUDGET) return incomplete("read-budget");
@@ -97,6 +99,16 @@ export async function resolveLatestGraph(
   function incomplete(reason: "probe-budget" | "read-budget"): GraphResolution {
     return { status: "incomplete", incompleteReason: reason };
   }
+}
+
+function readyFromProbe(link: PluginSessionLink, text: string, newerUnreadable: Failure | undefined): GraphResolution {
+  return {
+    status: "ready",
+    link,
+    text,
+    title: newerUnreadable === undefined ? "latest graph" : "latest readable graph",
+    ...(newerUnreadable === undefined ? {} : { newerUnreadable: { target: newerUnreadable.target, code: newerUnreadable.code } }),
+  };
 }
 
 function graphSignals(text: string): number {
