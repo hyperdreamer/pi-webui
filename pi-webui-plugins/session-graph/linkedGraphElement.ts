@@ -26,6 +26,7 @@ interface ElementState {
   readonly resolution?: GraphResolution;
   readonly message?: string;
   readonly incompleteReason?: PluginSessionLinkSnapshot["incompleteReason"];
+  readonly incompleteSnapshot?: boolean;
 }
 
 export function defineSessionLinkedGraphElement(): void {
@@ -53,6 +54,7 @@ class SessionLinkedGraphElement extends BaseElement {
   private operationRevision = 0;
   private operationController: AbortController | undefined;
   private forceRead = 0;
+  private refreshInFlightToken: number | undefined;
   private readonly cache = new Map<string, CachedArtifact>();
   private readonly latestCacheKeyByTarget = new Map<string, string>();
   private cacheIdentity: CacheIdentity | undefined;
@@ -78,6 +80,7 @@ class SessionLinkedGraphElement extends BaseElement {
       return;
     }
     this.stopOperation();
+    this.cancelRefresh();
     if (identityChanged) {
       this.unsubscribe?.();
       this.unsubscribe = undefined;
@@ -109,6 +112,7 @@ class SessionLinkedGraphElement extends BaseElement {
     if (!this.connected) return;
     this.connected = false;
     this.stopOperation();
+    this.cancelRefresh();
     this.unsubscribe?.();
     this.unsubscribe = undefined;
   }
@@ -121,11 +125,12 @@ class SessionLinkedGraphElement extends BaseElement {
       this.snapshotValue = next;
       this.state = stateForSnapshot(next);
       this.stopOperation();
+      const refreshPending = this.refreshInFlightToken !== undefined;
       const forceRead = this.forceRead;
-      this.forceRead = 0;
+      if (!refreshPending) this.forceRead = 0;
       this.render();
       this.contextValue?.host.requestRender();
-      void this.resolveCurrent(forceRead > 0);
+      if (!refreshPending) void this.resolveCurrent(forceRead > 0);
     });
   }
 
@@ -167,7 +172,7 @@ class SessionLinkedGraphElement extends BaseElement {
       const resolution = await resolveLatestGraph(snapshot, (link, options) => service.probe(link, { ...options, signal: controller.signal }), read);
       if (!this.isCurrentOperation(revision, service, sessionId, branchEpoch, controller)) return;
       this.state = resolution.status === "ready"
-        ? { kind: "ready", resolution, ...(snapshot.status === "incomplete" && snapshot.incompleteReason !== undefined ? { incompleteReason: snapshot.incompleteReason } : {}) }
+        ? { kind: "ready", resolution, ...(snapshot.status === "incomplete" ? { incompleteSnapshot: true, ...(snapshot.incompleteReason === undefined ? {} : { incompleteReason: snapshot.incompleteReason }) } : {}) }
         : resolution.status === "error"
           ? { kind: "error", resolution }
           : resolution.status === "incomplete"
@@ -286,22 +291,40 @@ class SessionLinkedGraphElement extends BaseElement {
     const service = this.service;
     if (service === undefined) return;
     const refreshToken = ++this.forceRead;
+    this.refreshInFlightToken = refreshToken;
     try {
       await service.refresh();
-      if (!this.connected || service !== this.service || this.forceRead !== refreshToken) {
-        return;
-      }
-      this.forceRead = 0;
+      if (!this.connected || service !== this.service || this.refreshInFlightToken !== refreshToken) return;
       this.snapshotValue = service.snapshot();
       this.state = stateForSnapshot(this.snapshotValue);
       this.render();
-      void this.resolveCurrent(true);
+      void this.resolveRefresh(service, refreshToken);
     } catch (error) {
+      if (this.refreshInFlightToken !== refreshToken) return;
       this.forceRead = 0;
+      this.refreshInFlightToken = undefined;
       this.state = { kind: "error", message: formatError(error) };
       this.render();
     }
   }
+
+  private async resolveRefresh(service: PluginSessionLinks, refreshToken: number): Promise<void> {
+    while (this.connected && service === this.service && this.refreshInFlightToken === refreshToken) {
+      const revision = this.snapshotValue?.revision;
+      await this.resolveCurrent(true);
+      if (service !== this.service || this.refreshInFlightToken !== refreshToken) return;
+      if (this.snapshotValue?.revision === revision) {
+        this.cancelRefresh();
+        return;
+      }
+    }
+  }
+
+  private cancelRefresh(): void {
+    this.forceRead = 0;
+    this.refreshInFlightToken = undefined;
+  }
+
 }
 
 function selectedSessionId(context: ActivityRailContext | undefined): string | undefined {
@@ -338,7 +361,9 @@ function renderState(state: ElementState): string {
     ? `<p class="verification-warning">linked artifact · sha256:${escapeHtml(artifact?.sha256 ?? "unknown")}</p>`
     : `<p class="verification-status">${resolution.verified === true ? "Verified artifact" : "Linked artifact"}</p>`;
   const newer = resolution.newerUnreadable === undefined ? "" : `<p class="newer-unreadable">A newer graph could not be read.</p>`;
-  const incomplete = state.incompleteReason === undefined ? "" : `<p class="search-incomplete" role="status">Search incomplete · ${escapeHtml(state.incompleteReason)}</p>`;
+  const incomplete = state.incompleteSnapshot === true
+    ? `<p class="search-incomplete" role="status">Search incomplete${state.incompleteReason === undefined ? "" : ` · ${escapeHtml(state.incompleteReason)}`}</p>`
+    : "";
   const metadata = `<dl class="artifact-metadata">
     <div><dt>Session</dt><dd>${escapeHtml(link.sessionId)}</dd></div>
     <div><dt>Source</dt><dd>${escapeHtml(source)}</dd></div>

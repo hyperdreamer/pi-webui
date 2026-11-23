@@ -231,6 +231,53 @@ describe("session graph Activity Rail plugin", () => {
     expect(element.shadowRoot?.textContent).toContain("probe-budget");
   });
 
+  it("renders an incomplete indicator when retained links omit a reason", async () => {
+    const fakeLinks = createFakeLinks(snapshot("incomplete"));
+    const host = { requestRender: vi.fn(), close: vi.fn() };
+    const element = document.createElement("session-linked-graph") as HTMLElement & { context?: ActivityRailContext };
+    element.context = { state: { selectedSession: { id: "session-1" } }, sessionLinks: fakeLinks, host } as unknown as ActivityRailContext;
+    document.body.append(element);
+    await flush();
+
+    expect(element.shadowRoot?.textContent).toContain("Search incomplete");
+  });
+
+  it("keeps a refresh bypass read pending while the service publishes a revision", async () => {
+    const fakeLinks = createFakeLinks();
+    let resolveRefresh: (() => void) | undefined;
+    fakeLinks.refresh = vi.fn(() => new Promise<void>((resolve) => { resolveRefresh = resolve; }));
+    const host = { requestRender: vi.fn(), close: vi.fn() };
+    const context = { state: { selectedSession: { id: "session-1" } }, sessionLinks: fakeLinks, host } as unknown as ActivityRailContext;
+    const element = document.createElement("session-linked-graph") as HTMLElement & { context?: ActivityRailContext };
+    element.context = context;
+    document.body.append(element);
+    await flush();
+    vi.mocked(fakeLinks.read).mockClear();
+
+    element.shadowRoot?.querySelector<HTMLButtonElement>("[data-refresh]")?.click();
+    await flush();
+    fakeLinks.emit({ ...snapshot(), revision: 2 });
+    await flush();
+    expect(fakeLinks.read).not.toHaveBeenCalled();
+
+    resolveRefresh?.();
+    await vi.waitFor(() => {
+      expect(fakeLinks.read).toHaveBeenCalledWith(graphLink, expect.objectContaining({ bypassCache: true }));
+    });
+  });
+
+  it("renders a graph without newer failures as the latest graph", async () => {
+    const fakeLinks = createFakeLinks({ ...snapshot(), links: [graphLink] });
+    const host = { requestRender: vi.fn(), close: vi.fn() };
+    const element = document.createElement("session-linked-graph") as HTMLElement & { context?: ActivityRailContext };
+    element.context = { state: { selectedSession: { id: "session-1" } }, sessionLinks: fakeLinks, host } as unknown as ActivityRailContext;
+    document.body.append(element);
+    await flush();
+
+    expect(element.shadowRoot?.textContent).toContain("latest graph");
+    expect(element.shadowRoot?.textContent).not.toContain("latest readable graph");
+  });
+
   it("offers Refresh in error and graphless incomplete states", async () => {
     for (const initial of [
       { ...snapshot("error"), links: [], error: "The session links could not be loaded." },

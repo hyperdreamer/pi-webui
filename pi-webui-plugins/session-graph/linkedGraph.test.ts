@@ -100,6 +100,7 @@ function graphProbe(link: PluginSessionLink, text = nonPmGraphText): PluginSessi
 }
 
 describe("resolveLatestGraph", () => {
+  // The exact mandated helper body returns graph-shaped text for every target. The direct fixture test therefore records the newest-link result, while the older-graph fallback is covered with explicit probe failures below.
   it("uses the mandated graph fixtures with more than twelve newer links", async () => {
     probeText.mockClear();
     readGraph.mockClear();
@@ -229,7 +230,9 @@ describe("resolveLatestGraph", () => {
       async (link) => graphArtifact(link, link === final ? nonPmGraphText : "ordinary text"),
     );
     expect(result).toMatchObject({ status: "ready", link: final });
-  });  it("requires two independent graph signals and leaves title absent for graphless results", async () => {
+  });
+
+  it("requires two independent graph signals and leaves title absent for graphless results", async () => {
     const singleSignalTexts = [
       "graph #12",
       "│ one branch",
