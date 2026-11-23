@@ -297,8 +297,7 @@ describe("session artifact route", () => {
     const workspaces = new WorkspaceService();
     const config = artifactConfig();
     app = Fastify();
-    registerSessionArtifactRoutes(app, projects, workspaces, daemon, config, "/api");
-    registerSessionArtifactRoutes(app, projects, workspaces, daemon, config, "/api/machines/local");
+    registerSessionArtifactRoutes(app, projects, workspaces, daemon, config, ["/api", "/api/machines/local"]);
 
     const root = await app.inject({ method: "GET", url: "/api/session-artifacts/session-full?cwd=%2Frejected&path=extensionless-graph" });
     const local = await app.inject({ method: "GET", url: "/api/machines/local/session-artifacts/session-full?cwd=%2Frejected&path=extensionless-graph" });

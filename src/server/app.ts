@@ -410,8 +410,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
 
   registerSessionProxyRoutes(app, sessionDaemon);
   registerSessionProxyRoutes(app, sessionDaemon, "/api/machines/local");
-  registerSessionArtifactRoutes(app, projects, workspaces, sessionDaemon, configService, "/api");
-  registerSessionArtifactRoutes(app, projects, workspaces, sessionDaemon, configService, "/api/machines/local");
+  registerSessionArtifactRoutes(app, projects, workspaces, sessionDaemon, configService, ["/api", "/api/machines/local"]);
   registerWorkspaceExplorerRoutes(app, projects, workspaces, "/api", { config: configService, taskPathGate: workspaceTasksWorkspacePathGate, taskFiles: workspaceTasks.workspaceFiles });
   registerWorkspaceExplorerRoutes(app, projects, workspaces, "/api/machines/local", { config: configService, taskPathGate: workspaceTasksWorkspacePathGate, taskFiles: workspaceTasks.workspaceFiles });
   registerWorkspaceTasksRoutes(app, workspaceTasks.service, "/api");

@@ -48,38 +48,41 @@ export function registerSessionArtifactRoutes(
   workspaces: WorkspaceService,
   daemon: SessionProxyDaemon = new SessionDaemonClient(),
   config: Pick<PiWebUiConfigService, "read"> | undefined,
-  prefix = "/api",
+  prefix: string | readonly string[] = "/api",
   options: SessionArtifactRouteOptions = {},
 ): void {
   const lookupPathAccess = options.pathAccessForCwd ?? pathAccessForCwd;
   const readExact = options.readExact ?? readExactSessionArtifact;
   const readPrefix = options.readPrefix ?? readSessionArtifactPrefix;
+  const prefixes = typeof prefix === "string" ? [prefix] : prefix;
 
-  app.get<{ Params: { sessionId: string } }>(`${prefix}/session-artifacts/:sessionId`, async (request, reply) => {
-    const disconnect = createReplyDisconnectScope(reply);
-    try {
-      const query = parseSessionArtifactQuery(request.url, request.params.sessionId);
-      if (isDisconnected(disconnect.signal, reply)) return await reply;
+  for (const routePrefix of prefixes) {
+    app.get<{ Params: { sessionId: string } }>(`${routePrefix}/session-artifacts/:sessionId`, async (request, reply) => {
+      const disconnect = createReplyDisconnectScope(reply);
+      try {
+        const query = parseSessionArtifactQuery(request.url, request.params.sessionId);
+        if (isDisconnected(disconnect.signal, reply)) return await reply;
 
-      const locator = await locateSession(daemon, request.params.sessionId, query.cwd, disconnect.signal);
-      if (isDisconnected(disconnect.signal, reply)) return await reply;
+        const locator = await locateSession(daemon, request.params.sessionId, query.cwd, disconnect.signal);
+        if (isDisconnected(disconnect.signal, reply)) return await reply;
 
-      const pathAccess = await lookupPathAccess(locator.cwd, projects, workspaces, config);
-      if (isDisconnected(disconnect.signal, reply)) return await reply;
+        const pathAccess = await lookupPathAccess(locator.cwd, projects, workspaces, config);
+        if (isDisconnected(disconnect.signal, reply)) return await reply;
 
-      const artifact = query.mode === "probe"
-        ? await readPrefix(locator.cwd, query.path, pathAccess, query.maxBytes, disconnect.signal)
-        : await readExact(locator.cwd, query.path, pathAccess, disconnect.signal);
-      if (isDisconnected(disconnect.signal, reply)) return await reply;
-      return await reply.code(200).send(artifact);
-    } catch (error) {
-      if (error instanceof AbortedError || isDisconnected(disconnect.signal, reply)) return await reply;
-      const mapped = mapArtifactRouteError(error);
-      return await reply.code(mapped.status).send({ error: { code: mapped.code, message: mapped.message } });
-    } finally {
-      disconnect.dispose();
-    }
-  });
+        const artifact = query.mode === "probe"
+          ? await readPrefix(locator.cwd, query.path, pathAccess, query.maxBytes, disconnect.signal)
+          : await readExact(locator.cwd, query.path, pathAccess, disconnect.signal);
+        if (isDisconnected(disconnect.signal, reply)) return await reply;
+        return await reply.code(200).send(artifact);
+      } catch (error) {
+        if (error instanceof AbortedError || isDisconnected(disconnect.signal, reply)) return await reply;
+        const mapped = mapArtifactRouteError(error);
+        return await reply.code(mapped.status).send({ error: { code: mapped.code, message: mapped.message } });
+      } finally {
+        disconnect.dispose();
+      }
+    });
+  }
 }
 
 async function locateSession(
