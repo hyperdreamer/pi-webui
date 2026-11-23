@@ -22,7 +22,7 @@ import type { SessionArtifactErrorResponse } from "./sessionArtifactReader.js";
 
 const NOT_FOUND_MESSAGE = "The linked file was not found.";
 const SESSION_NOT_FOUND_MESSAGE = "The session was not found.";
-const SESSION_MISMATCH_MESSAGE = "The requested session identity did not match.";
+const SESSION_MISMATCH_MESSAGE = "This link belongs to a session that is no longer selected.";
 const UNAVAILABLE_MESSAGE = "The session or file service is unavailable.";
 const MAX_PATH_LENGTH = 32 * 1024;
 
@@ -172,13 +172,14 @@ function mapArtifactRouteError(error: unknown): SessionArtifactRouteError {
       case "unsupported": return { code: "unsupported", message: "This target cannot be displayed as a text graph.", status: 415 };
       case "too-large": return { code: "too-large", message: "The linked file is larger than the 2 MiB readable limit.", status: 413 };
       case "malformed": return { code: "malformed", message: MALFORMED_MESSAGE, status: 400 };
+      case "unavailable": return { code: "unavailable", message: UNAVAILABLE_MESSAGE, status: 500 };
     }
-  }
-  if (error instanceof PathAccessTargetNotFoundError || isNodeError(error, "ENOENT") || isNodeError(error, "ENOTDIR")) {
-    return { code: "not-found", message: NOT_FOUND_MESSAGE, status: 404 };
   }
   if (error instanceof PathAccessRootError) {
     return { code: "unavailable", message: UNAVAILABLE_MESSAGE, status: 500 };
+  }
+  if (error instanceof PathAccessTargetNotFoundError || isNodeError(error, "ENOENT") || isNodeError(error, "ENOTDIR")) {
+    return { code: "not-found", message: NOT_FOUND_MESSAGE, status: 404 };
   }
   if (isNodeError(error, "EACCES") || isNodeError(error, "EPERM")) {
     return { code: "denied", message: DENIED_MESSAGE, status: 403 };

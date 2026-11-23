@@ -473,10 +473,12 @@ describe("session graph Activity Rail plugin", () => {
     const layout = element.shadowRoot?.querySelector("style")?.textContent ?? "";
     expect(layout).toContain("grid-template-columns: minmax(190px, 212px)");
     expect(layout).toContain("max-width: 212px");
-    expect(element.shadowRoot?.querySelector("main")?.className).not.toContain("stacked");
+    expect(layout).toContain("@media (max-width: 719px)");
+    expect(layout).toContain("overflow-wrap: anywhere");
+    expect(element.shadowRoot?.querySelector("main")?.className).toContain("session-graph");
   });
 
-  it("renders the narrow stacked layout", async () => {
+  it("provides the narrow stacked layout through a responsive rule", async () => {
     vi.stubGlobal("innerWidth", 600);
     const fakeLinks = createFakeLinks();
     const host = { requestRender: vi.fn(), close: vi.fn() };
@@ -485,7 +487,7 @@ describe("session graph Activity Rail plugin", () => {
     document.body.append(element);
     await flush();
 
-    expect(element.shadowRoot?.querySelector("main")?.className).toContain("stacked");
+    expect(element.shadowRoot?.querySelector("style")?.textContent).toContain("@media (max-width: 719px)");
   });
 });
 

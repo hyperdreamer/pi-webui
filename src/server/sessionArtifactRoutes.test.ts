@@ -9,7 +9,7 @@ import { ProjectService } from "./projects/projectService.js";
 import { ProjectStore } from "./storage/projectStore.js";
 import { WorkspaceService } from "./workspaces/workspaceService.js";
 import type { PiWebUiConfigResponse, PiWebUiPathAccessConfig, SessionLocatorResponse } from "../shared/apiTypes.js";
-import { canonicalSessionLinkTarget } from "../shared/sessionLinks.js";
+import { canonicalSessionLinkTarget, extractSessionLinks } from "../shared/sessionLinks.js";
 import { registerSessionArtifactRoutes } from "./sessionArtifactRoutes.js";
 import {
   AbortedError,
@@ -19,7 +19,7 @@ import {
   type ArtifactReadHandle,
 } from "./sessionArtifactReader.js";
 import type { SessionProxyDaemon } from "./sessiond/sessionProxyRoutes.js";
-import type { ResolvedPathAccessTarget } from "./workspaces/pathAccessPolicy.js";
+import { PathAccessRootError, type ResolvedPathAccessTarget } from "./workspaces/pathAccessPolicy.js";
 
 const utf8Graph = "PROGRESS 2/3\n├─ contracts done\n└─ tests pending\n";
 const unsupportedMessage = "This target cannot be displayed as a text graph.";
@@ -105,6 +105,64 @@ describe("session artifact reader", () => {
       sha256: createHash("sha256").update(completeBytes).digest("hex"),
       truncated: true,
     });
+  });
+
+  it("reads the exact cited file when delimiters and escapes differ", async () => {
+    const files = new Map([
+      ["a#b.txt", "hash"], ["a?b.txt", "question"], ["a%23b.txt", "percent-hash"],
+      ["a%3Fb.txt", "percent-question"], ["a%23b%FF.txt", "invalid-utf8"], ["a", "fragment-base"],
+    ]);
+    for (const [name, content] of files) await writeFile(join(workspaceRoot, name), content);
+    const cases = [
+      [`file://${workspaceRoot}/a%23b.txt`, "hash"],
+      [`file://${workspaceRoot}/a%3Fb.txt`, "question"],
+      [`file://${workspaceRoot}/a%2523b.txt`, "percent-hash"],
+      [`file://${workspaceRoot}/a%253Fb.txt`, "percent-question"],
+      [`${workspaceRoot}/a%23b.txt`, "hash"],
+      [`${workspaceRoot}/a?b.txt`, "question"],
+      [`${workspaceRoot}/a#b.txt`, "fragment-base"],
+      [`${workspaceRoot}/a%23b%FF.txt`, "invalid-utf8"],
+    ];
+    for (const [citation, expected] of cases) {
+      if (citation === undefined) throw new Error("missing citation");
+      const match = extractSessionLinks(citation)[0];
+      if (match === undefined) throw new Error(`No match for ${citation}`);
+      const canonical = canonicalSessionLinkTarget(match.target, match.filePath);
+      if (canonical === undefined) throw new Error(`No canonical target for ${citation}`);
+      const response = await readExactSessionArtifact(workspaceRoot, canonical.path.slice(workspaceRoot.length + 1), undefined);
+      expect(response.content, citation).toBe(expected);
+    }
+  });
+
+  it("uses the opened size and detects growth during a full read", async () => {
+    const path = join(workspaceRoot, "growing.txt");
+    await writeFile(path, "a");
+    const opened = await open(path, "r");
+    let statCalls = 0;
+    const growingBeforeStat: ArtifactReadHandle = {
+      stat: async () => {
+        statCalls += 1;
+        if (statCalls === 1) await writeFile(path, Buffer.alloc(2 * 1024 * 1024 + 1, 0x61));
+        return opened.stat();
+      },
+      read: opened.read.bind(opened),
+      close: opened.close.bind(opened),
+    };
+    await expect(readWithInjectedOpen(workspaceRoot, "growing.txt", undefined, undefined, growingBeforeStat)).rejects.toThrow("too-large");
+
+    await writeFile(path, "abc");
+    const second = await open(path, "r");
+    const growingDuringRead: ArtifactReadHandle = {
+      stat: second.stat.bind(second),
+      read: async (buffer, offset, length, position) => {
+        const result = await second.read(buffer, offset, length, position);
+        await writeFile(path, "abcdef");
+        return result;
+      },
+      close: second.close.bind(second),
+    };
+    await expect(readWithInjectedOpen(workspaceRoot, "growing.txt", undefined, undefined, growingDuringRead)).rejects.toThrow("unavailable");
+    await expect(readExactSessionArtifact(workspaceRoot, "growing.txt", undefined)).resolves.toMatchObject({ content: "abcdef", size: 6, truncated: false });
   });
 
   it("closes an opened handle when cancellation is observed after an asynchronous read", async () => {
@@ -247,8 +305,17 @@ describe("session artifact route", () => {
     });
 
     expect(response.statusCode).toBe(409);
-    expect(response.json()).toEqual({ error: { code: "session-mismatch", message: "The requested session identity did not match." } });
+    expect(response.json()).toEqual({ error: { code: "session-mismatch", message: "This link belongs to a session that is no longer selected." } });
     expect(readFile).not.toHaveBeenCalled();
+  });
+
+  it.each(["ENOENT", "ENOTDIR"])("prioritizes a root error carrying %s", async (code) => {
+    const error = Object.assign(new PathAccessRootError("root unavailable"), { code });
+    app = createRouteApp({
+      locator: () => Promise.resolve({ contractVersion: 1, sessionId: "session-full", cwd: workspaceRoot }),
+      readExact: () => Promise.reject(error),
+    });
+    await expectArtifact("path=extensionless-graph", 500, { code: "unavailable", message: "The session or file service is unavailable." });
   });
 
   it("maps policy, binary, malformed, oversize, and prefix results exactly", async () => {

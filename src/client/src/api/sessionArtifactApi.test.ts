@@ -26,9 +26,10 @@ const deniedBody = {
   },
 };
 
-const link = (input: { target: string; kind: "file" | "url" }): PluginSessionLink => ({
+const link = (input: { target: string; kind: "file" | "url"; filePath?: string }): PluginSessionLink => ({
   id: `${input.kind}\u0000${input.target}`,
   target: input.target,
+  ...(input.filePath === undefined ? {} : { filePath: input.filePath }),
   kind: input.kind,
   occurrences: 1,
   firstOrdinal: { message: 1, part: 0, match: 0 },
@@ -61,10 +62,10 @@ describe("sessionsApi session artifacts", () => {
     expect(fragmentLink.target).toBe("/tmp/a.txt#section");
 
     const encodedLocal = extractSessionLinks("/tmp/a%23b.txt")[0];
-    expect(encodedLocal).toMatchObject({ target: "/tmp/a%23b.txt", kind: "file" });
+    expect(encodedLocal).toMatchObject({ target: "/tmp/a#b.txt", filePath: "/tmp/a#b.txt", kind: "file" });
     if (encodedLocal === undefined) throw new Error("Expected an encoded local file link");
     const encodedLocalLink = link(encodedLocal);
-    expect(canonicalSessionLinkTarget(encodedLocalLink.target)?.path).toBe("/tmp/a#b.txt");
+    expect(canonicalSessionLinkTarget(encodedLocalLink.target, encodedLocalLink.filePath)?.path).toBe("/tmp/a#b.txt");
     await sessionsApi.artifactRead(encodedLocalLink, "local", "/repo", false);
     expect(lastArtifactRequestPath()).toContain("path=%2Ftmp%2Fa%23b.txt");
 

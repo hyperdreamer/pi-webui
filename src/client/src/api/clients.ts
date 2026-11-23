@@ -459,7 +459,7 @@ export const workspacesApi = {
 
 function artifactPathForLink(link: PluginSessionLink): string | undefined {
   if (link.kind === "url") return link.target;
-  const canonical = canonicalSessionLinkTarget(link.target);
+  const canonical = canonicalSessionLinkTarget(link.target, link.filePath);
   if (canonical === undefined) return undefined;
   return canonical.path;
 }

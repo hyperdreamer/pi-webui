@@ -2886,7 +2886,7 @@ export class PiSessionService implements SessionRouteService {
           }
           const match = matches[matchIndex];
           if (match === undefined) continue;
-          const canonical = canonicalSessionLinkTarget(match.target);
+          const canonical = canonicalSessionLinkTarget(match.target, match.filePath);
           if (canonical === undefined) continue;
 
           const ordinal = { message: messageIndex, part: partIndex, match: matchIndex };
@@ -2900,6 +2900,7 @@ export class PiSessionService implements SessionRouteService {
             const record: SessionLinkRecord = {
               id: createHash("sha256").update(canonical.identity).digest("hex"),
               target: canonical.target,
+              ...(match.filePath === undefined ? {} : { filePath: match.filePath }),
               kind: canonical.kind,
               occurrences: 1,
               firstOrdinal: ordinal,
@@ -2915,6 +2916,8 @@ export class PiSessionService implements SessionRouteService {
             if (compareSessionLinkOrdinal(ordinal, existing.lastOrdinal) > 0) {
               existing.lastOrdinal = ordinal;
               existing.target = canonical.target;
+              if (match.filePath === undefined) delete existing.filePath;
+              else existing.filePath = match.filePath;
               existing.kind = canonical.kind;
               existing.source = sessionLinkSource(part.source, part.toolName);
               if (match.label === undefined) delete existing.label;

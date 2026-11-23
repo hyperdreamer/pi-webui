@@ -155,6 +155,8 @@ export interface PluginSessionLinkSnapshot {
 export interface PluginSessionLink {
   id: string;
   target: string;
+  /** Canonical file path when decoded delimiters make the display target ambiguous. */
+  filePath?: string;
   label?: string;
   kind: "file" | "url";
   occurrences: number;

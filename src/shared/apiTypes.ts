@@ -1817,6 +1817,7 @@ export interface SessionLinkOrdinal {
 export interface SessionLinkRecord {
   id: string;
   target: string;
+  filePath?: string;
   label?: string;
   kind: "file" | "url";
   occurrences: number;

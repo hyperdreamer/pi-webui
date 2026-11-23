@@ -39,6 +39,17 @@ describe("session link extraction", () => {
     ]);
   });
 
+  it("recognizes exact local path forms and adjacent autolinks", () => {
+    const text = "C:/work/a.txt:123:45 C:\\work\\a.txt:123 ~\\a.txt //server/share/a.txt /tmp/a.txt<https://example.test/b>";
+    const matches = extractSessionLinks(text);
+    expect(matches.map(({ target }) => target)).toEqual([
+      "C:/work/a.txt", "C:\\work\\a.txt", "~\\a.txt", "/tmp/a.txt", "https://example.test/b",
+    ]);
+    expect(matches.map(({ start, end }) => text.slice(start, end))).toEqual([
+      "C:/work/a.txt:123:45", "C:\\work\\a.txt:123", "~\\a.txt", "/tmp/a.txt", "<https://example.test/b>",
+    ]);
+  });
+
   it("rejects extensionless slash-relative paths and empty local targets", () => {
     expect(extractSessionLinks("dir/plain src/plain/file")).toEqual([]);
     expect(canonicalSessionLinkTarget("")).toBeUndefined();
@@ -69,11 +80,13 @@ describe("session link extraction", () => {
     ]);
   });
 
-  it("preserves encoded file delimiters as path bytes", () => {
-    for (const encoded of ["%23", "%3F"]) {
+  it("decodes encoded file delimiters once and preserves their path identity", () => {
+    for (const [encoded, decoded] of [["%23", "#"], ["%3F", "?"]] as const) {
       const text = `file:///tmp/name${encoded}suffix.txt`;
-      expect(extractSessionLinks(text)).toEqual([{ target: text, kind: "file", start: 0, end: text.length }]);
-      expect(canonicalSessionLinkTarget(text)?.path).toBe(`/tmp/name${encoded}suffix.txt`);
+      const match = extractSessionLinks(text)[0];
+      expect(match).toMatchObject({ target: `file:///tmp/name${decoded}suffix.txt`, filePath: `/tmp/name${decoded}suffix.txt`, kind: "file", start: 0, end: text.length });
+      if (match === undefined) throw new Error("Expected a file URL");
+      expect(canonicalSessionLinkTarget(match.target, match.filePath)?.path).toBe(`/tmp/name${decoded}suffix.txt`);
     }
   });
 
@@ -81,9 +94,9 @@ describe("session link extraction", () => {
     for (const [encoded, decoded] of [["%23", "#"], ["%3F", "?"]] as const) {
       const text = `/tmp/a${encoded}b.txt`;
       const match = extractSessionLinks(text)[0];
-      expect(match).toMatchObject({ target: text, kind: "file" });
+      expect(match).toMatchObject({ target: `/tmp/a${decoded}b.txt`, kind: "file" });
       if (match === undefined) throw new Error("Expected an encoded local path");
-      const canonical = canonicalSessionLinkTarget(match.target);
+      const canonical = canonicalSessionLinkTarget(match.target, match.filePath);
       expect(canonical).toMatchObject({
         path: `/tmp/a${decoded}b.txt`,
         identity: `file\u0000/tmp/a${decoded}b.txt`,

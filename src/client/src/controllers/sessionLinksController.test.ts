@@ -283,16 +283,31 @@ describe("selected-session observer integration", () => {
     expect(selectedObserver.discarded).toHaveBeenCalledWith({ machineId: "local", sessionId: id });
   });
 
+  it("forwards the socket incarnation only on a successful first open", async () => {
+    const selectedObserver = observer();
+    const socket = new EmitSocket();
+    const page = deferred<Awaited<ReturnType<typeof defaultApi.messages>>>();
+    let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, sessions: [oldSession] };
+    const controller = new SessionController(() => state, (patch) => { state = { ...state, ...patch }; }, () => undefined, undefined, {
+      api: { ...defaultApi, messages: () => page.promise, status: () => Promise.resolve(status(oldSession.id)), streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }) },
+      socket, selectedSessionObserver: selectedObserver,
+    });
+    const selecting = controller.selectSession(oldSession, { updateUrl: false });
+    expect(selectedObserver.sessionLinksIncarnation).not.toHaveBeenCalled();
+    socket.open();
+    expect(selectedObserver.sessionLinksIncarnation).toHaveBeenCalledWith({ machineId: "local", sessionId: oldSession.id, socketIncarnation: 1 });
+    page.resolve({ messages: [], start: 0, total: 0 });
+    await selecting;
+    controller.dispose();
+  });
+
   it("forwards completed events before the transcript watermark and keeps subscription separate", async () => {
     const selectedObserver = observer();
     const socket = new EmitSocket();
     let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, sessions: [oldSession] };
     const api: typeof defaultApi = {
       ...defaultApi,
-      messages: vi.fn(() => {
-        expect(selectedObserver.sessionLinksIncarnation).toHaveBeenCalledWith({ machineId: "local", sessionId: oldSession.id, socketIncarnation: 1 });
-        return Promise.resolve({ messages: [], start: 0, total: 0 });
-      }),
+      messages: vi.fn(() => Promise.resolve({ messages: [], start: 0, total: 0 })),
       status: () => Promise.resolve(status(oldSession.id)),
       streamSnapshot: () => Promise.resolve({ seq: 10, partial: null }),
       thinkingLevels: () => Promise.resolve({ levels: [] }),
@@ -301,6 +316,8 @@ describe("selected-session observer integration", () => {
       api, socket, selectedSessionObserver: selectedObserver,
     });
     await controller.selectSession(oldSession, { updateUrl: false });
+    socket.open();
+    expect(selectedObserver.sessionLinksIncarnation).toHaveBeenCalledWith({ machineId: "local", sessionId: oldSession.id, socketIncarnation: 1 });
     expect(selectedObserver.selected).toHaveBeenCalledWith({ machineId: "local", sessionId: oldSession.id, cwd: oldSession.cwd, selectionSeq: 1 });
     socket.emit({ type: "session.subscribed" });
     const covered = { type: "message.end", message: { role: "assistant", content: "[a](/tmp/a)" }, seq: 10 } as const;
@@ -484,7 +501,7 @@ describe("session links regression coverage", () => {
     expect(controller.snapshot()).toMatchObject({ status: "ready", links: [{ target: "/tmp/graph.txt" }] });
   });
 
-  it("resets the revision baseline when a socket first subscribes after an old-daemon read", async () => {
+  it.each([100, 1])("refuses subscription revision %i within an established incarnation", async (revision) => {
     const first = deferred<SessionLinksResponse>();
     const preOpen = deferred<SessionLinksResponse>();
     const subscribed = deferred<SessionLinksResponse>();
@@ -495,11 +512,35 @@ describe("session links regression coverage", () => {
     controller.sessionLinksIncarnation({ ...target, socketIncarnation: 1 });
     preOpen.resolve({ ...authoritative, readRevision: 100, links: [] });
     await flush();
+    const established = controller.snapshot();
     controller.subscribed(target);
-    subscribed.resolve({ ...authoritative, readRevision: 1 });
+    subscribed.resolve({ ...authoritative, readRevision: revision });
     first.resolve({ ...authoritative, readRevision: 101, links: [] });
     await flush();
-    expect(controller.snapshot()).toMatchObject({ status: "ready", links: [{ target: "/tmp/graph.txt" }] });
+    expect(controller.snapshot()).toBe(established);
+  });
+
+  it.each(["loading", "ready"] as const)("reports row eviction during %s", async (phase) => {
+    const pending = deferred<SessionLinksResponse>();
+    const dependencies = createDependencies(() => undefined);
+    dependencies.links = vi.fn(() => pending.promise);
+    const controller = new SessionLinksController(dependencies);
+    controller.selected(select);
+    if (phase === "ready") {
+      pending.resolve({ ...authoritative, links: [] });
+      await flush();
+    }
+    const text = Array.from({ length: 401 }, (_, index) => `/tmp/live-${String(index)}.txt`).join(" ");
+    controller.liveEvent(target, {
+      type: "message.end", message: { role: "assistant", content: text }, seq: 11,
+    }, { socketIncarnation: 1, seq: 11 });
+    if (phase === "loading") {
+      pending.resolve({ ...authoritative, links: [] });
+      await flush();
+    }
+    expect(controller.snapshot()).toMatchObject({ status: "incomplete", truncated: true, incompleteReason: "scan-budget" });
+    expect(controller.snapshot().links).toHaveLength(400);
+    expect(controller.snapshot().links.some((link) => link.target === "/tmp/live-0.txt")).toBe(false);
   });
 
   it.each([1, 0])("settles refresh after refusing revision %i", async (revision) => {

@@ -18,6 +18,7 @@ export interface RawLinkMatch {
   kind: SessionLinkKind;
   start: number;
   end: number;
+  filePath?: string;
 }
 
 export interface CanonicalSessionLinkTarget {
@@ -76,12 +77,14 @@ function getBoolean(record: UnknownRecord, key: string): boolean | undefined {
 }
 
 function projectTextContent(content: unknown, source: SessionLinkSource, toolName?: string): SessionLinkVisiblePart[] {
+  if (toolName === "") toolName = undefined;
   if (typeof content === "string") {
     return [{ text: content, source, ...(toolName === undefined ? {} : { toolName }) }];
   }
   if (!Array.isArray(content)) return [];
   return content.flatMap((part): SessionLinkVisiblePart[] => {
     if (!isRecord(part) || part["type"] !== "text" || typeof part["text"] !== "string") return [];
+    if (source.kind === "tool" && part["text"] === "") return [];
     return [{ text: part["text"], source, ...(toolName === undefined ? {} : { toolName }) }];
   });
 }
@@ -234,32 +237,23 @@ export function projectLiveEvent(
   return undefined;
 }
 
-const LOCAL_DELIMITER_ESCAPE_PATTERN = /%(?:25)*(?:23|3f)/giu;
-
 function decodePercentEscapesOnce(value: string): string {
-  if (!value.includes("%")) return value;
-  const preserved: string[] = [];
-  const protectedValue = value.replace(LOCAL_DELIMITER_ESCAPE_PATTERN, (encoded) => {
-    const index = preserved.push(encoded) - 1;
-    return `\uE000${String(index)}\uE001`;
-  });
   try {
-    return decodeURIComponent(protectedValue).replace(/\uE000(\d+)\uE001/gu, (marker, index) => preserved[Number(index)] ?? marker);
+    return decodeURIComponent(value);
   } catch {
     return value;
   }
 }
 
-function decodeFileUrlTargetOnce(raw: string): string {
-  const delimiterIndex = raw.search(/[?#]/u);
-  const pathPart = delimiterIndex < 0 ? raw : raw.slice(0, delimiterIndex);
-  const suffix = delimiterIndex < 0 ? "" : raw.slice(delimiterIndex);
+function decodedFilePath(raw: string): string | undefined {
+  const fileUrl = FILE_SCHEME_PATTERN.test(raw);
+  const path = fileUrl ? /^file:(?:\/\/[^/]*)?([^?#]*)/iu.exec(raw)?.[1] : raw.split("#", 1)[0];
+  if (path === undefined) return undefined;
   try {
-    const decodedPath = decodeURIComponent(pathPart).replaceAll("#", "%23").replaceAll("?", "%3F");
-    const decodedSuffix = decodeURIComponent(suffix);
-    return `${decodedPath}${decodedSuffix}`;
+    decodeURIComponent(raw);
+    return normalizePath(decodeURIComponent(path));
   } catch {
-    return raw;
+    return normalizePath(path);
   }
 }
 
@@ -291,7 +285,7 @@ function trimBareTarget(raw: string): { target: string; length: number } {
 function stripLineSuffix(value: string): { path: string; hadLineSuffix: boolean } {
   const match = LINE_SUFFIX_PATTERN.exec(value);
   const suffixPath = match?.[1];
-  if (suffixPath === undefined || suffixPath === "" || WINDOWS_PATH_PATTERN.test(value)) return { path: value, hadLineSuffix: false };
+  if (suffixPath === undefined || suffixPath === "") return { path: value, hadLineSuffix: false };
   return { path: suffixPath, hadLineSuffix: true };
 }
 
@@ -323,18 +317,22 @@ function classifyRawTarget(raw: string): SessionLinkKind | undefined {
   const line = stripLineSuffix(raw);
   const schemeTarget = line.hadLineSuffix ? line.path : raw;
   if (UNSUPPORTED_SCHEME_PATTERN.test(schemeTarget) && !WINDOWS_PATH_PATTERN.test(schemeTarget)) return undefined;
-  if (schemeTarget.startsWith("/") || schemeTarget.startsWith("~/") || WINDOWS_PATH_PATTERN.test(schemeTarget)) return "file";
+  if (/^\/(?!\/)[^\s<>]+$/u.test(schemeTarget) || /^~(?:[\\/]|$)[^\s<>]*$/u.test(schemeTarget) || /^[a-z]:[\\/][^\s<>]+$/iu.test(schemeTarget)) return "file";
+  if (schemeTarget.startsWith("/")) return undefined;
   return hasSupportedRelativeShape(line.path, line.hadLineSuffix) ? "file" : undefined;
 }
 
 function makeMatch(rawTarget: string, start: number, end: number, label?: string): RawLinkMatch | undefined {
-  const decodedTarget = FILE_SCHEME_PATTERN.test(rawTarget) ? decodeFileUrlTargetOnce(rawTarget) : decodePercentEscapesOnce(rawTarget);
+  const decodedTarget = decodePercentEscapesOnce(rawTarget);
   const kind = classifyRawTarget(decodedTarget);
   const line = kind === "file" && !FILE_SCHEME_PATTERN.test(decodedTarget) ? stripLineSuffix(decodedTarget) : { path: decodedTarget, hadLineSuffix: false };
   const target = line.hadLineSuffix ? line.path : decodedTarget;
   if (kind === undefined || target === "") return undefined;
+  const path = kind === "file" ? decodedFilePath(line.hadLineSuffix ? stripLineSuffix(rawTarget).path : rawTarget) : undefined;
+  const filePath = path !== undefined && canonicalSessionLinkTarget(target)?.path !== path ? path : undefined;
   return {
     target,
+    ...(filePath === undefined ? {} : { filePath }),
     ...(label === undefined ? {} : { label }),
     kind,
     start,
@@ -448,12 +446,12 @@ function bareCandidateAt(text: string, start: number, mask: boolean[]): { match:
   const first = text[start] ?? "";
   const next = text[start + 1] ?? "";
   const driveMatch = /^[a-z]:[\\/]/iu.exec(text.slice(start, start + 3));
-  const startsPath = first === "/" || (first === "~" && next === "/") || (/[a-z]/iu.test(first) && driveMatch !== null);
+  const startsPath = first === "/" || (first === "~" && (next === "/" || next === "\\")) || (/[a-z]/iu.test(first) && driveMatch !== null);
   const startsWord = /[a-z\d_.]/iu.test(first);
   if (!startsPath && !startsWord) return undefined;
 
   let end = start;
-  while (end < text.length && !/[\s`]/u.test(text[end] ?? "") && mask[end] !== true) end += 1;
+  while (end < text.length && !/[\s`<>]/u.test(text[end] ?? "") && mask[end] !== true) end += 1;
   const trimmed = trimBareTarget(text.slice(start, end));
   if (trimmed.length === 0) return undefined;
   const match = makeMatch(trimmed.target, start, start + trimmed.length);
@@ -525,16 +523,6 @@ export function extractSessionLinks(textBlock: string): RawLinkMatch[] {
   return matches;
 }
 
-function decodeLocalDelimiterEscapesOnce(path: string): string {
-  return path.replace(LOCAL_DELIMITER_ESCAPE_PATTERN, (encoded) => {
-    try {
-      return decodeURIComponent(encoded);
-    } catch {
-      return encoded;
-    }
-  });
-}
-
 function normalizePath(path: string): string {
   const normalizedSeparators = path.replaceAll("\\", "/");
   const drive = /^[a-z]:/iu.exec(normalizedSeparators);
@@ -554,7 +542,14 @@ function comparisonPath(path: string): string {
   return /^[a-z]:/u.test(path) ? `${(path[0] ?? "").toUpperCase()}${path.slice(1)}` : path;
 }
 
-export function canonicalSessionLinkTarget(raw: string): CanonicalSessionLinkTarget | undefined {
+function fragmentAfterPath(target: string, path: string): string | undefined {
+  const position = target.indexOf(path);
+  if (position < 0) return undefined;
+  const suffix = target.slice(position + path.length);
+  return suffix.startsWith("#") ? suffix.slice(1) : undefined;
+}
+
+export function canonicalSessionLinkTarget(raw: string, filePath?: string): CanonicalSessionLinkTarget | undefined {
   if (URL_SCHEME_PATTERN.test(raw)) {
     try {
       const url = new URL(raw);
@@ -582,9 +577,9 @@ export function canonicalSessionLinkTarget(raw: string): CanonicalSessionLinkTar
       const usesDriveAuthority = /^file:\/\/[a-z]:[\\/]/iu.test(raw);
       const pathSource = usesDriveAuthority ? url.pathname : rawPath;
       if (pathSource?.startsWith("/") !== true) return undefined;
-      const path = normalizePath(pathSource);
+      const path = normalizePath(filePath ?? pathSource);
       const comparison = comparisonPath(path);
-      const fragment = url.hash.length > 0 ? url.hash.slice(1) : undefined;
+      const fragment = filePath === undefined ? (url.hash.length > 0 ? url.hash.slice(1) : undefined) : fragmentAfterPath(raw, filePath);
       return {
         kind: "file",
         target: raw,
@@ -600,8 +595,8 @@ export function canonicalSessionLinkTarget(raw: string): CanonicalSessionLinkTar
   if (UNSUPPORTED_SCHEME_PATTERN.test(raw) && !WINDOWS_PATH_PATTERN.test(raw)) return undefined;
   const hashIndex = raw.indexOf("#");
   const rawPath = hashIndex < 0 ? raw : raw.slice(0, hashIndex);
-  const fragment = hashIndex < 0 ? undefined : raw.slice(hashIndex + 1);
-  const path = normalizePath(decodeLocalDelimiterEscapesOnce(rawPath));
+  const fragment = filePath === undefined ? (hashIndex < 0 ? undefined : raw.slice(hashIndex + 1)) : fragmentAfterPath(raw, filePath);
+  const path = normalizePath(filePath ?? rawPath);
   if (path === "") return undefined;
   return {
     kind: "file",

@@ -94,6 +94,30 @@ function graphProbe(link: PluginSessionLink, text = nonPmGraphText, truncated = 
 }
 
 describe("resolveLatestGraph", () => {
+  it("reuses classification for fresh matching bytes and bypasses or retires cache writes", async () => {
+    const candidate = linkFor("/tmp/cache-test.txt", 1);
+    const cache = new Map<string, { text: string; signals: number }>();
+    let digest = "a".repeat(64);
+    let current = true;
+    const read = vi.fn(async (item: PluginSessionLink) => graphArtifact(item, nonPmGraphText, digest));
+    const options = { cache, isCurrent: () => current };
+    expect((await resolveLatestGraph(snapshotWith([candidate]), probeText, read, options)).status).toBe("ready");
+    expect(cache.size).toBe(1);
+    const stored = [...cache.values()][0];
+    if (stored === undefined) throw new Error("missing cache entry");
+    stored.signals = 0;
+    expect((await resolveLatestGraph(snapshotWith([candidate]), probeText, read, options)).status).toBe("empty");
+    expect(read).toHaveBeenCalledTimes(2);
+    expect((await resolveLatestGraph(snapshotWith([candidate]), probeText, read, { ...options, bypassCache: true })).status).toBe("ready");
+    digest = "b".repeat(64);
+    expect((await resolveLatestGraph(snapshotWith([candidate]), probeText, read, options)).status).toBe("ready");
+    expect(cache.size).toBe(2);
+    digest = "c".repeat(64);
+    current = false;
+    await resolveLatestGraph(snapshotWith([candidate]), probeText, read, options);
+    expect(cache.size).toBe(2);
+  });
+
   it("reports incomplete read-budget instead of claiming the latest graph", async () => {
     const newer = Array.from({ length: 13 }, (_, index) => linkFor(`/tmp/large-newer-${String(index)}.txt`, 30 - index));
     const largeNonGraphText = "ordinary prose ".repeat(700);
@@ -364,6 +388,7 @@ describe("resolveLatestGraph", () => {
     const adjacentAgree = { ...linkFor(`/tmp/report-${F}-${D}.txt`, 4), verification: { digest: D, fingerprint: F, ordinal: { message: 4, part: 0, match: 0 } } };
     const adjacentDisagree = { ...adjacentAgree, verification: { ...adjacentAgree.verification, fingerprint: "a".repeat(64) } };
     const nonAdjacent = { ...linkFor(`/tmp/report-${F}-middle-${D}.txt`, 4), verification: { digest: D, fingerprint: F, ordinal: { message: 4, part: 0, match: 0 } } };
+    const multiToken = { ...linkFor(`/tmp/report-${"a".repeat(64)}_${F}_middle_${D}.txt`, 4), verification: { digest: D, fingerprint: F, ordinal: { message: 4, part: 0, match: 0 } } };
     const wrongBytes = { ...adjacentAgree, verification: { ...adjacentAgree.verification } };
     const malformed = { ...linkFor(`/tmp/report-${F}-not-a-digest.txt`, 4), verification: { digest: D, fingerprint: F, ordinal: { message: 4, part: 0, match: 0 } } };
     const resolve = (link: PluginSessionLink, sha256 = D) => resolveLatestGraph(snapshotWith([link]), async (candidate) => graphProbe(candidate, nonPmGraphText, true), async (candidate) => graphArtifact(candidate, nonPmGraphText, sha256));
@@ -371,7 +396,8 @@ describe("resolveLatestGraph", () => {
     await expect(resolve(filenameDigestOnly)).resolves.toMatchObject({ status: "ready", verified: true });
     await expect(resolve(adjacentAgree)).resolves.toMatchObject({ status: "ready", verified: true });
     await expect(resolve(adjacentDisagree)).resolves.toMatchObject({ status: "ready", verified: false });
-    await expect(resolve(nonAdjacent)).resolves.toMatchObject({ status: "ready", verified: false });
+    await expect(resolve(nonAdjacent)).resolves.toMatchObject({ status: "ready", verified: true });
+    await expect(resolve(multiToken)).resolves.toMatchObject({ status: "ready", verified: true });
     await expect(resolve(wrongBytes, "b".repeat(64))).resolves.toMatchObject({ status: "ready", verified: false });
     await expect(resolve(malformed)).resolves.toMatchObject({ status: "ready", verified: false });
   });

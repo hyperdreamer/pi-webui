@@ -68,6 +68,22 @@ function serviceWith(
 }
 
 describe("PiSessionService session links", () => {
+  it("preserves decoded delimiter paths through the daemon response parser", async () => {
+    const { service } = serviceWith("decoded-session", [assistant("[hash](file:///tmp/a%23b.txt) [percent](file:///tmp/a%2523b.txt) [fragment](/tmp/a#b.txt)")]);
+    try {
+      const response = parseSessionLinksResponse(await service.sessionLinks({ id: "decoded-session", cwd: "/repo" }));
+      expect(response.links).toHaveLength(3);
+      expect(response.links).toEqual(expect.arrayContaining([
+        expect.objectContaining({ target: "file:///tmp/a#b.txt", filePath: "/tmp/a#b.txt" }),
+        expect.objectContaining({ target: "file:///tmp/a%23b.txt" }),
+        expect.objectContaining({ target: "/tmp/a#b.txt" }),
+      ]));
+      expect(new Set(response.links.map((link) => link.id)).size).toBe(3);
+    } finally {
+      await service.dispose();
+    }
+  });
+
   it("indexes visible links in reverse history order, canonicalizes targets, and preserves evidence", async () => {
     const branch = [
       assistant("[older](/tmp/graph.txt)", "older-graph"),

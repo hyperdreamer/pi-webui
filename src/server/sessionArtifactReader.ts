@@ -10,7 +10,7 @@ const DENIED_MESSAGE = "PI WEBUI is not allowed to read this path. Add its root 
 const UNSUPPORTED_MESSAGE = "This target cannot be displayed as a text graph.";
 const MALFORMED_MESSAGE = "The request is malformed.";
 
-export type SessionArtifactReadErrorCode = "denied" | "not-found" | "unsupported" | "too-large" | "malformed";
+export type SessionArtifactReadErrorCode = "denied" | "not-found" | "unsupported" | "too-large" | "malformed" | "unavailable";
 
 export class SessionArtifactReadError extends Error {
   readonly code: SessionArtifactReadErrorCode;
@@ -49,7 +49,7 @@ export interface SessionArtifactErrorResponse {
 
 export interface ArtifactReadHandle {
   readonly fd?: number;
-  stat(): Promise<Pick<Stats, "dev" | "ino" | "size" | "mtime" | "isFile">>;
+  stat(): Promise<Pick<Stats, "dev" | "ino" | "size" | "mtime" | "mtimeMs" | "ctimeMs" | "isFile">>;
   read(buffer: Buffer, offset: number, length: number, position: number): Promise<{ bytesRead: number }>;
   close(): Promise<void>;
 }
@@ -125,7 +125,6 @@ async function readSessionArtifact(
     throw new SessionArtifactReadError("too-large", "The target is too large to display.");
   }
 
-  const byteLength = maxBytes === undefined ? fileStats.size : Math.min(fileStats.size, maxBytes);
   throwIfArtifactReadAborted(signal);
   const handle = await openFile(resolved.target, process.platform === "win32" ? constants.O_RDONLY : constants.O_RDONLY | constants.O_NOFOLLOW);
   try {
@@ -135,11 +134,21 @@ async function readSessionArtifact(
     if (!openedStats.isFile() || !sameFileIdentity(fileStats, openedStats)) {
       throw new SessionArtifactReadError("denied", DENIED_MESSAGE);
     }
+    if (maxBytes === undefined && openedStats.size > MAX_ARTIFACT_BYTES) {
+      throw new SessionArtifactReadError("too-large", "The target is too large to display.");
+    }
     await verifyOpenedDescriptor(resolved.root, handle, signal);
+    const byteLength = maxBytes === undefined ? openedStats.size : Math.min(openedStats.size, maxBytes);
     const bytes = await readFileBytes(handle, byteLength, signal);
     throwIfArtifactReadAborted(signal);
+    const afterRead = await handle.stat();
+    throwIfArtifactReadAborted(signal);
+    if (!afterRead.isFile() || !sameFileIdentity(openedStats, afterRead) || afterRead.size !== openedStats.size
+      || afterRead.mtimeMs !== openedStats.mtimeMs || afterRead.ctimeMs !== openedStats.ctimeMs || bytes.length !== byteLength) {
+      throw new SessionArtifactReadError("unavailable", "The target changed while it was being read.");
+    }
     if (bytes.includes(0)) throw new SessionArtifactReadError("unsupported", UNSUPPORTED_MESSAGE);
-    const acceptedBytes = maxBytes !== undefined && fileStats.size > maxBytes ? trimIncompleteUtf8Suffix(bytes) : bytes;
+    const acceptedBytes = maxBytes !== undefined && openedStats.size > maxBytes ? trimIncompleteUtf8Suffix(bytes) : bytes;
     throwIfArtifactReadAborted(signal);
     const content = decodeText(acceptedBytes);
     throwIfArtifactReadAborted(signal);
@@ -149,10 +158,10 @@ async function readSessionArtifact(
       path: resolved.displayPath,
       content,
       size: acceptedBytes.byteLength,
-      modifiedAt: fileStats.mtime.toISOString(),
+      modifiedAt: openedStats.mtime.toISOString(),
       sha256,
       mediaType: mediaTypeForPath(resolved.displayPath),
-      truncated: maxBytes !== undefined && fileStats.size > maxBytes,
+      truncated: maxBytes !== undefined && openedStats.size > maxBytes,
     };
   } finally {
     await handle.close();

@@ -9,11 +9,6 @@ import { resolveLatestGraph, type GraphResolution } from "./graphResolver.js";
 
 export const sessionLinkedGraphTagName = "session-linked-graph";
 
-interface CachedArtifact {
-  readonly key: string;
-  readonly artifact: PluginSessionArtifactResult & { ok: true };
-}
-
 interface ElementState {
   readonly kind: "idle" | "loading" | "empty" | "ready" | "error" | "incomplete";
   readonly resolution?: GraphResolution;
@@ -48,6 +43,7 @@ class SessionLinkedGraphElement extends BaseElement {
   private operationController: AbortController | undefined;
   private refreshGeneration = 0;
   private refreshInFlightToken: number | undefined;
+  private readonly classificationCache = new Map<string, { text: string; signals: number }>();
   private readonly root: ShadowRoot;
 
   constructor() {
@@ -70,6 +66,7 @@ class SessionLinkedGraphElement extends BaseElement {
       return;
     }
     this.stopOperation();
+    this.classificationCache.clear();
     this.cancelRefresh();
     if (identityChanged) {
       this.unsubscribe?.();
@@ -111,6 +108,9 @@ class SessionLinkedGraphElement extends BaseElement {
       if (!this.connected || this.service !== service) return;
       const next = service.snapshot();
       if (next.revision === this.snapshotValue?.revision) return;
+      if (next.sessionId !== this.snapshotValue?.sessionId || next.branchEpoch !== this.snapshotValue.branchEpoch || next.machineId !== this.snapshotValue.machineId) {
+        this.classificationCache.clear();
+      }
       this.snapshotValue = next;
       this.state = stateForSnapshot(next);
       this.stopOperation();
@@ -133,8 +133,6 @@ class SessionLinkedGraphElement extends BaseElement {
     // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
     if (machineId !== undefined && machineId !== snapshot.machineId) return;
 
-    const operationCache = new Map<string, CachedArtifact>();
-    const operationCacheKeyByTarget = new Map<string, string>();
     const revision = ++this.operationRevision;
     const controller = new AbortController();
     this.operationController?.abort();
@@ -144,25 +142,15 @@ class SessionLinkedGraphElement extends BaseElement {
     const sessionId = snapshot.sessionId;
     const branchEpoch = snapshot.branchEpoch;
     const read = async (link: PluginSessionLink): Promise<PluginSessionArtifactResult> => {
-      if (!bypassCache) {
-        const cachedKey = operationCacheKeyByTarget.get(link.target);
-        const cached = cachedKey === undefined ? undefined : operationCache.get(cachedKey);
-        const expectedDigest = link.verification?.digest;
-        if (cached !== undefined && (expectedDigest === undefined || cached.artifact.sha256.toLowerCase() === expectedDigest.toLowerCase())) {
-          return { ...cached.artifact, link };
-        }
-      }
-      const result = await service.read(link, bypassCache ? { bypassCache: true, signal: controller.signal } : { signal: controller.signal });
-      if (result.ok && !bypassCache && this.isCurrentOperation(revision, service, sessionId, branchEpoch, controller)) {
-        const key = cacheKey(result);
-        operationCache.set(key, { key, artifact: result });
-        operationCacheKeyByTarget.set(result.link.target, key);
-      }
-      return result;
+      return await service.read(link, bypassCache ? { bypassCache: true, signal: controller.signal } : { signal: controller.signal });
     };
 
     try {
-      let resolution = await resolveLatestGraph(snapshot, (link, options) => service.probe(link, { ...options, signal: controller.signal }), read);
+      let resolution = await resolveLatestGraph(snapshot, (link, options) => service.probe(link, { ...options, signal: controller.signal }), read, {
+        cache: this.classificationCache,
+        bypassCache,
+        isCurrent: () => this.isCurrentOperation(revision, service, sessionId, branchEpoch, controller),
+      });
       if (!this.isCurrentOperation(revision, service, sessionId, branchEpoch, controller)) return;
       if (resolution.status === "ready" && resolution.artifact === undefined && resolution.link !== undefined) {
         const selectedResolution = resolution;
@@ -233,8 +221,7 @@ class SessionLinkedGraphElement extends BaseElement {
   }
 
   private render(): void {
-    const stacked = typeof window !== "undefined" && window.innerWidth > 0 && window.innerWidth < 720;
-    this.root.innerHTML = `${styles()}<main class="session-graph ${stacked ? "stacked" : ""}">${renderState(this.state)}</main>`;
+    this.root.innerHTML = `${styles()}<main class="session-graph">${renderState(this.state)}</main>`;
     this.bindActions();
   }
 
@@ -377,11 +364,6 @@ function renderState(state: ElementState): string {
   </section>`;
 }
 
-function cacheKey(artifact: PluginSessionArtifactResult & { ok: true }): string {
-  const modifiedAt = artifact.link.kind === "url" ? "" : artifact.modifiedAt ?? "";
-  return `${artifact.link.target}\u0000${artifact.sha256}\u0000${String(artifact.size)}\u0000${modifiedAt}`;
-}
-
 function isHttpUrl(target: string): boolean {
   try {
     const url = new URL(target);
@@ -426,12 +408,15 @@ function styles(): string {
     .metadata-rail { min-width: 190px; max-width: 212px; display: flex; flex-direction: column; gap: .55rem; }
     .metadata-rail h2 { margin: 0; font-size: 1rem; }
     .metadata-rail button { align-self: flex-start; }
+    .artifact-metadata, .artifact-metadata dd, .verification-warning { min-width: 0; overflow-wrap: anywhere; }
     .graph-frame { position: relative; min-width: 0; overflow: hidden; }
     .graph-frame pre { margin: 0; overflow-x: auto; padding: .75rem; border-radius: .5rem; background: var(--surface-raised, #20242b); white-space: pre; }
     .scroll-hint { display: block; margin-bottom: .35rem; color: var(--text-secondary, #aab2bf); font-size: .8rem; }
     .edge-fade { position: absolute; top: 1.5rem; right: 0; bottom: 0; width: 1.25rem; pointer-events: none; background: linear-gradient(90deg, transparent, var(--surface-raised, #20242b)); }
-    .stacked .ready-state { grid-template-columns: 1fr; }
-    .stacked .metadata-rail { min-width: 0; max-width: none; }
+    @media (max-width: 719px) {
+      .ready-state { grid-template-columns: minmax(0, 1fr); }
+      .metadata-rail { min-width: 0; max-width: none; }
+    }
     .skeleton { height: 1rem; width: 70%; margin: .5rem 0; border-radius: .25rem; background: var(--surface-raised, #303640); }
     .skeleton.short { width: 40%; }
     .verification-warning, .newer-unreadable { color: var(--text-warning, #d99b28); }

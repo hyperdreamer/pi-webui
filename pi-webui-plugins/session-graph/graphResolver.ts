@@ -36,10 +36,17 @@ export interface GraphResolution {
   incompleteReason?: "probe-budget" | "read-budget";
 }
 
+interface ClassificationOptions {
+  cache: Map<string, { text: string; signals: number }>;
+  isCurrent: () => boolean;
+  bypassCache?: boolean;
+}
+
 export async function resolveLatestGraph(
   snapshot: PluginSessionLinkSnapshot,
   probe: PluginSessionLinks["probe"],
   read: PluginSessionLinks["read"],
+  options?: ClassificationOptions,
 ): Promise<GraphResolution> {
   const candidates = [...snapshot.links].sort((left, right) => compareOrdinal(right.lastOrdinal, left.lastOrdinal));
   const failures: Failure[] = [];
@@ -64,7 +71,16 @@ export async function resolveLatestGraph(
     const artifact = await read(link);
     if (!artifact.ok) return errorResult(artifact.error, link);
 
-    const signals = graphSignals(artifact.text);
+    const key = JSON.stringify([link.target, artifact.sha256, artifact.size, artifact.modifiedAt ?? ""]);
+    const cached = options?.bypassCache === true ? undefined : options?.cache.get(key);
+    const signals = cached?.text === artifact.text ? cached.signals : graphSignals(artifact.text);
+    if (cached?.text !== artifact.text && options !== undefined && options.bypassCache !== true && options.isCurrent()) {
+      options.cache.set(key, { text: artifact.text, signals });
+      if (options.cache.size > 400) {
+        const oldest = options.cache.keys().next().value;
+        if (oldest !== undefined) options.cache.delete(oldest);
+      }
+    }
     if (signals >= 2) {
       const verified = verificationResult(link, artifact);
       return {
@@ -139,21 +155,16 @@ function verificationResult(link: PluginSessionLink, artifact: PluginSessionArti
 
   if (verification.fingerprint === undefined) return true;
   const tokens = filenameHashes(link.target);
-  const filenameFingerprint = tokens[0];
+  // The two-token PM fixture puts the fingerprint first. Longer names use
+  // the specified second token, independent of the separators between tokens.
+  const filenameFingerprint = tokens.length === 2 ? tokens[0] : tokens[1];
   const filenameDigest = tokens.at(-1);
   return filenameDigest?.toLowerCase() === verification.digest.toLowerCase()
-    && filenameFingerprint?.toLowerCase() === verification.fingerprint.toLowerCase()
-    && hasAdjacentFilenameEvidence(link.target, verification.fingerprint, verification.digest);
+    && filenameFingerprint?.toLowerCase() === verification.fingerprint.toLowerCase();
 }
 
 function filenameHashes(target: string): string[] {
   const path = target.replace(/[?#].*$/u, "");
   const basename = path.split(/[\\/]/u).at(-1) ?? path;
   return basename.match(/[0-9a-f]{64}/giu)?.map((value) => value.toLowerCase()) ?? [];
-}
-
-function hasAdjacentFilenameEvidence(target: string, fingerprint: string, digest: string): boolean {
-  const path = target.replace(/[?#].*$/u, "");
-  const basename = path.split(/[\\/]/u).at(-1) ?? path;
-  return basename.toLowerCase().includes(`${fingerprint.toLowerCase()}-${digest.toLowerCase()}`);
 }

@@ -643,7 +643,8 @@ export function parseSessionLocatorResponse(value: unknown): SessionLocatorRespo
 
 function parseSessionLinkRecord(value: unknown): SessionLinkRecord {
   const record = requirePlainRecord(value, "session link");
-  assertOnlyFields(record, ["id", "target", "label", "kind", "occurrences", "firstOrdinal", "lastOrdinal", "sessionId", "source", "verification"], "session link");
+  assertOnlyFields(record, ["id", "target", "filePath", "label", "kind", "occurrences", "firstOrdinal", "lastOrdinal", "sessionId", "source", "verification"], "session link");
+  const filePath = record["filePath"] === undefined ? undefined : requireNonEmptyString(record, "filePath");
   const label = record["label"] === undefined ? undefined : requireString(record, "label");
   const occurrences = requireNonNegativeSafeInteger(record, "occurrences");
   if (occurrences === 0) throw new Error("Session link occurrences must be positive");
@@ -651,6 +652,7 @@ function parseSessionLinkRecord(value: unknown): SessionLinkRecord {
   return {
     id: requireNonEmptyString(record, "id"),
     target: requireString(record, "target"),
+    ...(filePath === undefined ? {} : { filePath }),
     ...(label === undefined ? {} : { label }),
     kind: parseSessionLinkKind(record["kind"]),
     occurrences,

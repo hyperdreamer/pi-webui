@@ -112,7 +112,6 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
   private readOperation: ReadOperation | undefined;
   private readOperationRevision = 0;
   private latestSocketIncarnation: number | undefined;
-  private subscribedIncarnation: number | undefined;
   private currentReadRevision = -1;
   private authoritativeSeq: number | undefined;
   private journal: LiveJournalEntry[] = [];
@@ -255,12 +254,6 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
 
   subscribed(target: { machineId: string; sessionId: string }): void {
     if (!this.matchesTarget(target.machineId, target.sessionId)) return;
-    if (this.latestSocketIncarnation !== undefined && this.subscribedIncarnation !== this.latestSocketIncarnation) {
-      this.subscribedIncarnation = this.latestSocketIncarnation;
-      this.readRevisions.set(this.readIdentity(), -1);
-      this.currentReadRevision = -1;
-      this.authoritativeSeq = undefined;
-    }
     void this.refresh();
   }
 
@@ -374,12 +367,12 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
       this.currentReadRevision = response.readRevision;
       this.authoritativeSeq = response.seq;
       const replay = this.retainedJournal(response.seq, response.messageCount);
-      const links = this.mergeAuthoritativeLinks(response.links, response.messageCount, replay);
+      const merged = this.mergeAuthoritativeLinks(response.links, response.messageCount, replay);
       this.journal = replay;
       this.journalBytes = replay.reduce((total, entry) => total + entry.bytes, 0);
       this.nextPendingIndex = replay.length;
       this.journalOverflowed = false;
-      const truncated = response.truncated || replay.some((entry) => entry.truncated);
+      const truncated = response.truncated || merged.truncated || replay.some((entry) => entry.truncated);
       this.publish({
         status: truncated ? "incomplete" : "ready",
         machineId: active.machineId,
@@ -387,7 +380,7 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
         sessionCwd: response.cwd,
         messageCount: response.messageCount,
         branchEpoch: active.branchEpoch,
-        links,
+        links: merged.rows,
         truncated,
         error: undefined,
         incompleteReason: truncated ? "scan-budget" : undefined,
@@ -420,14 +413,15 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
     this.journalBytes += bytes;
     if (this.snapshotValue.status === "ready" || this.snapshotValue.status === "incomplete") {
       const materialized = rebaseRows(rows, this.snapshotValue.messageCount, pendingIndex);
-      const links = mergeLinkRows(this.snapshotValue.links, materialized);
+      const merged = mergeLinkRows(this.snapshotValue.links, materialized);
       this.publish({
-        links,
-        ...(projected.truncated && this.snapshotValue.incompleteReason !== "journal-overflow"
+        links: merged.rows,
+        ...((projected.truncated || merged.truncated) && this.snapshotValue.incompleteReason !== "journal-overflow"
           ? { status: "incomplete" as const, truncated: true, incompleteReason: "scan-budget" as const } : {}),
       });
     } else if (this.snapshotValue.status === "loading") {
-      this.publish({ links: mergeLinkRows(this.snapshotValue.links, rows) });
+      const merged = mergeLinkRows(this.snapshotValue.links, rows);
+      this.publish({ links: merged.rows, truncated: this.snapshotValue.truncated || projected.truncated || merged.truncated });
     }
   }
 
@@ -446,7 +440,7 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
     }));
   }
 
-  private mergeAuthoritativeLinks(records: SessionLinkRecord[], messageCount: number, replay: LiveJournalEntry[]): readonly PluginSessionLink[] {
+  private mergeAuthoritativeLinks(records: SessionLinkRecord[], messageCount: number, replay: LiveJournalEntry[]): { rows: readonly PluginSessionLink[]; truncated: boolean } {
     const authoritative = records.map((record) => linkFromRecord(record, this.active?.branchEpoch ?? 0));
     const replayRows = replay.flatMap((entry) => rebaseRows(entry.rows, messageCount, entry.pendingIndex));
     return mergeLinkRows(authoritative, replayRows);
@@ -473,7 +467,6 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
   private setSocketIncarnation(target: { machineId: string; sessionId: string; socketIncarnation: number }): boolean {
     if (this.latestSocketIncarnation === target.socketIncarnation) return false;
     this.latestSocketIncarnation = target.socketIncarnation;
-    this.subscribedIncarnation = undefined;
     this.readOperation?.controller.abort();
     this.retireFeatureOperations();
     this.authoritativeSeq = undefined;
@@ -795,12 +788,13 @@ function liveRows(completion: LiveCompletion, sessionId: string, branchEpoch: nu
     }
     const matches = extractSessionLinks(text);
     for (const match of matches) {
-      const canonical = canonicalSessionLinkTarget(match.target);
+      const canonical = canonicalSessionLinkTarget(match.target, match.filePath);
       if (canonical === undefined) continue;
       const ordinal = { message: LIVE_MESSAGE_SENTINEL, part: pendingIndex, match: rows.length };
       const row: PluginSessionLink = {
         id: canonical.identity,
         target: canonical.target,
+        ...(match.filePath === undefined ? {} : { filePath: match.filePath }),
         ...(match.label === undefined ? {} : { label: match.label }),
         kind: canonical.kind,
         occurrences: 1,
@@ -850,6 +844,7 @@ function linkFromRecord(record: SessionLinkRecord, branchEpoch: number): PluginS
   return {
     id: record.id,
     target: record.target,
+    ...(record.filePath === undefined ? {} : { filePath: record.filePath }),
     ...(record.label === undefined ? {} : { label: record.label }),
     kind: record.kind,
     occurrences: record.occurrences,
@@ -884,7 +879,7 @@ function cloneLink(link: PluginSessionLink): PluginSessionLink {
   };
 }
 
-function mergeLinkRows(base: readonly PluginSessionLink[], additions: readonly PluginSessionLink[]): readonly PluginSessionLink[] {
+function mergeLinkRows(base: readonly PluginSessionLink[], additions: readonly PluginSessionLink[]): { rows: readonly PluginSessionLink[]; truncated: boolean } {
   const rows = new Map<string, PluginSessionLink>();
   for (const row of base) rows.set(linkIdentity(row), cloneLink(row));
   for (const incoming of additions) {
@@ -896,9 +891,12 @@ function mergeLinkRows(base: readonly PluginSessionLink[], additions: readonly P
     }
     rows.set(identity, mergeLink(existing, incoming));
   }
-  return [...rows.values()]
-    .sort((left, right) => compareOrdinal(left.lastOrdinal, right.lastOrdinal) || left.id.localeCompare(right.id))
-    .slice(-MAX_LINK_ROWS);
+  return {
+    rows: [...rows.values()]
+      .sort((left, right) => compareOrdinal(left.lastOrdinal, right.lastOrdinal) || left.id.localeCompare(right.id))
+      .slice(-MAX_LINK_ROWS),
+    truncated: rows.size > MAX_LINK_ROWS,
+  };
 }
 
 function mergeLink(existing: PluginSessionLink, incoming: PluginSessionLink): PluginSessionLink {
@@ -915,6 +913,8 @@ function mergeLink(existing: PluginSessionLink, incoming: PluginSessionLink): Pl
   };
   if (incomingIsLater) {
     merged.target = incoming.target;
+    if (incoming.filePath === undefined) delete merged.filePath;
+    else merged.filePath = incoming.filePath;
     merged.kind = incoming.kind;
     merged.source = { ...incoming.source };
     if (incoming.label === undefined) delete merged.label;
@@ -935,7 +935,7 @@ function greaterVerification(
 }
 
 function linkIdentity(link: PluginSessionLink): string {
-  return canonicalSessionLinkTarget(link.target)?.identity ?? `${link.kind}\u0000${link.target}`;
+  return canonicalSessionLinkTarget(link.target, link.filePath)?.identity ?? `${link.kind}\u0000${link.target}`;
 }
 
 function compareOrdinal(left: SessionLinkOrdinal, right: SessionLinkOrdinal): number {

@@ -86,6 +86,16 @@ describe("session link projection", () => {
   });
 
 
+  it("omits empty tool array parts and empty tool names in restored and live projections", () => {
+    const content = [
+      ...Array.from({ length: 1000 }, () => ({ type: "text", text: "" })),
+      { type: "text", text: "[graph](/tmp/graph.txt)" },
+    ];
+    const expected = [{ text: "[graph](/tmp/graph.txt)", source: { kind: "tool" } }];
+    expect(projectVisibleParts({ role: "toolResult", toolName: "", content })).toEqual(expected);
+    expect(projectLiveVisibleParts({ type: "tool.end", toolName: "", toolCallId: "t1", text: "", content, isError: false }, {})).toEqual(expected);
+  });
+
   it("projects toolResult string and array content while excluding details and non-text parts", () => {
     expect(projectVisibleParts(rawToolResultString)).toEqual([
       { text: "See [graph](/tmp/graph.txt)", source: { kind: "tool" }, toolName: "read" },

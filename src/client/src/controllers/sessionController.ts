@@ -631,10 +631,11 @@ export class SessionController {
           if (reconnectTarget !== undefined) void this.refreshSelectedSessionTarget(reconnectTarget, false);
         },
         machineId,
-        undefined,
+        () => {
+          this.selectedSessionObserver?.sessionLinksIncarnation({ machineId, sessionId: session.id, socketIncarnation: this.latestSocketIncarnation });
+        },
         (socketIncarnation) => {
           this.latestSocketIncarnation = socketIncarnation;
-          this.selectedSessionObserver?.sessionLinksIncarnation({ machineId, sessionId: session.id, socketIncarnation });
           this.notifications?.observeSocketIncarnation(session, machineId, socketIncarnation);
         },
       );
