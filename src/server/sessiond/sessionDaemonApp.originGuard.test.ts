@@ -44,7 +44,7 @@ async function daemonFixture(allowedOrigins: string[] = []) {
     setModelPolicy: () => { calls.push("setModelPolicy"); return Promise.resolve({ contractVersion: 1, policy: { mode: "tiered", tier: "standard", exact: { model: { provider: "openai", id: "test" }, thinkingLevel: "off" } }, session: status }); },
     deleteArchived: () => { calls.push("deleteArchived"); return Promise.resolve(); }, streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
     exportHistory: unused, messages: unused, status: unused, modelPolicy: unused, rememberCurrentModelPolicy: unused,
-    systemPrompt: unused, extensionEntries: unused, notificationCatalog: unused, unreadCatalog: unused, acknowledgeUnread: unused,
+    systemPrompt: unused, extensionEntries: unused, sessionLinks: unused, sessionLocator: unused, notificationCatalog: unused, unreadCatalog: unused, acknowledgeUnread: unused,
     notificationInbox: unused, dismissNotification: unused, dismissAllNotifications: unused, clearQueue: unused, dismissWarning: unused,
     availableModels: unused, setModel: unused, cycleModel: unused, availableThinkingLevels: unused, setThinkingLevel: unused,
     cycleThinkingLevel: unused, commands: unused, prompt: unused, saveAttachments: unused, cleanupPreview: unused,

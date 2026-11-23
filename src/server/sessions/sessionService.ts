@@ -7,6 +7,8 @@ import type {
   SessionNotificationDismissAllRequest,
   SessionNotificationDismissRequest,
   SessionNotificationInboxSnapshot,
+  SessionLocatorResponse,
+  SessionLinksResponse,
   SessionModelPolicyResponse,
   SessionModelPolicyUpdate,
   SessionStartOptions,
@@ -40,6 +42,15 @@ import type { NormalizedSessionCleanupRequest } from "./sessionCleanup.js";
 export type SessionRouteRef = ClientSessionRef;
 export type SessionRouteLookup = string | SessionRouteRef;
 
+export class SessionIdentityMismatchError extends Error {
+  readonly code = "session-mismatch";
+
+  constructor() {
+    super("The requested session identity did not match.");
+    this.name = "SessionIdentityMismatchError";
+  }
+}
+
 /**
  * Route-facing session contract for PI WEBUI's HTTP/WebSocket API.
  *
@@ -57,6 +68,8 @@ export interface SessionRouteService {
   rememberCurrentModelPolicy(ref: SessionRouteLookup): Promise<StarterModelPolicyPreference>;
   setModelPolicy(ref: SessionRouteLookup, update: SessionModelPolicyUpdate): Promise<SessionModelPolicyResponse>;
   systemPrompt(ref: SessionRouteLookup): Promise<ClientSessionSystemPrompt>;
+  sessionLinks(ref: SessionRouteLookup, signal?: AbortSignal): Promise<SessionLinksResponse>;
+  sessionLocator(ref: SessionRouteLookup): Promise<SessionLocatorResponse>;
   extensionEntries(ref: SessionRouteLookup): Promise<ClientSessionExtensionEntriesResponse>;
   streamSnapshot(ref: SessionRouteLookup): Promise<SessionStreamSnapshot>;
   notificationCatalog(): SessionNotificationCatalogSnapshot | Promise<SessionNotificationCatalogSnapshot>;

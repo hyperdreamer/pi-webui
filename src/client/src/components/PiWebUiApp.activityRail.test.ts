@@ -1,10 +1,11 @@
 import { html, type TemplateResult } from "lit";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { Machine, Project, Workspace } from "../api";
+import { sessionsApi, type Machine, type Project, type Workspace } from "../api";
+import { SessionLinksController } from "../controllers/sessionLinksController";
 import { initialAppState, type AppState } from "../appState";
 import type { ActivityRailDisplayItem } from "../plugins/activityRail";
 import { PluginRegistry } from "../plugins/registry";
-import type { ActivityRailContext, QualifiedActivityRailContribution, QualifiedContributionId } from "../plugins/types";
+import type { ActivityRailContext, PluginRuntimeContext, QualifiedActivityRailContribution, QualifiedContributionId } from "../plugins/types";
 import { isTemplateResult, templateValueAfterMarker } from "../templateInspection.testSupport";
 import { PiWebUiApp } from "./PiWebUiApp";
 
@@ -135,6 +136,57 @@ describe("PiWebUiApp activity rail orchestration", () => {
     expect(context.machine).toEqual({ id: remoteMachine.id, name: remoteMachine.name, kind: remoteMachine.kind });
     expect("workspaceScope" in context).toBe(false);
     expect(Reflect.get(context, "onRefreshMemory")).toEqual(expect.any(Function));
+  });
+
+  it("shares one session-links service across runtime, activity contributions, and rerenders", () => {
+    const app = createApp();
+    let contributionService: ActivityRailContext["sessionLinks"];
+    pluginRegistry(app).register({
+      id: "example",
+      plugin: {
+        apiVersion: 1,
+        name: "Example",
+        activate: () => ({ contributions: { activityRailItems: [{
+          id: "dashboard", title: "Dashboard", icon: html`<span></span>`,
+          render: (context) => { contributionService = context.sessionLinks; return html`<p>Dashboard</p>`; },
+        }] } }),
+      },
+    });
+    setAppState(app, selectedActivityState());
+    const runtimeMethod: unknown = Reflect.get(app, "createPluginRuntimeContextForOrigin");
+    if (!isRuntimeContextFactory(runtimeMethod)) throw new Error("Missing runtime context factory");
+    const runtime = runtimeMethod.call(app, "example", remoteMachine.id);
+    const first = createActivityRailContext(app);
+    openActivityRailItem(app, dashboardId, vi.fn());
+    renderActiveActivity(app);
+    setAppState(app, { ...selectedActivityState() });
+    const second = createActivityRailContext(app, "example:other");
+    renderActiveActivity(app);
+
+    expect(first.sessionLinks).toBeDefined();
+    expect(runtime.sessionLinks).toBe(first.sessionLinks);
+    expect(contributionService).toBe(first.sessionLinks);
+    expect(second.sessionLinks).toBe(first.sessionLinks);
+  });
+
+  it.each([[409, "session-mismatch"], [404, "not-found"]] as const)("preserves locator HTTP %i on artifact probe and read", async (status, code) => {
+    const app = createApp();
+    vi.spyOn(sessionsApi, "links").mockResolvedValue({
+      contractVersion: 1, sessionId: "session-1", cwd: "/repo", seq: 1, readRevision: 1, messageCount: 1,
+      links: [{ id: "id", target: "/tmp/graph.txt", kind: "file", occurrences: 1, firstOrdinal: { message: 0, part: 0, match: 0 }, lastOrdinal: { message: 0, part: 0, match: 0 }, sessionId: "session-1", source: { kind: "assistant" } }],
+      truncated: false, oldestScannedIndex: 0,
+    });
+    vi.stubGlobal("document", { baseURI: "http://localhost/" });
+    vi.stubGlobal("fetch", vi.fn(() => Promise.resolve(new Response(JSON.stringify({ error: "locator failed" }), { status, headers: { "content-type": "application/json" } }))));
+    const controller: unknown = Reflect.get(app, "sessionLinks");
+    if (!(controller instanceof SessionLinksController)) throw new Error("Missing session-links controller");
+    controller.selected({ machineId: "local", sessionId: "session-1", cwd: "/repo", selectionSeq: 1 });
+    await Promise.resolve();
+    await Promise.resolve();
+    const link = controller.snapshot().links[0];
+    if (link === undefined) throw new Error("missing link");
+    await expect(controller.probe(link)).resolves.toMatchObject({ ok: false, error: { code } });
+    await expect(controller.read(link)).resolves.toMatchObject({ ok: false, error: { code } });
   });
 
   it("provides selected-workspace file and terminal helpers to activity contexts", () => {
@@ -333,6 +385,10 @@ function renderActiveActivity(app: PiWebUiApp): void {
   const active = activeActivityRailItem(app);
   active.activity.render(active.context);
 }
+function isRuntimeContextFactory(value: unknown): value is (this: PiWebUiApp, origin: string, machineId: string) => PluginRuntimeContext {
+  return typeof value === "function";
+}
+
 function createActivityRailContext(app: PiWebUiApp, contributionId = dashboardId): ActivityRailContext {
   const method: unknown = Reflect.get(app, "createActivityRailContext");
   if (!isCreateActivityRailContext(method)) throw new Error("PiWebUiApp.createActivityRailContext is not callable");

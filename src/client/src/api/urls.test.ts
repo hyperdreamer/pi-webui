@@ -3,11 +3,31 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionRef } from "../../../shared/apiTypes";
 import * as urls from "./urls";
+import { sessionArtifactPath, sessionLinksPath, sessionLocatorPath } from "./urls";
 
 type SessionHistoryPath = (session: SessionRef, machineId?: string) => string;
 
 const session: SessionRef = { id: "session /?", cwd: "/repo with spaces/?" };
 
+describe("session link and artifact paths", () => {
+  it("keeps session link paths application-relative and encodes every dynamic value", () => {
+    expect(sessionLinksPath("remote /?", "session /?", "/repo with spaces/?")).toBe(
+      "api/machines/remote%20%2F%3F/sessions/session%20%2F%3F/links?cwd=%2Frepo+with+spaces%2F%3F",
+    );
+    expect(sessionLocatorPath("remote /?", "session /?", "/repo with spaces/?")).toBe(
+      "api/machines/remote%20%2F%3F/sessions/session%20%2F%3F/locator?cwd=%2Frepo+with+spaces%2F%3F",
+    );
+    expect(sessionArtifactPath("remote /?", "session /?", "/tmp/space file.txt", { cwd: "/repo with spaces", mode: "probe", maxBytes: 8192 })).toBe(
+      "api/machines/remote%20%2F%3F/session-artifacts/session%20%2F%3F?cwd=%2Frepo+with+spaces&path=%2Ftmp%2Fspace+file.txt&mode=probe&maxBytes=8192",
+    );
+  });
+
+  it("does not resolve a helper path and sends an empty cwd only when options are omitted", () => {
+    expect(sessionArtifactPath("local", "s1", "/tmp/a.txt")).toBe(
+      "api/machines/local/session-artifacts/s1?cwd=&path=%2Ftmp%2Fa.txt",
+    );
+  });
+});
 describe("sessionHistoryPath", () => {
   it("builds an application-relative export route with encoded session context", () => {
     const candidate: unknown = Reflect.get(urls, "sessionHistoryPath");

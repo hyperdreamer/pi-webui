@@ -16,6 +16,7 @@ import { listDirectorySuggestions } from "./projects/directorySuggestions.js";
 import { SessionDaemonClient } from "../sessiond/sessionDaemonClient.js";
 import { registerBrowserOriginGuard } from "./http/browserOriginGuard.js";
 import { registerSessionProxyRoutes, type SessionProxyDaemon } from "./sessiond/sessionProxyRoutes.js";
+import { registerSessionArtifactRoutes } from "./sessionArtifactRoutes.js";
 import { sessionRouteFastifyOptions } from "./sessions/sessionRouteFastifyOptions.js";
 import { registerWorkspaceExplorerRoutes } from "./workspaceExplorerRoutes.js";
 import { registerGitRoutes } from "./gitRoutes.js";
@@ -409,6 +410,8 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
 
   registerSessionProxyRoutes(app, sessionDaemon);
   registerSessionProxyRoutes(app, sessionDaemon, "/api/machines/local");
+  registerSessionArtifactRoutes(app, projects, workspaces, sessionDaemon, configService, "/api");
+  registerSessionArtifactRoutes(app, projects, workspaces, sessionDaemon, configService, "/api/machines/local");
   registerWorkspaceExplorerRoutes(app, projects, workspaces, "/api", { config: configService, taskPathGate: workspaceTasksWorkspacePathGate, taskFiles: workspaceTasks.workspaceFiles });
   registerWorkspaceExplorerRoutes(app, projects, workspaces, "/api/machines/local", { config: configService, taskPathGate: workspaceTasksWorkspacePathGate, taskFiles: workspaceTasks.workspaceFiles });
   registerWorkspaceTasksRoutes(app, workspaceTasks.service, "/api");

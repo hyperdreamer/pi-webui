@@ -97,6 +97,22 @@ export interface StarterModelPolicySubstitutionEvent {
   confirmed: { mode: SessionModelPolicyMode; resolved: ExactModelSelection };
 }
 
+export interface SelectedSessionObserver {
+  selected(target: { machineId: string; sessionId: string; cwd: string; selectionSeq: number }): void;
+  deselected(): void;
+  branchReplaced(target: { machineId: string; sessionId: string }): void;
+  liveEvent(
+    target: { machineId: string; sessionId: string },
+    event: SessionUiEvent,
+    context: { socketIncarnation: number; seq: number | undefined },
+  ): void;
+  subscribed(target: { machineId: string; sessionId: string }): void;
+  joinOverflow(target: { machineId: string; sessionId: string }): void;
+  reconnected(target: { machineId: string; sessionId: string; socketIncarnation: number }): void;
+  sessionLinksIncarnation(target: { machineId: string; sessionId: string; socketIncarnation: number }): void;
+  discarded(target: { machineId: string; sessionId: string }): void;
+}
+
 export interface SessionControllerDependencies {
   api?: typeof defaultApi;
   socket?: SessionEventSocket;
@@ -106,6 +122,7 @@ export interface SessionControllerDependencies {
   scheduleOverloadResync?: OverloadResyncScheduler;
   maxJoinBufferedEvents?: number;
   notifications?: SessionNotificationSessionBridge;
+  selectedSessionObserver?: SelectedSessionObserver;
   /** Session-scoped composer attachment drafts, moved and cleared with text drafts. */
   attachmentDrafts?: PromptAttachmentDraftStore;
   replacePromptEditorDraft?: (replacement: PromptEditorDraftReplacement) => void | Promise<void>;
@@ -244,6 +261,7 @@ export class SessionController {
   private readonly transcripts: ChatTranscriptStore;
   private readonly attachmentDrafts: PromptAttachmentDraftStore;
   private readonly notifications: SessionNotificationSessionBridge | undefined;
+  private readonly selectedSessionObserver: SelectedSessionObserver | undefined;
   private readonly replacePromptEditorDraft: SessionControllerDependencies["replacePromptEditorDraft"];
   private readonly onSelectedSessionReady: SessionControllerDependencies["onSelectedSessionReady"];
   private readonly onStarterModelPolicyConfirmed: SessionControllerDependencies["onStarterModelPolicyConfirmed"];
@@ -251,6 +269,7 @@ export class SessionController {
   private readonly refreshProjectSessionCatalog: NonNullable<SessionControllerDependencies["refreshProjectSessionCatalog"]>;
   private readonly refreshSessionLists: SessionControllerDependencies["refreshSessionLists"];
   private selectionSeq = 0;
+  private latestSocketIncarnation = 0;
   /**
    * Event-stream watermark the selected session's extension entries were read at.
    *
@@ -356,6 +375,7 @@ export class SessionController {
     this.scheduleOverloadResync = deps.scheduleOverloadResync ?? defaultOverloadResyncScheduler;
     this.maxJoinBufferedEvents = deps.maxJoinBufferedEvents ?? DEFAULT_MAX_JOIN_BUFFERED_EVENTS;
     this.notifications = deps.notifications;
+    this.selectedSessionObserver = deps.selectedSessionObserver;
     this.replacePromptEditorDraft = deps.replacePromptEditorDraft;
     this.onSelectedSessionReady = deps.onSelectedSessionReady;
     this.onStarterModelPolicyConfirmed = deps.onStarterModelPolicyConfirmed;
@@ -378,6 +398,8 @@ export class SessionController {
     this.socket.close();
     this.clearPendingUpdates();
     this.starterModelPolicySubstitutionChecks.clear();
+    this.latestSocketIncarnation = 0;
+    this.selectedSessionObserver?.deselected();
   }
 
   clearActiveSession() {
@@ -393,6 +415,8 @@ export class SessionController {
     // that is still sending; the per-session entry is cleared by send()'s
     // finally block when the request settles.
     this.setState({ selectedSession: undefined, messages: [], sessionExtensionEntries: [], messagePageStart: 0, messagePageEnd: 0, messagePageTotal: 0, isLoadingEarlierMessages: false, status: undefined, activity: undefined, availableThinkingLevels: [], ...this.clearSelectedModelPolicyState(), treeDialog: undefined });
+    this.latestSocketIncarnation = 0;
+    this.selectedSessionObserver?.deselected();
   }
 
   deselectSession(options?: { forgetRememberedSelection?: boolean | undefined; updateUrl?: boolean | undefined }) {
@@ -522,7 +546,7 @@ export class SessionController {
     return selectPreferredSession(sessions, { targetSessionId, latestSessionId: this.sessionSelection.latestSessionId(this.workspaceSelectionKey(cwd)) });
   }
 
-  async selectSession(session: SessionInfo, options?: { updateUrl?: boolean | undefined; preserveTreeDialog?: boolean | undefined; propagateRefreshError?: boolean | undefined }) {
+  async selectSession(session: SessionInfo, options?: { updateUrl?: boolean | undefined; preserveTreeDialog?: boolean | undefined; propagateRefreshError?: boolean | undefined; skipSelectedSessionObserver?: boolean | undefined }) {
     if (session.persisted === true) this.confirmSessionPersisted(session.id, selectedMachineId(this.getState()));
     if (this.disposed) return;
     if (isClientPendingStartSessionInfo(session)) {
@@ -531,12 +555,16 @@ export class SessionController {
     }
     this.sessionSelection.rememberSession({ ...session, cwd: this.workspaceSelectionKey(session.cwd) });
     const seq = ++this.selectionSeq;
+    const machineId = selectedMachineId(this.getState());
+    this.latestSocketIncarnation = 0;
+    if (options?.skipSelectedSessionObserver !== true) {
+      this.selectedSessionObserver?.selected({ machineId, sessionId: session.id, cwd: session.cwd, selectionSeq: seq });
+    }
     this.selectionLoad.restart();
     this.socket.close();
     this.streamWatermark = undefined;
     this.resetExtensionBaseline();
     this.clearPendingUpdates();
-    const machineId = selectedMachineId(this.getState());
     this.notifications?.prepareSelectedSession(session, machineId);
     const transcriptKey = this.sessionCacheKey(session.id);
     const cached = this.transcripts.cachedView(transcriptKey);
@@ -595,6 +623,7 @@ export class SessionController {
           // anything still buffered from the previous stream belongs to that stream. Replacing the
           // collector drops those events instead of replaying them onto the new stream, which
           // would let an old entry evict one the new daemon's window does contain.
+          this.selectedSessionObserver?.reconnected({ machineId, sessionId: session.id, socketIncarnation: this.latestSocketIncarnation });
           joinBuffer = new JoinEventCollector(this.maxJoinBufferedEvents);
           buffered = joinBuffer;
           this.resetExtensionBaseline();
@@ -603,7 +632,11 @@ export class SessionController {
         },
         machineId,
         undefined,
-        (socketIncarnation) => { this.notifications?.observeSocketIncarnation(session, machineId, socketIncarnation); },
+        (socketIncarnation) => {
+          this.latestSocketIncarnation = socketIncarnation;
+          this.selectedSessionObserver?.sessionLinksIncarnation({ machineId, sessionId: session.id, socketIncarnation });
+          this.notifications?.observeSocketIncarnation(session, machineId, socketIncarnation);
+        },
       );
       void this.notifications?.refreshSelectedSession(session, machineId);
       await this.requestSelectedSessionRefresh(refreshTarget);
@@ -634,7 +667,11 @@ export class SessionController {
       // reconnect/trailing path is what restores the dropped events, since the
       // refresh this would otherwise resync through has just failed.
       if (buffered !== undefined) {
-        if (!buffered.overflowed) for (const event of buffered.drain()) this.applyEvent(event);
+        if (buffered.overflowed) {
+          this.selectedSessionObserver?.joinOverflow({ machineId, sessionId: session.id });
+        } else {
+          for (const event of buffered.drain()) this.applyEvent(event);
+        }
         this.socket.setHandler((event, socketIncarnation) => { routeSelectedEvent(event, socketIncarnation, (forwarded: SessionUiEvent) => { this.applyEvent(forwarded, socketIncarnation); }); });
       }
       this.setState({ error: String(error) });
@@ -979,12 +1016,14 @@ export class SessionController {
     // identity and requires a fresh authoritative branch read.
     if (!this.isSelectedSessionIdentity(session.id, machineId)) return;
     this.clearPendingUpdates();
+    this.selectedSessionObserver?.branchReplaced({ machineId, sessionId: session.id });
     let authoritativeRefreshFailure: { error: unknown } | undefined;
     try {
       await this.selectSession(session, {
         updateUrl: false,
         ...(tree === undefined ? {} : { preserveTreeDialog: true }),
         propagateRefreshError: true,
+        skipSelectedSessionObserver: true,
       });
     } catch (error) {
       authoritativeRefreshFailure = { error };
@@ -1318,6 +1357,7 @@ export class SessionController {
       clientQueuedSessionMessages: omitKey(state.clientQueuedSessionMessages, session.id),
     });
     if (this.getState().selectedSession?.id !== session.id) return;
+    this.selectedSessionObserver?.discarded({ machineId: selectedMachineId(this.getState()), sessionId: session.id });
     const next = sessions.find((candidate) => candidate.archived !== true) ?? sessions[0];
     if (next !== undefined) await this.selectSession(next);
     else {
@@ -1334,7 +1374,10 @@ export class SessionController {
       delete restored.archived;
       delete restored.archivedAt;
       this.replaceSession(restored);
-      if (this.getState().selectedSession?.id === restored.id) await this.selectSession(restored);
+      if (this.getState().selectedSession?.id === restored.id) {
+        this.selectedSessionObserver?.branchReplaced({ machineId: selectedMachineId(this.getState()), sessionId: restored.id });
+        await this.selectSession(restored, { skipSelectedSessionObserver: true });
+      }
     } catch (error) {
       this.setState({ error: String(error) });
     }
@@ -1352,7 +1395,8 @@ export class SessionController {
       await this.api.reloadSession(session.id, machineId);
       this.transcripts.discard(this.sessionCacheKey(session.id));
       if (this.getState().selectedSession?.id === session.id) {
-        await this.selectSession(session, { updateUrl: false });
+        this.selectedSessionObserver?.branchReplaced({ machineId, sessionId: session.id });
+        await this.selectSession(session, { updateUrl: false, skipSelectedSessionObserver: true });
       }
     } catch (error) {
       this.setState({ error: String(error) });
@@ -2049,6 +2093,8 @@ export class SessionController {
   }
 
   private selectClientPendingStartSession(session: ClientPendingStartSessionInfo, options?: { updateUrl?: boolean | undefined; activity?: SessionActivity | undefined; sessions?: SessionInfo[] | undefined }): void {
+    this.selectedSessionObserver?.deselected();
+    this.latestSocketIncarnation = 0;
     this.sessionSelection.rememberSession({ ...session, cwd: this.workspaceSelectionKey(session.cwd) });
     this.selectionSeq += 1;
     this.selectionLoad.abort();
@@ -2369,6 +2415,14 @@ export class SessionController {
   }
 
   private applyEvent(event: SessionUiEvent, socketIncarnation?: number) {
+    const selected = this.getState().selectedSession;
+    if (selected !== undefined && isSessionLinksLiveEvent(event)) {
+      this.selectedSessionObserver?.liveEvent(
+        { machineId: selectedMachineId(this.getState()), sessionId: selected.id },
+        event,
+        { socketIncarnation: socketIncarnation ?? this.latestSocketIncarnation, seq: event.seq },
+      );
+    }
     // Notification revisions use their own join snapshot. Handle them before the
     // transcript watermark so a notification event sharing an already-seeded
     // transcript sequence cannot be lost.
@@ -2386,6 +2440,10 @@ export class SessionController {
     }
 
     if (event.type === "session.subscribed") {
+      const subscribedSession = this.getState().selectedSession;
+      if (subscribedSession !== undefined) {
+        this.selectedSessionObserver?.subscribed({ machineId: selectedMachineId(this.getState()), sessionId: subscribedSession.id });
+      }
       // The subscription is live now, so anything written before it and after the last read is
       // only recoverable by reading again.
       void this.refreshSelectedExtensionEntries();
@@ -2440,7 +2498,8 @@ export class SessionController {
    */
   private applyJoinBufferedEvents(joinBuffer: JoinEventCollector, target: SelectedSessionRefreshTarget): void {
     if (joinBuffer.overflowed) {
-      this.requestOverloadResync(target);
+      this.selectedSessionObserver?.joinOverflow({ machineId: target.machineId, sessionId: target.session.id });
+      this.requestOverloadResync(target, false);
       return;
     }
     for (const event of joinBuffer.drain()) this.applyEvent(event);
@@ -2487,7 +2546,7 @@ export class SessionController {
       for (const event of events) messages = this.transcripts.applyLiveEvent(messages, event) ?? messages;
       if (messages !== this.getState().messages) this.setState({ messages });
     }
-    if (resyncRequired) this.requestOverloadResync();
+    if (resyncRequired) this.requestOverloadResync(undefined, true);
     if (this.pendingActivityBySession.size > 0) {
       const activities = Array.from(this.pendingActivityBySession.values());
       this.pendingActivityBySession.clear();
@@ -2506,8 +2565,12 @@ export class SessionController {
    * sustained surge trips the cap again within a few hundred milliseconds and
    * the refetch becomes a self-sustaining loop that freezes the tab.
    */
-  private requestOverloadResync(target = this.selectedSessionRefreshTarget(this.getState().selectedSession?.id)): void {
+  private requestOverloadResync(
+    target = this.selectedSessionRefreshTarget(this.getState().selectedSession?.id),
+    notifyDiscarded = true,
+  ): void {
     if (target === undefined || !this.isCurrentRefreshTarget(target)) return;
+    if (notifyDiscarded) this.selectedSessionObserver?.discarded({ machineId: target.machineId, sessionId: target.session.id });
     const now = this.now();
     const last = this.lastOverloadResyncAt;
     if (last !== undefined) {
@@ -2568,6 +2631,15 @@ export class SessionController {
     if (watermark === undefined || watermark.sessionId !== this.getState().selectedSession?.id) return false;
     return event.seq !== undefined && event.seq <= watermark.seq;
   }
+}
+
+function isSessionLinksLiveEvent(event: SessionUiEvent): boolean {
+  return event.type === "message.append"
+    || event.type === "message.end"
+    || event.type === "tool.end"
+    || event.type === "shell.start"
+    || event.type === "shell.chunk"
+    || event.type === "shell.end";
 }
 
 function omitSessionActivity(activities: Record<string, SessionActivity>, sessionId: string): Record<string, SessionActivity> {

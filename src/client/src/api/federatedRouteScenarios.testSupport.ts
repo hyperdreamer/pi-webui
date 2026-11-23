@@ -1,4 +1,5 @@
 import type { ModelTierLadder, Workspace } from "../../../shared/apiTypes";
+import type { PluginSessionLink } from "../plugins/types";
 import { FEDERATED_HTTP_ROUTES } from "../../../shared/federatedRoutes";
 import { activityApi, configApi, filesApi, gitApi, learnedSkillsApi, memoryApi, modelTiersApi, modelsConfigApi, piPackagePluginsApi, piPackagesApi, piWebUiApi, pluginsApi, projectsApi, recentProjectsApi, sessionsApi, skillsConfigApi, terminalsApi, utilityModelsApi, workspacesApi } from "./clients";
 import { workspaceTasksApi, type WorkspaceTasksClient } from "./workspaceTasksApi";
@@ -70,8 +71,40 @@ const piWebUiScenarios = {
 
 const session = { id: "s 1", cwd: "/repo" };
 
+const artifactLink: PluginSessionLink = {
+  id: "file\u0000/tmp/a.txt",
+  target: "/tmp/a.txt",
+  kind: "file",
+  occurrences: 1,
+  firstOrdinal: { message: 1, part: 0, match: 0 },
+  lastOrdinal: { message: 1, part: 0, match: 0 },
+  sessionId: "s 1",
+  branchEpoch: 1,
+  source: { kind: "assistant" },
+};
+
 /** Session, notification, model-selection, and auth calls; every row must stay allowlisted on the federated proxy. */
 const sessionsScenarios = {
+  links: [{
+    kind: "machine",
+    route: { method: "GET", path: "/sessions/:sessionId/links" },
+    args: (m: string) => [session, m],
+  }],
+  locator: [{
+    kind: "machine",
+    route: { method: "GET", path: "/sessions/:sessionId/locator" },
+    args: (m: string) => [session, m],
+  }],
+  artifactProbe: [{
+    kind: "machine",
+    route: { method: "GET", path: "/session-artifacts/:sessionId" },
+    args: (m: string) => [artifactLink, m, "/repo", 8192],
+  }],
+  artifactRead: [{
+    kind: "machine",
+    route: { method: "GET", path: "/session-artifacts/:sessionId" },
+    args: (m: string) => [artifactLink, m, "/repo", false],
+  }],
   sessions: [{
     kind: "machine",
     route: { method: "GET", path: "/sessions" },
