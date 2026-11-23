@@ -221,13 +221,19 @@ export type PluginSessionArtifactResult =
     };
 
 export interface PluginSessionLinks {
+  /** Returns the same frozen object identity until a new revision is published. */
   snapshot(): PluginSessionLinkSnapshot;
+  /** Runs listeners after the new snapshot is stored. */
   subscribe(listener: () => void): () => void;
+  /** Resolves only after the authoritative daemon response has been merged. */
   refresh(): Promise<void>;
+  /** May return a truncated successful prefix. */
   probe(
     link: PluginSessionLink,
     options?: { maxBytes?: number; signal?: AbortSignal },
   ): Promise<PluginSessionProbeResult>;
+  /** A link with a different session identity or branch epoch returns stale without reading its target. */
+  /** Never returns a successful truncated artifact. */
   read(
     link: PluginSessionLink,
     options?: { bypassCache?: boolean; signal?: AbortSignal },

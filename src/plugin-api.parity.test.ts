@@ -55,6 +55,22 @@ describe("plugin API session-link declaration parity", () => {
     }
   });
 
+  it("documents the session-link lifecycle and stale-link contracts on both surfaces", () => {
+    const semanticComments = [
+      "Returns the same frozen object identity until a new revision is published.",
+      "Runs listeners after the new snapshot is stored.",
+      "Resolves only after the authoritative daemon response has been merged.",
+      "May return a truncated successful prefix.",
+      "A link with a different session identity or branch epoch returns stale without reading its target.",
+    ];
+    for (const comment of semanticComments) {
+      expect(publicSource).toContain(comment);
+      expect(clientSource).toContain(comment);
+    }
+    expect(publicSource).toContain("Never returns a successful truncated artifact.");
+    expect(clientSource).toContain("Never returns a successful truncated artifact.");
+  });
+
   it("keeps the generated declaration stub as the committed re-export", () => {
     expect(declarationStub).toBe('export * from "./dist/plugin-api.js";\n');
   });
