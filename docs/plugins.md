@@ -1192,7 +1192,11 @@ Render: #12 | boundary: ready | mode: full
 Fingerprint: sha256:<F>
 ```
 
-Non-PM graph links, extensionless graph files, local-host file URLs, encoded paths with spaces, denied external paths, and their `%2520` round-trip are handled as link targets. Examples include `[graph](/tmp/graph.txt)`, `[graph](file:///tmp/extensionless-graph)`, `file://localhost/tmp/a b.txt`, `file:///tmp/a%2520b.txt`, and `file:///srv/denied/graph.txt`. The encoded target is decoded once at each boundary, so `%2520` round-trips as the literal `%20` path segment.
+The verification label requires the SHA-256 of the exact read bytes to match the recorded digest. When a fingerprint is recorded, it must match the filename's second 64-hex token, counted from the left for every filename shape. The two-token PM example above remains a linked artifact when `<F>` differs from `<D>`. A filename with distinct fingerprint and digest values can verify with a third token, placing the fingerprint second and the digest last.
+
+Non-PM graph links, extensionless graph files, local-host file URLs, encoded paths with spaces, denied external paths, and their `%2520` round-trip are handled as link targets. Examples include `[graph](/tmp/graph.txt)`, `[graph](file:///tmp/extensionless-graph)`, `file://localhost/tmp/a b.txt`, `file:///tmp/a%2520b.txt`, and `file:///srv/denied/graph.txt`.
+
+The scanner decodes percent escapes once. `file:///tmp/a%2520b.txt` produces target `file:///tmp/a%20b.txt` and reads the literal `%20` filename. Literal pathname delimiters use target escapes so the target alone carries the complete read identity. For example, `file:///tmp/a%23b.txt` produces target `file:///tmp/a\#b.txt` and reads `/tmp/a#b.txt`. A literal question mark in a file URL uses `\?`. Unescaped `#section` remains a display fragment. Plugins pass the discovered link directly to `probe()` and `read()` and use `link.target` for copying.
 
 ### Reading linked artifacts
 

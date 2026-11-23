@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { resolveLatestGraph } from "../../../../pi-webui-plugins/session-graph/graphResolver";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { canonicalSessionLinkTarget, extractSessionLinks, projectVisibleParts } from "../../../shared/sessionLinks";
 import type { SessionLinksResponse, SessionUiEvent } from "../../../shared/apiTypes";
 import { SessionController, type SelectedSessionObserver } from "./sessionController";
+import { SessionSocket } from "../sessionSocket";
 import { initialAppState } from "../appState";
 import { defaultApi, EmitSocket, FakeSocket, oldSession, status, workspace, type AppState } from "./sessionController.testSupport";
 import { SessionLinksController, probeSessionLinkUrl, readSessionLinkUrl, type SessionLinksControllerDependencies } from "./sessionLinksController";
@@ -283,7 +284,7 @@ describe("selected-session observer integration", () => {
     expect(selectedObserver.discarded).toHaveBeenCalledWith({ machineId: "local", sessionId: id });
   });
 
-  it("forwards the socket incarnation only on a successful first open", async () => {
+  it("forwards the socket incarnation at construction before the first open", async () => {
     const selectedObserver = observer();
     const socket = new EmitSocket();
     const page = deferred<Awaited<ReturnType<typeof defaultApi.messages>>>();
@@ -293,9 +294,9 @@ describe("selected-session observer integration", () => {
       socket, selectedSessionObserver: selectedObserver,
     });
     const selecting = controller.selectSession(oldSession, { updateUrl: false });
-    expect(selectedObserver.sessionLinksIncarnation).not.toHaveBeenCalled();
+    expect(selectedObserver.sessionLinksIncarnation).toHaveBeenCalledExactlyOnceWith({ machineId: "local", sessionId: oldSession.id, socketIncarnation: 1 });
     socket.open();
-    expect(selectedObserver.sessionLinksIncarnation).toHaveBeenCalledWith({ machineId: "local", sessionId: oldSession.id, socketIncarnation: 1 });
+    expect(selectedObserver.sessionLinksIncarnation).toHaveBeenCalledTimes(1);
     page.resolve({ messages: [], start: 0, total: 0 });
     await selecting;
     controller.dispose();
@@ -384,6 +385,176 @@ describe("selected-session observer integration", () => {
     await selecting;
     expect(selectedObserver.joinOverflow).toHaveBeenCalledWith({ machineId: "local", sessionId: oldSession.id });
     controller.dispose();
+  });
+});
+
+class RetryWebSocket {
+  static readonly CONNECTING = 0;
+  static readonly instances: RetryWebSocket[] = [];
+  readyState = 0;
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: MessageEvent["data"] }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  onclose: (() => void) | null = null;
+
+  constructor(readonly url: string) {
+    RetryWebSocket.instances.push(this);
+  }
+
+  close(): void {
+    this.readyState = 3;
+  }
+}
+
+describe("real selected-session socket incarnation admission", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    RetryWebSocket.instances.length = 0;
+    vi.stubGlobal("WebSocket", RetryWebSocket);
+    vi.stubGlobal("document", { baseURI: "https://pi.example.test/" });
+    vi.stubGlobal("window", { setTimeout, clearTimeout });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  });
+
+  function socketAt(index: number): RetryWebSocket {
+    const socket = RetryWebSocket.instances[index];
+    if (socket === undefined) throw new Error(`Missing socket ${String(index)}`);
+    return socket;
+  }
+
+  function sessionController(selectedSessionObserver: SelectedSessionObserver, messages = defaultApi.messages): SessionController {
+    let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, sessions: [oldSession] };
+    return new SessionController(() => state, (patch) => { state = { ...state, ...patch }; }, () => undefined, undefined, {
+      api: {
+        ...defaultApi,
+        messages,
+        status: () => Promise.resolve(status(oldSession.id)),
+        streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
+        thinkingLevels: () => Promise.resolve({ levels: [] }),
+      },
+      socket: new SessionSocket(),
+      selectedSessionObserver,
+    });
+  }
+
+  it("forwards initial and failed-open retry incarnations before join reads and successful reconnects", async () => {
+    const order: string[] = [];
+    const observer: SelectedSessionObserver = {
+      selected: () => { order.push("selected"); },
+      sessionLinksIncarnation: ({ socketIncarnation }) => { order.push(`incarnation-${String(socketIncarnation)}`); },
+      reconnected: ({ socketIncarnation }) => { order.push(`reconnected-${String(socketIncarnation)}`); },
+      deselected: vi.fn(), branchReplaced: vi.fn(), liveEvent: vi.fn(), subscribed: vi.fn(), joinOverflow: vi.fn(), discarded: vi.fn(),
+    };
+    const controller = sessionController(observer, () => {
+      order.push("join-read");
+      return Promise.resolve({ messages: [], start: 0, total: 0 });
+    });
+    try {
+      await controller.selectSession(oldSession, { updateUrl: false });
+      expect(order).toEqual(["selected", "incarnation-1", "join-read"]);
+      socketAt(0).onclose?.();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(order.at(-1)).toBe("incarnation-2");
+      socketAt(1).onclose?.();
+      await vi.advanceTimersByTimeAsync(800);
+      expect(order.at(-1)).toBe("incarnation-3");
+      socketAt(2).onopen?.();
+      expect(order.filter((entry) => entry.startsWith("incarnation"))).toEqual(["incarnation-1", "incarnation-2", "incarnation-3"]);
+      socketAt(2).onclose?.();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(order.at(-1)).toBe("incarnation-4");
+      socketAt(3).onopen?.();
+      expect(order.indexOf("incarnation-4")).toBeLessThan(order.indexOf("reconnected-4"));
+      expect(order.filter((entry) => entry.startsWith("reconnected"))).toEqual(["reconnected-3", "reconnected-4"]);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("retires a prior artifact read as soon as a retry socket is constructed", async () => {
+    const artifact = deferred<Awaited<ReturnType<SessionLinksControllerDependencies["artifactRead"]>>>();
+    let artifactSignal: AbortSignal | undefined;
+    const dependencies = createDependencies((resolve) => { resolve({
+      ...authoritative,
+      sessionId: oldSession.id,
+      links: authoritative.links.map((link) => ({ ...link, sessionId: oldSession.id })),
+    }); });
+    dependencies.artifactRead = (link, _bypass, signal) => {
+      void link;
+      artifactSignal = signal;
+      return artifact.promise;
+    };
+    const links = new SessionLinksController(dependencies);
+    const controller = sessionController(links);
+    try {
+      await controller.selectSession(oldSession, { updateUrl: false });
+      socketAt(0).onopen?.();
+      await flush();
+      const link = links.snapshot().links[0];
+      if (link === undefined) throw new Error("Missing selected link");
+      const read = links.read(link);
+      socketAt(0).onclose?.();
+      await vi.advanceTimersByTimeAsync(500);
+      expect(artifactSignal?.aborted).toBe(true);
+      artifact.resolve({ ok: true, link, text: "old stream", size: 10, sha256: "a".repeat(64), fetchedAt: "2026-11-22T00:00:00Z" });
+      await expect(read).resolves.toMatchObject({ ok: false, error: { code: "stale" } });
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it.each(["first successful open", "successful reconnect"] as const)("resets the baseline on %s after a pre-open read", async (openKind) => {
+    let readRevision = 100;
+    let restarted = false;
+    const dependencies = createDependencies((resolve) => { resolve({
+      ...authoritative,
+      sessionId: oldSession.id,
+      readRevision,
+      links: restarted ? [] : authoritative.links.map((link) => ({ ...link, sessionId: oldSession.id })),
+    }); });
+    const links = new SessionLinksController(dependencies);
+    const controller = sessionController(links);
+    try {
+      await controller.selectSession(oldSession, { updateUrl: false });
+      if (openKind === "successful reconnect") socketAt(0).onopen?.();
+      socketAt(0).onclose?.();
+      await vi.advanceTimersByTimeAsync(500);
+      await flush();
+      expect(links.snapshot().links).toHaveLength(1);
+      readRevision = 1;
+      restarted = true;
+      socketAt(1).onopen?.();
+      await flush();
+      expect(links.snapshot().links).toEqual([]);
+      const afterRestart = links.snapshot();
+      await links.refresh();
+      expect(links.snapshot()).toBe(afterRestart);
+    } finally {
+      controller.dispose();
+    }
+  });
+
+  it("keeps archived selections on incarnation zero and refuses a reset read revision", async () => {
+    const dependencies = createDependencies((resolve) => { resolve({ ...authoritative, sessionId: oldSession.id, readRevision: 100 }); });
+    const links = new SessionLinksController(dependencies);
+    const controller = sessionController(links);
+    try {
+      await controller.selectSession({ ...oldSession, archived: true }, { updateUrl: false });
+      await flush();
+      const revisions: unknown = Reflect.get(links, "readRevisions");
+      expect(revisions instanceof Map ? [...revisions.keys()] : []).toEqual([`local\u0000${oldSession.id}\u00001\u00000`]);
+      const established = links.snapshot();
+      expect(RetryWebSocket.instances).toHaveLength(0);
+      dependencies.links = () => Promise.resolve({ ...authoritative, sessionId: oldSession.id, readRevision: 1, links: [] });
+      await links.refresh();
+      expect(links.snapshot()).toBe(established);
+    } finally {
+      controller.dispose();
+    }
   });
 });
 

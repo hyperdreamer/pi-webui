@@ -643,8 +643,7 @@ export function parseSessionLocatorResponse(value: unknown): SessionLocatorRespo
 
 function parseSessionLinkRecord(value: unknown): SessionLinkRecord {
   const record = requirePlainRecord(value, "session link");
-  assertOnlyFields(record, ["id", "target", "filePath", "label", "kind", "occurrences", "firstOrdinal", "lastOrdinal", "sessionId", "source", "verification"], "session link");
-  const filePath = record["filePath"] === undefined ? undefined : requireNonEmptyString(record, "filePath");
+  assertOnlyFields(record, ["id", "target", "label", "kind", "occurrences", "firstOrdinal", "lastOrdinal", "sessionId", "source", "verification"], "session link");
   const label = record["label"] === undefined ? undefined : requireString(record, "label");
   const occurrences = requireNonNegativeSafeInteger(record, "occurrences");
   if (occurrences === 0) throw new Error("Session link occurrences must be positive");
@@ -652,7 +651,6 @@ function parseSessionLinkRecord(value: unknown): SessionLinkRecord {
   return {
     id: requireNonEmptyString(record, "id"),
     target: requireString(record, "target"),
-    ...(filePath === undefined ? {} : { filePath }),
     ...(label === undefined ? {} : { label }),
     kind: parseSessionLinkKind(record["kind"]),
     occurrences,
@@ -728,7 +726,7 @@ export function parseSessionArtifactResponse(value: unknown, link: PluginSession
         size: artifact.size,
         sha256: artifact.sha256,
         modifiedAt: artifact.modifiedAt,
-        mediaType: artifact.mediaType,
+        ...(artifact.mediaType === undefined ? {} : { mediaType: artifact.mediaType }),
         fetchedAt: new Date().toISOString(),
       };
     } catch {
@@ -754,7 +752,7 @@ export function parseSessionArtifactProbeResponse(value: unknown, link: PluginSe
   if (status >= 200 && status < 300) {
     try {
       const artifact = parseSessionArtifactBody(value);
-      return { ok: true, link, text: artifact.content, bytes: artifact.size, truncated: artifact.truncated, mediaType: artifact.mediaType };
+      return { ok: true, link, text: artifact.content, bytes: artifact.size, truncated: artifact.truncated, ...(artifact.mediaType === undefined ? {} : { mediaType: artifact.mediaType }) };
     } catch {
       return { ok: false, link, text: "", bytes: 0, truncated: false, error: { code: "unavailable", message: SESSION_ARTIFACT_UNAVAILABLE_MESSAGE, status } };
     }
@@ -765,7 +763,7 @@ export function parseSessionArtifactProbeResponse(value: unknown, link: PluginSe
     : { ok: false, link, text: "", bytes: 0, truncated: false, error: result.error };
 }
 
-function parseSessionArtifactBody(value: unknown): { content: string; size: number; modifiedAt: string; sha256: string; mediaType: string; truncated: boolean } {
+function parseSessionArtifactBody(value: unknown): { content: string; size: number; modifiedAt: string; sha256: string; mediaType?: string; truncated: boolean } {
   const record = requirePlainRecord(value, "session artifact response");
   assertOnlyFields(record, ["path", "content", "size", "modifiedAt", "sha256", "mediaType", "truncated"], "session artifact response");
   requireString(record, "path");
@@ -776,7 +774,7 @@ function parseSessionArtifactBody(value: unknown): { content: string; size: numb
     size: requireNonNegativeSafeInteger(record, "size"),
     modifiedAt: requireString(record, "modifiedAt"),
     sha256,
-    mediaType: requireString(record, "mediaType"),
+    ...(record["mediaType"] === undefined ? {} : { mediaType: requireString(record, "mediaType") }),
     truncated: requireBoolean(record, "truncated"),
   };
 }

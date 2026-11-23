@@ -5,7 +5,7 @@ import type {
   PluginSessionLinkSnapshot,
   PluginSessionLinks,
 } from "@hyperdreamer/pi-webui/plugin-api";
-import { resolveLatestGraph, type GraphResolution } from "./graphResolver.js";
+import { createCachedGraphResolver, resolveLatestGraph, type GraphResolution } from "./graphResolver.js";
 
 export const sessionLinkedGraphTagName = "session-linked-graph";
 
@@ -146,11 +146,12 @@ class SessionLinkedGraphElement extends BaseElement {
     };
 
     try {
-      let resolution = await resolveLatestGraph(snapshot, (link, options) => service.probe(link, { ...options, signal: controller.signal }), read, {
+      const resolveGraph = createCachedGraphResolver({
         cache: this.classificationCache,
         bypassCache,
         isCurrent: () => this.isCurrentOperation(revision, service, sessionId, branchEpoch, controller),
       });
+      let resolution = await resolveGraph(snapshot, (link, options) => service.probe(link, { ...options, signal: controller.signal }), read);
       if (!this.isCurrentOperation(revision, service, sessionId, branchEpoch, controller)) return;
       if (resolution.status === "ready" && resolution.artifact === undefined && resolution.link !== undefined) {
         const selectedResolution = resolution;
@@ -328,7 +329,7 @@ function renderState(state: ElementState): string {
   const verification = resolution.verified === false
     ? `<p class="verification-warning">linked artifact · sha256:${escapeHtml(artifact?.sha256 ?? "unknown")}</p>`
     : `<p class="verification-status">${resolution.verified === true ? "Verified artifact" : "Linked artifact"}</p>`;
-  const newer = resolution.newerUnreadable === undefined ? "" : `<p class="newer-unreadable">A newer graph could not be read.</p>`;
+  const newer = resolution.newerUnreadable === undefined ? "" : `<p class="newer-unreadable">newer artifact unreadable</p>`;
   const incomplete = state.incompleteSnapshot === true
     ? `<p class="search-incomplete" role="status">Search incomplete${state.incompleteReason === undefined ? "" : ` · ${escapeHtml(state.incompleteReason)}`}</p>`
     : "";

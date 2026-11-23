@@ -5,6 +5,11 @@ import ts from "typescript";
 const publicSource = readFileSync(new URL("./plugin-api.ts", import.meta.url), "utf8");
 const clientSource = readFileSync(new URL("./client/src/plugins/types.ts", import.meta.url), "utf8");
 const declarationStub = readFileSync(new URL("../plugin-api.d.ts", import.meta.url), "utf8");
+const approvedSpec = readFileSync(new URL("../docs/superpowers/specs/2026-11-22-activity-rail-linked-graph-spec.md", import.meta.url), "utf8");
+const approvedTypes = [...approvedSpec.matchAll(/```ts\n([\s\S]*?)```/gu)].map((match) => match[1]).join("\n");
+const sharedSource = readFileSync(new URL("./shared/sessionLinks.ts", import.meta.url), "utf8");
+const wireSource = readFileSync(new URL("./shared/apiTypes.ts", import.meta.url), "utf8");
+const resolverSource = readFileSync(new URL("../pi-webui-plugins/session-graph/graphResolver.ts", import.meta.url), "utf8");
 
 const sharedDeclarations = [
   "PluginHostCapabilities",
@@ -35,7 +40,42 @@ function declarations(source: string): Map<string, string> {
   return result;
 }
 
+function approvedDeclarations(source: string, names: readonly string[]): Map<string, string> {
+  const file = ts.createSourceFile("contracts.ts", source, ts.ScriptTarget.Latest, true);
+  const printer = ts.createPrinter({ removeComments: true });
+  const result = new Map<string, string>();
+  for (const node of file.statements) {
+    if ((!ts.isInterfaceDeclaration(node) && !ts.isTypeAliasDeclaration(node)) || !names.includes(node.name.text)) continue;
+    result.set(node.name.text, printer.printNode(ts.EmitHint.Unspecified, node, file));
+  }
+  return result;
+}
+
+function helperSignature(source: string, name: string) {
+  const file = ts.createSourceFile("helpers.ts", source, ts.ScriptTarget.Latest, true);
+  const declaration = file.statements.find((node): node is ts.FunctionDeclaration => ts.isFunctionDeclaration(node) && node.name?.text === name);
+  if (declaration === undefined) throw new Error(`Missing helper ${name}`);
+  return {
+    parameters: declaration.parameters.map((parameter) => parameter.getText(file)),
+    returns: declaration.type?.getText(file),
+  };
+}
+
 describe("plugin API session-link declaration parity", () => {
+  it("matches the approved link declarations and helper signatures", () => {
+    const publicNames = sharedDeclarations.filter((name) => name !== "PluginHostCapabilities" && name !== "PluginRuntimeContext");
+    const expected = approvedDeclarations(approvedTypes, publicNames);
+    expect(expected.size).toBe(publicNames.length);
+    expect(approvedDeclarations(publicSource, publicNames)).toEqual(expected);
+    expect(approvedDeclarations(clientSource, publicNames)).toEqual(expected);
+    const ordinalShape = /export interface SessionLinkOrdinal (\{[^}]+\})/u.exec(wireSource)?.[1];
+    if (ordinalShape === undefined) throw new Error("Missing wire ordinal declaration");
+    const expandedWire = wireSource.replaceAll(": SessionLinkOrdinal", `: ${ordinalShape}`);
+    expect(approvedDeclarations(expandedWire, ["SessionLinkRecord"])).toEqual(approvedDeclarations(approvedTypes, ["SessionLinkRecord"]));
+    expect(approvedDeclarations(sharedSource, ["RawLinkMatch"])).toEqual(approvedDeclarations(approvedTypes, ["RawLinkMatch"]));
+    expect(helperSignature(sharedSource, "canonicalSessionLinkTarget")).toEqual(helperSignature(approvedTypes, "canonicalSessionLinkTarget"));
+    expect(helperSignature(resolverSource, "resolveLatestGraph")).toEqual(helperSignature(approvedTypes, "resolveLatestGraph"));
+  });
   it("compares complete declaration shapes and capability comments", () => {
     const expected = declarations(publicSource);
     expect(expected.size).toBe(sharedDeclarations.length);

@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 /* eslint-disable @typescript-eslint/require-await, @typescript-eslint/no-non-null-assertion */
 import type {
@@ -7,7 +8,7 @@ import type {
   PluginSessionLinkSnapshot,
   PluginSessionProbeResult,
 } from "@hyperdreamer/pi-webui/plugin-api";
-import { resolveLatestGraph } from "./graphResolver.js";
+import { createCachedGraphResolver, resolveLatestGraph } from "./graphResolver.js";
 
 const F = "f".repeat(64);
 const D = "d".repeat(64);
@@ -33,7 +34,7 @@ const nonPmGraphText = `Build progress
 PROGRESS done: 3/4`;
 const extensionlessGraphTarget = "/tmp/latest-graph";
 const urlGraphTarget = "https://graphs.example.test/latest";
-const graphlessPmNamedText = "A report named progress-12.txt containing ordinary prose.";
+const graphlessPmNamedText = "A report containing ordinary prose.";
 
 function linkFor(target: string, ordinal: number, kind: "file" | "url" = "file"): PluginSessionLink {
   return {
@@ -101,20 +102,22 @@ describe("resolveLatestGraph", () => {
     let current = true;
     const read = vi.fn(async (item: PluginSessionLink) => graphArtifact(item, nonPmGraphText, digest));
     const options = { cache, isCurrent: () => current };
-    expect((await resolveLatestGraph(snapshotWith([candidate]), probeText, read, options)).status).toBe("ready");
+    const resolve = createCachedGraphResolver(options);
+    expect((await resolve(snapshotWith([candidate]), probeText, read)).status).toBe("ready");
     expect(cache.size).toBe(1);
     const stored = [...cache.values()][0];
     if (stored === undefined) throw new Error("missing cache entry");
     stored.signals = 0;
-    expect((await resolveLatestGraph(snapshotWith([candidate]), probeText, read, options)).status).toBe("empty");
+    expect((await resolve(snapshotWith([candidate]), probeText, read)).status).toBe("empty");
     expect(read).toHaveBeenCalledTimes(2);
-    expect((await resolveLatestGraph(snapshotWith([candidate]), probeText, read, { ...options, bypassCache: true })).status).toBe("ready");
+    const bypass = createCachedGraphResolver({ ...options, bypassCache: true });
+    expect((await bypass(snapshotWith([candidate]), probeText, read)).status).toBe("ready");
     digest = "b".repeat(64);
-    expect((await resolveLatestGraph(snapshotWith([candidate]), probeText, read, options)).status).toBe("ready");
+    expect((await resolve(snapshotWith([candidate]), probeText, read)).status).toBe("ready");
     expect(cache.size).toBe(2);
     digest = "c".repeat(64);
     current = false;
-    await resolveLatestGraph(snapshotWith([candidate]), probeText, read, options);
+    await resolve(snapshotWith([candidate]), probeText, read);
     expect(cache.size).toBe(2);
   });
 
@@ -333,6 +336,27 @@ describe("resolveLatestGraph", () => {
     expect(result).toMatchObject({ status: "ready", link: final });
   });
 
+  it.each([
+    ["| progress.done", [true, true, false, true]],
+    ["/tmp/progress-12.txt", [true, false, false, true]],
+    ["https://example.test/progress.done", [true, false, false, true]],
+    ["A report named progress-12.txt containing ordinary prose.", [true, false, false, true]],
+    ["/tmp/ordinary.txt | done: 1", [false, true, false, true]],
+    ["/tmp/ordinary.txt", [false, false, false, false]],
+    ["graph #12", [true, false, false, false]],
+  ] as const)("classifies the original content with the specified signal expressions %s", async (text, expectedSignals) => {
+    const signals = [
+      /\bgraph\s*#\d+\b|\bprogress\b/iu.test(text),
+      /│|├─|└─|\+-|\|/u.test(text),
+      /\[[^\]\r\n]*[░#][^\]\r\n]*\]|\b(?:100|[1-9]?\d)%\b/u.test(text),
+      /\bPROGRESS\b|\b(?:done|pending|running|blocked)\s*[:=]?\s*\d+(?:\s*\/\s*\d+)?\b/iu.test(text),
+    ];
+    expect(signals).toEqual(expectedSignals);
+    const candidate = linkFor("/tmp/classifier.txt", 1);
+    const result = await resolveLatestGraph(snapshotWith([candidate]), async (link) => graphProbe(link, text), async (link) => graphArtifact(link, text));
+    expect(result.status).toBe(expectedSignals.filter(Boolean).length >= 2 ? "ready" : "empty");
+  });
+
   it("requires two independent graph signals and leaves title absent for graphless results", async () => {
     const singleSignalTexts = [
       "graph #12",
@@ -383,11 +407,38 @@ describe("resolveLatestGraph", () => {
     expect(result).toMatchObject({ status: "error", error: { code } });
   });
 
+  it.each([
+    ["two tokens with the first fingerprint", [F, "digest"], F, false],
+    ["two tokens with the second fingerprint", [F, "digest"], "digest", true],
+    ["three tokens", ["a".repeat(64), F, "digest"], F, true],
+    ["three tokens with another second token", [F, "a".repeat(64), "digest"], F, false],
+    ["one token", ["digest"], "digest", false],
+  ] as const)("verifies the second filename token for %s", async (_name, values, recorded, verified) => {
+    const digest = createHash("sha256").update(nonPmGraphText).digest("hex");
+    const tokens = values.map((value) => value === "digest" ? digest : value);
+    const candidate = {
+      ...linkFor(`/tmp/graph-${tokens.join("_")}.txt`, 4),
+      verification: { digest, fingerprint: recorded === "digest" ? digest : recorded, ordinal: { message: 4, part: 0, match: 0 } },
+    };
+    const result = await resolveLatestGraph(snapshotWith([candidate]), probeText, async (link) => graphArtifact(link, nonPmGraphText, digest));
+    expect(result).toMatchObject({ status: "ready", verified, artifact: { sha256: digest } });
+  });
+
+  it("verifies filename tokens around an escaped literal delimiter", async () => {
+    const digest = createHash("sha256").update(nonPmGraphText).digest("hex");
+    const candidate = {
+      ...linkFor(`/tmp/graph-${"a".repeat(64)}\\#${F}_${digest}.txt`, 4),
+      verification: { digest, fingerprint: F, ordinal: { message: 4, part: 0, match: 0 } },
+    };
+    await expect(resolveLatestGraph(snapshotWith([candidate]), probeText, async (link) => graphArtifact(link, nonPmGraphText, digest)))
+      .resolves.toMatchObject({ status: "ready", verified: true });
+  });
+
   it("uses exact verification bytes and filename evidence", async () => {
     const filenameDigestOnly = { ...linkFor(`/tmp/report-${D}.txt`, 4), verification: { digest: D, ordinal: { message: 4, part: 0, match: 0 } } };
-    const adjacentAgree = { ...linkFor(`/tmp/report-${F}-${D}.txt`, 4), verification: { digest: D, fingerprint: F, ordinal: { message: 4, part: 0, match: 0 } } };
+    const adjacentAgree = { ...linkFor(`/tmp/report-${"a".repeat(64)}-${F}-${D}.txt`, 4), verification: { digest: D, fingerprint: F, ordinal: { message: 4, part: 0, match: 0 } } };
     const adjacentDisagree = { ...adjacentAgree, verification: { ...adjacentAgree.verification, fingerprint: "a".repeat(64) } };
-    const nonAdjacent = { ...linkFor(`/tmp/report-${F}-middle-${D}.txt`, 4), verification: { digest: D, fingerprint: F, ordinal: { message: 4, part: 0, match: 0 } } };
+    const nonAdjacent = { ...linkFor(`/tmp/report-${"a".repeat(64)}-${F}-middle-${D}.txt`, 4), verification: { digest: D, fingerprint: F, ordinal: { message: 4, part: 0, match: 0 } } };
     const multiToken = { ...linkFor(`/tmp/report-${"a".repeat(64)}_${F}_middle_${D}.txt`, 4), verification: { digest: D, fingerprint: F, ordinal: { message: 4, part: 0, match: 0 } } };
     const wrongBytes = { ...adjacentAgree, verification: { ...adjacentAgree.verification } };
     const malformed = { ...linkFor(`/tmp/report-${F}-not-a-digest.txt`, 4), verification: { digest: D, fingerprint: F, ordinal: { message: 4, part: 0, match: 0 } } };

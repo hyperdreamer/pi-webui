@@ -10,6 +10,8 @@ import { ProjectStore } from "./storage/projectStore.js";
 import { WorkspaceService } from "./workspaces/workspaceService.js";
 import type { PiWebUiConfigResponse, PiWebUiPathAccessConfig, SessionLocatorResponse } from "../shared/apiTypes.js";
 import { canonicalSessionLinkTarget, extractSessionLinks } from "../shared/sessionLinks.js";
+import { sessionsApi } from "../client/src/api/clients.js";
+import type { PluginSessionLink } from "../client/src/plugins/types.js";
 import { registerSessionArtifactRoutes } from "./sessionArtifactRoutes.js";
 import {
   AbortedError,
@@ -52,6 +54,7 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.unstubAllGlobals();
   if (app !== undefined) await app.close();
   app = undefined;
   await rm(tempRoot, { recursive: true, force: true });
@@ -127,7 +130,7 @@ describe("session artifact reader", () => {
       if (citation === undefined) throw new Error("missing citation");
       const match = extractSessionLinks(citation)[0];
       if (match === undefined) throw new Error(`No match for ${citation}`);
-      const canonical = canonicalSessionLinkTarget(match.target, match.filePath);
+      const canonical = canonicalSessionLinkTarget(match.target);
       if (canonical === undefined) throw new Error(`No canonical target for ${citation}`);
       const response = await readExactSessionArtifact(workspaceRoot, canonical.path.slice(workspaceRoot.length + 1), undefined);
       expect(response.content, citation).toBe(expected);
@@ -184,6 +187,68 @@ describe("session artifact reader", () => {
 });
 
 describe("session artifact route", () => {
+  it("reads discovered space-bearing and delimiter-bearing destinations through the file adapter", async () => {
+    await mkdir(join(workspaceRoot, "relative dir"));
+    await writeFile(join(workspaceRoot, "relative dir", "a.txt"), utf8Graph);
+    for (const [name, content] of [["a#b.txt", "hash"], ["a?b.txt", "question"], ["a%23b.txt", "percent-hash"], ["a%3Fb.txt", "percent-question"], ["a", "fragment-base"]]) {
+      if (name === undefined || content === undefined) throw new Error("Missing delimiter file");
+      await writeFile(join(externalRoot, name), content);
+    }
+    const routeApp = Fastify();
+    app = routeApp;
+    registerSessionArtifactRoutes(
+      routeApp,
+      new ProjectService(new ProjectStore(join(tempRoot, "projects.json"))),
+      new WorkspaceService(),
+      createDaemon(() => Promise.resolve({ contractVersion: 1, sessionId: "session-full", cwd: workspaceRoot })),
+      artifactConfig(),
+      ["/api", "/api/machines/local"],
+    );
+    vi.stubGlobal("document", { baseURI: "https://pi.example.test/" });
+    vi.stubGlobal("fetch", async (input: string) => {
+      const url = new URL(input);
+      const response = await routeApp.inject({ method: "GET", url: url.pathname + url.search });
+      return new Response(response.body, { status: response.statusCode, headers: { "content-type": "application/json" } });
+    });
+    const absolutePath = join(externalRoot, "space file.txt");
+    const encodedPath = absolutePath.replaceAll(" ", "%20");
+    const cases = [
+      [`[graph](<${absolutePath}>)`, "space"],
+      [`[graph](<${encodedPath}>)`, "space"],
+      [encodedPath, "space"],
+      ["[graph](<relative dir/a.txt>)", utf8Graph],
+      [`file://${externalRoot}/a%23b.txt`, "hash"],
+      [`file://${externalRoot}/a%3Fb.txt`, "question"],
+      [`file://${externalRoot}/a%2523b.txt`, "percent-hash"],
+      [`file://${externalRoot}/a%253Fb.txt`, "percent-question"],
+      [`${externalRoot}/a%23b.txt`, "hash"],
+      [`${externalRoot}/a#b.txt`, "fragment-base"],
+    ] as const;
+    for (const [citation, content] of cases) {
+      const matches = extractSessionLinks(citation);
+      expect(matches, citation).toHaveLength(1);
+      const match = matches[0];
+      if (match === undefined) throw new Error(`No discovered link for ${citation}`);
+      const link: PluginSessionLink = {
+        ...match,
+        id: `file\u0000${match.target}`,
+        sessionId: "session-full",
+        branchEpoch: 1,
+        occurrences: 1,
+        firstOrdinal: { message: 0, part: 0, match: 0 },
+        lastOrdinal: { message: 0, part: 0, match: 0 },
+        source: { kind: "assistant" },
+      };
+      const response = await sessionsApi.artifactRead(link, "local", workspaceRoot, false);
+      expect(response, citation).toMatchObject({
+        ok: true,
+        text: content,
+        size: Buffer.byteLength(content),
+        sha256: createHash("sha256").update(content).digest("hex"),
+      });
+    }
+  });
+
   it("uses the locator cwd before path policy or any file read", async () => {
     const order: string[] = [];
     const locator = vi.fn(() => {

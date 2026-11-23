@@ -18,7 +18,6 @@ export interface RawLinkMatch {
   kind: SessionLinkKind;
   start: number;
   end: number;
-  filePath?: string;
 }
 
 export interface CanonicalSessionLinkTarget {
@@ -245,15 +244,27 @@ function decodePercentEscapesOnce(value: string): string {
   }
 }
 
-function decodedFilePath(raw: string): string | undefined {
+function splitFileTarget(raw: string): { prefix: string; path: string; suffix: string } {
   const fileUrl = FILE_SCHEME_PATTERN.test(raw);
-  const path = fileUrl ? /^file:(?:\/\/[^/]*)?([^?#]*)/iu.exec(raw)?.[1] : raw.split("#", 1)[0];
-  if (path === undefined) return undefined;
+  const prefix = fileUrl ? /^file:(?:\/\/[^/\\]*)?/iu.exec(raw)?.[0] ?? "" : "";
+  const remainder = raw.slice(prefix.length);
+  const delimiter = (fileUrl ? /(?<!\\)[?#]/u : /(?<!\\)#/u).exec(remainder);
+  const pathEnd = delimiter?.index ?? remainder.length;
+  return { prefix, path: remainder.slice(0, pathEnd), suffix: remainder.slice(pathEnd) };
+}
+
+function decodeFileTarget(raw: string): string {
   try {
+    // Invalid escapes leave the entire destination untouched.
     decodeURIComponent(raw);
-    return normalizePath(decodeURIComponent(path));
+    const { prefix, path, suffix } = splitFileTarget(raw);
+    const fileUrl = FILE_SCHEME_PATTERN.test(raw);
+    const literalPath = fileUrl ? path.replace(/\\([#?])/gu, "$1") : path.replaceAll("\\#", "#");
+    const decodedPath = decodeURIComponent(literalPath).replaceAll("#", "\\#");
+    const escapedPath = fileUrl ? decodedPath.replaceAll("?", "\\?") : decodedPath;
+    return prefix + escapedPath + decodeURIComponent(suffix);
   } catch {
-    return normalizePath(path);
+    return raw;
   }
 }
 
@@ -322,17 +333,16 @@ function classifyRawTarget(raw: string): SessionLinkKind | undefined {
   return hasSupportedRelativeShape(line.path, line.hadLineSuffix) ? "file" : undefined;
 }
 
-function makeMatch(rawTarget: string, start: number, end: number, label?: string): RawLinkMatch | undefined {
-  const decodedTarget = decodePercentEscapesOnce(rawTarget);
-  const kind = classifyRawTarget(decodedTarget);
-  const line = kind === "file" && !FILE_SCHEME_PATTERN.test(decodedTarget) ? stripLineSuffix(decodedTarget) : { path: decodedTarget, hadLineSuffix: false };
-  const target = line.hadLineSuffix ? line.path : decodedTarget;
+function makeMatch(rawTarget: string, start: number, end: number, label?: string, angleDelimited = false): RawLinkMatch | undefined {
+  // Delimiters already bound an angle destination. Bare syntax must be checked
+  // before decoding can introduce spaces into an otherwise valid path token.
+  const syntaxTarget = angleDelimited ? rawTarget.replace(/\s/gu, "%20") : rawTarget;
+  const kind = classifyRawTarget(syntaxTarget);
+  const rawPath = kind === "file" && !FILE_SCHEME_PATTERN.test(rawTarget) ? stripLineSuffix(rawTarget).path : rawTarget;
+  const target = kind === "file" ? decodeFileTarget(rawPath) : decodePercentEscapesOnce(rawTarget);
   if (kind === undefined || target === "") return undefined;
-  const path = kind === "file" ? decodedFilePath(line.hadLineSuffix ? stripLineSuffix(rawTarget).path : rawTarget) : undefined;
-  const filePath = path !== undefined && canonicalSessionLinkTarget(target)?.path !== path ? path : undefined;
   return {
     target,
-    ...(filePath === undefined ? {} : { filePath }),
     ...(label === undefined ? {} : { label }),
     kind,
     start,
@@ -373,7 +383,7 @@ function parseMarkdownLinkAt(text: string, start: number, labelEnd: number): { m
   }
 
   const matchEnd = text[destinationStart] === "<" ? destinationEnd + 2 : destinationEnd + 1;
-  const match = makeMatch(rawTarget, start, matchEnd, text.slice(cursor + 1, labelEnd));
+  const match = makeMatch(rawTarget, start, matchEnd, text.slice(cursor + 1, labelEnd), text[destinationStart] === "<");
   return { match, end: matchEnd };
 }
 
@@ -542,14 +552,7 @@ function comparisonPath(path: string): string {
   return /^[a-z]:/u.test(path) ? `${(path[0] ?? "").toUpperCase()}${path.slice(1)}` : path;
 }
 
-function fragmentAfterPath(target: string, path: string): string | undefined {
-  const position = target.indexOf(path);
-  if (position < 0) return undefined;
-  const suffix = target.slice(position + path.length);
-  return suffix.startsWith("#") ? suffix.slice(1) : undefined;
-}
-
-export function canonicalSessionLinkTarget(raw: string, filePath?: string): CanonicalSessionLinkTarget | undefined {
+export function canonicalSessionLinkTarget(raw: string): CanonicalSessionLinkTarget | undefined {
   if (URL_SCHEME_PATTERN.test(raw)) {
     try {
       const url = new URL(raw);
@@ -571,15 +574,16 @@ export function canonicalSessionLinkTarget(raw: string, filePath?: string): Cano
 
   if (FILE_SCHEME_PATTERN.test(raw)) {
     try {
-      const url = new URL(raw);
+      const url = new URL(raw.replace(/\\([#?])/gu, (_match, delimiter: string) => encodeURIComponent(delimiter)));
       if (url.protocol !== "file:" || (url.hostname !== "" && url.hostname.toLowerCase() !== "localhost") || url.username !== "" || url.password !== "" || url.port !== "") return undefined;
-      const rawPath = /^file:(?:\/\/[^/]*)?([^?#]*)/iu.exec(raw)?.[1];
+      const parts = splitFileTarget(raw);
       const usesDriveAuthority = /^file:\/\/[a-z]:[\\/]/iu.test(raw);
-      const pathSource = usesDriveAuthority ? url.pathname : rawPath;
-      if (pathSource?.startsWith("/") !== true) return undefined;
-      const path = normalizePath(filePath ?? pathSource);
+      const pathSource = usesDriveAuthority ? `/${parts.prefix.slice(7)}${parts.path}` : parts.path;
+      if (!pathSource.startsWith("/")) return undefined;
+      const path = normalizePath(pathSource.replace(/\\([#?])/gu, "$1"));
       const comparison = comparisonPath(path);
-      const fragment = filePath === undefined ? (url.hash.length > 0 ? url.hash.slice(1) : undefined) : fragmentAfterPath(raw, filePath);
+      const hashIndex = parts.suffix.indexOf("#");
+      const fragment = hashIndex < 0 ? undefined : parts.suffix.slice(hashIndex + 1);
       return {
         kind: "file",
         target: raw,
@@ -593,10 +597,9 @@ export function canonicalSessionLinkTarget(raw: string, filePath?: string): Cano
   }
 
   if (UNSUPPORTED_SCHEME_PATTERN.test(raw) && !WINDOWS_PATH_PATTERN.test(raw)) return undefined;
-  const hashIndex = raw.indexOf("#");
-  const rawPath = hashIndex < 0 ? raw : raw.slice(0, hashIndex);
-  const fragment = filePath === undefined ? (hashIndex < 0 ? undefined : raw.slice(hashIndex + 1)) : fragmentAfterPath(raw, filePath);
-  const path = normalizePath(filePath ?? rawPath);
+  const parts = splitFileTarget(raw);
+  const fragment = parts.suffix === "" ? undefined : parts.suffix.slice(1);
+  const path = normalizePath(parts.path.replaceAll("\\#", "#"));
   if (path === "") return undefined;
   return {
     kind: "file",

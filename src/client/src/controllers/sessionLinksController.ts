@@ -55,7 +55,7 @@ interface LiveCompletion {
 interface ReadOperation {
   revision: number;
   branchEpoch: number;
-  incarnationAtStart: number | undefined;
+  incarnationAtStart: number;
   controller: AbortController;
   promise: Promise<void>;
 }
@@ -111,7 +111,7 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
   private snapshotValue: PluginSessionLinkSnapshot = IDLE_SNAPSHOT;
   private readOperation: ReadOperation | undefined;
   private readOperationRevision = 0;
-  private latestSocketIncarnation: number | undefined;
+  private latestSocketIncarnation = 0;
   private currentReadRevision = -1;
   private authoritativeSeq: number | undefined;
   private journal: LiveJournalEntry[] = [];
@@ -133,7 +133,7 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
   selected(target: { machineId: string; sessionId: string; cwd: string; selectionSeq: number }): void {
     this.abortAllWork();
     const branchEpoch = ++this.branchEpochCounter;
-    this.latestSocketIncarnation = undefined;
+    this.latestSocketIncarnation = 0;
     this.currentReadRevision = -1;
     this.authoritativeSeq = undefined;
     this.readRevisions.clear();
@@ -157,7 +157,7 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
   deselected(): void {
     this.abortAllWork();
     this.active = undefined;
-    this.latestSocketIncarnation = undefined;
+    this.latestSocketIncarnation = 0;
     this.currentReadRevision = -1;
     this.authoritativeSeq = undefined;
     this.readRevisions.clear();
@@ -183,7 +183,7 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
     if (active === undefined) return;
     const branchEpoch = ++this.branchEpochCounter;
     this.active = { ...active, branchEpoch };
-    this.latestSocketIncarnation = undefined;
+    this.latestSocketIncarnation = 0;
     this.currentReadRevision = -1;
     this.authoritativeSeq = undefined;
     this.readRevisions.clear();
@@ -209,7 +209,7 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
     context: { socketIncarnation: number; seq: number | undefined },
   ): void {
     if (!this.matchesTarget(target.machineId, target.sessionId)) return;
-    if (this.latestSocketIncarnation !== undefined && context.socketIncarnation !== this.latestSocketIncarnation) return;
+    if (this.latestSocketIncarnation !== 0 && context.socketIncarnation !== this.latestSocketIncarnation) return;
     if (!isLinkLiveEvent(event)) return;
 
     const eventKey = context.seq === undefined ? undefined : `${String(context.socketIncarnation)}:${String(context.seq)}`;
@@ -265,8 +265,12 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
 
   reconnected(target: { machineId: string; sessionId: string; socketIncarnation: number }): void {
     if (!this.matchesTarget(target.machineId, target.sessionId)) return;
-    if (this.setSocketIncarnation(target)) void this.startRead(true);
-    else this.retireFeatureOperations();
+    if (!this.setSocketIncarnation(target)) {
+      this.retireFeatureOperations();
+      this.currentReadRevision = -1;
+      this.readRevisions.clear();
+    }
+    void this.startRead(true);
   }
 
   sessionLinksIncarnation(target: { machineId: string; sessionId: string; socketIncarnation: number }): void {
@@ -542,7 +546,7 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
   private readIdentity(): string {
     const active = this.active;
     if (active === undefined) return "idle";
-    return `${active.machineId}\u0000${active.sessionId}\u0000${String(active.branchEpoch)}\u0000${String(this.latestSocketIncarnation ?? "pending")}`;
+    return `${active.machineId}\u0000${active.sessionId}\u0000${String(active.branchEpoch)}\u0000${String(this.latestSocketIncarnation)}`;
   }
 
   private publish(patch: SessionLinksSnapshotPatch): void {
@@ -788,13 +792,12 @@ function liveRows(completion: LiveCompletion, sessionId: string, branchEpoch: nu
     }
     const matches = extractSessionLinks(text);
     for (const match of matches) {
-      const canonical = canonicalSessionLinkTarget(match.target, match.filePath);
+      const canonical = canonicalSessionLinkTarget(match.target);
       if (canonical === undefined) continue;
       const ordinal = { message: LIVE_MESSAGE_SENTINEL, part: pendingIndex, match: rows.length };
       const row: PluginSessionLink = {
         id: canonical.identity,
         target: canonical.target,
-        ...(match.filePath === undefined ? {} : { filePath: match.filePath }),
         ...(match.label === undefined ? {} : { label: match.label }),
         kind: canonical.kind,
         occurrences: 1,
@@ -844,7 +847,6 @@ function linkFromRecord(record: SessionLinkRecord, branchEpoch: number): PluginS
   return {
     id: record.id,
     target: record.target,
-    ...(record.filePath === undefined ? {} : { filePath: record.filePath }),
     ...(record.label === undefined ? {} : { label: record.label }),
     kind: record.kind,
     occurrences: record.occurrences,
@@ -913,8 +915,6 @@ function mergeLink(existing: PluginSessionLink, incoming: PluginSessionLink): Pl
   };
   if (incomingIsLater) {
     merged.target = incoming.target;
-    if (incoming.filePath === undefined) delete merged.filePath;
-    else merged.filePath = incoming.filePath;
     merged.kind = incoming.kind;
     merged.source = { ...incoming.source };
     if (incoming.label === undefined) delete merged.label;
@@ -935,7 +935,7 @@ function greaterVerification(
 }
 
 function linkIdentity(link: PluginSessionLink): string {
-  return canonicalSessionLinkTarget(link.target, link.filePath)?.identity ?? `${link.kind}\u0000${link.target}`;
+  return canonicalSessionLinkTarget(link.target)?.identity ?? `${link.kind}\u0000${link.target}`;
 }
 
 function compareOrdinal(left: SessionLinkOrdinal, right: SessionLinkOrdinal): number {

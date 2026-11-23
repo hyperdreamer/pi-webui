@@ -164,6 +164,7 @@ describe("session graph Activity Rail plugin", () => {
   });
 
   it("renders idle, loading, empty, and newer-unreadable states", async () => {
+    plugin.activate({ apiVersion: 1, pluginId: "session-graph", html: stubTag, svg: stubTag, capabilities: { sessionLinks: true } });
     const idleLinks = createFakeLinks(snapshot("idle"));
     const idleHost = { requestRender: vi.fn(), close: vi.fn() };
     const idleElement = document.createElement("session-linked-graph") as HTMLElement & { context?: ActivityRailContext };
@@ -192,7 +193,9 @@ describe("session graph Activity Rail plugin", () => {
     await flush();
     await flush();
     expect(graphElement.shadowRoot?.textContent).toContain("latest readable graph");
-    expect(graphElement.shadowRoot?.textContent).toContain("A newer graph could not be read.");
+    expect(graphElement.shadowRoot?.querySelector(".newer-unreadable")?.textContent).toBe("newer artifact unreadable");
+    expect(graphLinks.read).toHaveBeenCalledTimes(1);
+    expect(graphLinks.read).toHaveBeenCalledWith(graphLink, expect.anything());
   });
 
   it("maps every capability error code at the presentation boundary", async () => {

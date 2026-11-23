@@ -74,7 +74,7 @@ describe("PiSessionService session links", () => {
       const response = parseSessionLinksResponse(await service.sessionLinks({ id: "decoded-session", cwd: "/repo" }));
       expect(response.links).toHaveLength(3);
       expect(response.links).toEqual(expect.arrayContaining([
-        expect.objectContaining({ target: "file:///tmp/a#b.txt", filePath: "/tmp/a#b.txt" }),
+        expect.objectContaining({ target: "file:///tmp/a\\#b.txt" }),
         expect.objectContaining({ target: "file:///tmp/a%23b.txt" }),
         expect.objectContaining({ target: "/tmp/a#b.txt" }),
       ]));

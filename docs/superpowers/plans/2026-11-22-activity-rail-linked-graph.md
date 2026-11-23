@@ -1279,7 +1279,7 @@ export function sessionArtifactPath(
 }
 ```
 
-Add strict `parseSessionLinksResponse()` and `parseSessionLocatorResponse()` validation for contract version, string fields, non-negative integer sequence/revision/message counts, tuple ordinals below 1,000, link kinds, source kinds, lower-case 64-hex evidence, and `oldestScannedIndex` of `-1` or a non-negative integer. Add `parseSessionArtifactResponse()` so 2xx bodies require `path`, `content`, `size`, `sha256`, `modifiedAt`, `mediaType`, and `truncated`, and non-2xx bodies accept only `{ error: { code, message, status? } }`. Fill omitted error status from the response status. Unknown codes, plain `{ error: string }`, malformed success bodies, unparsable bodies, and transport exceptions become `unavailable` with `The session or file service is unavailable.`. The parser must never pass `HttpRequestError.statusText` to the capability result.
+Add strict `parseSessionLinksResponse()` and `parseSessionLocatorResponse()` validation for contract version, string fields, non-negative integer sequence/revision/message counts, tuple ordinals below 1,000, link kinds, source kinds, lower-case 64-hex evidence, and `oldestScannedIndex` of `-1` or a non-negative integer. Add `parseSessionArtifactResponse()` so 2xx bodies require `path`, `content`, `size`, `sha256`, `modifiedAt`, and `truncated`, and validate optional `mediaType` as a string when supplied. Omitted media metadata remains absent in full-read and probe results. Non-2xx bodies accept only `{ error: { code, message, status? } }`. Fill omitted error status from the response status. Unknown codes, plain `{ error: string }`, malformed success bodies, unparsable bodies, and transport exceptions become `unavailable` with `The session or file service is unavailable.`. The parser must never pass `HttpRequestError.statusText` to the capability result.
 
 Add `sessionsApi.links()` and `sessionsApi.locator()` using the path helpers and `request()`. Add the artifact adapter using `requestJson()`. For local file reads, call `canonicalSessionLinkTarget(link.target)`, return a `malformed` result without a route call when it returns `undefined`, pass `result.path` for file links, pass `link.target` for URL links, and always supply the selected snapshot cwd to `sessionArtifactPath()`.
 
@@ -1707,7 +1707,7 @@ const pmCitationMessage = `[graph](${pmFullRenderTarget})\nFingerprint: sha256:$
 const nonPmGraphText = `Build progress\n├─ contracts done\n└─ tests pending\nPROGRESS done: 3/4`;
 const extensionlessGraphTarget = "/tmp/latest-graph";
 const urlGraphTarget = "https://graphs.example.test/latest";
-const graphlessPmNamedText = "A report named progress-12.txt containing ordinary prose.";
+const graphlessPmNamedText = "A report containing ordinary prose.";
 ```
 
 Create these exact resolver test helpers before the assertions.

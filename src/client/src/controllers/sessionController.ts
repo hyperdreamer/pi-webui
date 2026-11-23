@@ -632,10 +632,11 @@ export class SessionController {
         },
         machineId,
         () => {
-          this.selectedSessionObserver?.sessionLinksIncarnation({ machineId, sessionId: session.id, socketIncarnation: this.latestSocketIncarnation });
+          this.selectedSessionObserver?.reconnected({ machineId, sessionId: session.id, socketIncarnation: this.latestSocketIncarnation });
         },
         (socketIncarnation) => {
           this.latestSocketIncarnation = socketIncarnation;
+          this.selectedSessionObserver?.sessionLinksIncarnation({ machineId, sessionId: session.id, socketIncarnation });
           this.notifications?.observeSocketIncarnation(session, machineId, socketIncarnation);
         },
       );

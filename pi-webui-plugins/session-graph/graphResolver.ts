@@ -46,6 +46,18 @@ export async function resolveLatestGraph(
   snapshot: PluginSessionLinkSnapshot,
   probe: PluginSessionLinks["probe"],
   read: PluginSessionLinks["read"],
+): Promise<GraphResolution> {
+  return await resolveGraph(snapshot, probe, read);
+}
+
+export function createCachedGraphResolver(options: ClassificationOptions): typeof resolveLatestGraph {
+  return (snapshot, probe, read) => resolveGraph(snapshot, probe, read, options);
+}
+
+async function resolveGraph(
+  snapshot: PluginSessionLinkSnapshot,
+  probe: PluginSessionLinks["probe"],
+  read: PluginSessionLinks["read"],
   options?: ClassificationOptions,
 ): Promise<GraphResolution> {
   const candidates = [...snapshot.links].sort((left, right) => compareOrdinal(right.lastOrdinal, left.lastOrdinal));
@@ -111,12 +123,11 @@ export async function resolveLatestGraph(
 }
 
 function graphSignals(text: string): number {
-  const signalText = text.replace(/(?:https?:\/\/|file:\/\/|(?:[a-z]:[\\/])|\/)[^\s]+|(?<!\w)[\w.-]+\.[a-z\d]{1,16}(?!\w)/giu, " ");
   let count = 0;
-  if (GRAPH_HEADER.test(signalText)) count += 1;
-  if (GRAPH_BRANCH.test(signalText)) count += 1;
-  if (GRAPH_METER.test(signalText)) count += 1;
-  if (GRAPH_SUMMARY.test(signalText)) count += 1;
+  if (GRAPH_HEADER.test(text)) count += 1;
+  if (GRAPH_BRANCH.test(text)) count += 1;
+  if (GRAPH_METER.test(text)) count += 1;
+  if (GRAPH_SUMMARY.test(text)) count += 1;
   return count;
 }
 
@@ -155,16 +166,14 @@ function verificationResult(link: PluginSessionLink, artifact: PluginSessionArti
 
   if (verification.fingerprint === undefined) return true;
   const tokens = filenameHashes(link.target);
-  // The two-token PM fixture puts the fingerprint first. Longer names use
-  // the specified second token, independent of the separators between tokens.
-  const filenameFingerprint = tokens.length === 2 ? tokens[0] : tokens[1];
+  const filenameFingerprint = tokens[1];
   const filenameDigest = tokens.at(-1);
   return filenameDigest?.toLowerCase() === verification.digest.toLowerCase()
     && filenameFingerprint?.toLowerCase() === verification.fingerprint.toLowerCase();
 }
 
 function filenameHashes(target: string): string[] {
-  const path = target.replace(/[?#].*$/u, "");
+  const path = target.replace(/(?<!\\)[?#].*$/u, "").replace(/\\([#?])/gu, "$1");
   const basename = path.split(/[\\/]/u).at(-1) ?? path;
   return basename.match(/[0-9a-f]{64}/giu)?.map((value) => value.toLowerCase()) ?? [];
 }

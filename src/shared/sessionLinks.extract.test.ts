@@ -10,6 +10,22 @@ describe("session link extraction", () => {
     ]);
   });
 
+  it.each([
+    ["[graph](</tmp/a b.txt>)", "/tmp/a b.txt", 23, "graph"],
+    ["[graph](</tmp/a%20b.txt>)", "/tmp/a b.txt", 25, "graph"],
+    ["/tmp/a%20b.txt", "/tmp/a b.txt", 14, undefined],
+    ["[graph](<~/a b.txt>)", "~/a b.txt", 20, "graph"],
+    ["~/a%20b.txt", "~/a b.txt", 11, undefined],
+    ["[graph](<C:/a b.txt>)", "C:/a b.txt", 21, "graph"],
+    ["C:/a%20b.txt", "C:/a b.txt", 12, undefined],
+    ["[graph](<relative dir/a.txt>)", "relative dir/a.txt", 29, "graph"],
+    ["relative%20dir/a.txt", "relative dir/a.txt", 20, undefined],
+  ] as const)("recognizes a space-bearing local destination %s with its exact span", (text, target, end, label) => {
+    expect(extractSessionLinks(text)).toEqual([
+      { target, kind: "file", start: 0, end, ...(label === undefined ? {} : { label }) },
+    ]);
+  });
+
   it("does one percent-decoding pass and keeps malformed escapes unchanged", () => {
     expect(extractSessionLinks("file:///tmp/a%2520b.txt")).toEqual([
       { target: "file:///tmp/a%20b.txt", kind: "file", start: 0, end: 23 },
@@ -84,9 +100,9 @@ describe("session link extraction", () => {
     for (const [encoded, decoded] of [["%23", "#"], ["%3F", "?"]] as const) {
       const text = `file:///tmp/name${encoded}suffix.txt`;
       const match = extractSessionLinks(text)[0];
-      expect(match).toMatchObject({ target: `file:///tmp/name${decoded}suffix.txt`, filePath: `/tmp/name${decoded}suffix.txt`, kind: "file", start: 0, end: text.length });
+      expect(match).toEqual({ target: `file:///tmp/name\\${decoded}suffix.txt`, kind: "file", start: 0, end: text.length });
       if (match === undefined) throw new Error("Expected a file URL");
-      expect(canonicalSessionLinkTarget(match.target, match.filePath)?.path).toBe(`/tmp/name${decoded}suffix.txt`);
+      expect(canonicalSessionLinkTarget(match.target)?.path).toBe(`/tmp/name${decoded}suffix.txt`);
     }
   });
 
@@ -94,9 +110,9 @@ describe("session link extraction", () => {
     for (const [encoded, decoded] of [["%23", "#"], ["%3F", "?"]] as const) {
       const text = `/tmp/a${encoded}b.txt`;
       const match = extractSessionLinks(text)[0];
-      expect(match).toMatchObject({ target: `/tmp/a${decoded}b.txt`, kind: "file" });
+      expect(match).toMatchObject({ target: `/tmp/a${decoded === "#" ? "\\#" : decoded}b.txt`, kind: "file" });
       if (match === undefined) throw new Error("Expected an encoded local path");
-      const canonical = canonicalSessionLinkTarget(match.target, match.filePath);
+      const canonical = canonicalSessionLinkTarget(match.target);
       expect(canonical).toMatchObject({
         path: `/tmp/a${decoded}b.txt`,
         identity: `file\u0000/tmp/a${decoded}b.txt`,
@@ -108,6 +124,26 @@ describe("session link extraction", () => {
       path: "/tmp/a.txt",
       fragment: "section",
     });
+  });
+
+  it("retains decoded literal delimiters in the target without an auxiliary path", () => {
+    const cases = [
+      ["/tmp/a%23b.txt", "/tmp/a\\#b.txt", "/tmp/a#b.txt"],
+      ["/tmp/a\\#b.txt", "/tmp/a\\#b.txt", "/tmp/a#b.txt"],
+      ["/tmp/a%2523b.txt", "/tmp/a%23b.txt", "/tmp/a%23b.txt"],
+      ["file:///tmp/a%23b.txt#section", "file:///tmp/a\\#b.txt#section", "/tmp/a#b.txt"],
+      ["file:///tmp/a%3Fb.txt", "file:///tmp/a\\?b.txt", "/tmp/a?b.txt"],
+      ["file:///tmp/a%253Fb.txt", "file:///tmp/a%3Fb.txt", "/tmp/a%3Fb.txt"],
+    ];
+    for (const [citation, target, path] of cases) {
+      if (citation === undefined) throw new Error("Missing delimiter citation");
+      const matches = extractSessionLinks(citation);
+      expect(matches).toHaveLength(1);
+      const match = matches[0];
+      expect(match).toEqual({ target, kind: "file", start: 0, end: citation.length });
+      if (match === undefined) throw new Error("Missing delimiter target");
+      expect(canonicalSessionLinkTarget(match.target)?.path).toBe(path);
+    }
   });
 
   it("preserves drive authorities in accepted file URLs", () => {

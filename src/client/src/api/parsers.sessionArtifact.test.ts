@@ -66,6 +66,23 @@ describe("parseSessionArtifactResponse", () => {
     });
   });
 
+  it.each([
+    ["full read", parseSessionArtifactResponse],
+    ["probe", parseSessionArtifactProbeResponse],
+  ] as const)("accepts optional media metadata for a %s", (_mode, parse) => {
+    const fileLink = link({ target: "/tmp/a.txt", kind: "file" });
+    const body: Record<string, unknown> = { ...successBody };
+    delete body["mediaType"];
+
+    const result = parse(body, fileLink, 200);
+    expect(result).toMatchObject({ ok: true, text: successBody.content });
+    expect(result).not.toHaveProperty("mediaType");
+    expect(parse(successBody, fileLink, 200)).toMatchObject({ ok: true, mediaType: "text/plain" });
+    for (const mediaType of [null, 42, false, {}, []]) {
+      expect(parse({ ...successBody, mediaType }, fileLink, 200)).toMatchObject({ ok: false, error: { code: "unavailable" } });
+    }
+  });
+
   it("rejects a truncated full-read body while accepting the same probe prefix", () => {
     const fileLink = link({ target: "/tmp/a.txt", kind: "file" });
     const prefix = { ...successBody, truncated: true };
