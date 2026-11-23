@@ -60,6 +60,14 @@ describe("sessionsApi session artifacts", () => {
     expect(lastArtifactRequestPath()).toContain("path=%2Ftmp%2Fa.txt");
     expect(fragmentLink.target).toBe("/tmp/a.txt#section");
 
+    const encodedLocal = extractSessionLinks("/tmp/a%23b.txt")[0];
+    expect(encodedLocal).toMatchObject({ target: "/tmp/a%23b.txt", kind: "file" });
+    if (encodedLocal === undefined) throw new Error("Expected an encoded local file link");
+    const encodedLocalLink = link(encodedLocal);
+    expect(canonicalSessionLinkTarget(encodedLocalLink.target)?.path).toBe("/tmp/a#b.txt");
+    await sessionsApi.artifactRead(encodedLocalLink, "local", "/repo", false);
+    expect(lastArtifactRequestPath()).toContain("path=%2Ftmp%2Fa%23b.txt");
+
     const extracted = extractSessionLinks("file:///tmp/a%252520b.txt")[0];
     expect(extracted).toMatchObject({ target: "file:///tmp/a%2520b.txt", kind: "file" });
     if (extracted === undefined) throw new Error("Expected an extracted file link");

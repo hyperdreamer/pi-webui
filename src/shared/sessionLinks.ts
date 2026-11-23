@@ -240,10 +240,17 @@ export function projectLiveEvent(
   return undefined;
 }
 
+const LOCAL_DELIMITER_ESCAPE_PATTERN = /%(?:25)*(?:23|3f)/giu;
+
 function decodePercentEscapesOnce(value: string): string {
   if (!value.includes("%")) return value;
+  const preserved: string[] = [];
+  const protectedValue = value.replace(LOCAL_DELIMITER_ESCAPE_PATTERN, (encoded) => {
+    const index = preserved.push(encoded) - 1;
+    return `\uE000${String(index)}\uE001`;
+  });
   try {
-    return decodeURIComponent(value);
+    return decodeURIComponent(protectedValue).replace(/\uE000(\d+)\uE001/gu, (marker, index) => preserved[Number(index)] ?? marker);
   } catch {
     return value;
   }
@@ -524,6 +531,16 @@ export function extractSessionLinks(textBlock: string): RawLinkMatch[] {
   return matches;
 }
 
+function decodeLocalDelimiterEscapesOnce(path: string): string {
+  return path.replace(LOCAL_DELIMITER_ESCAPE_PATTERN, (encoded) => {
+    try {
+      return decodeURIComponent(encoded);
+    } catch {
+      return encoded;
+    }
+  });
+}
+
 function normalizePath(path: string): string {
   const normalizedSeparators = path.replaceAll("\\", "/");
   const drive = /^[a-z]:/iu.exec(normalizedSeparators);
@@ -590,7 +607,7 @@ export function canonicalSessionLinkTarget(raw: string): CanonicalSessionLinkTar
   const hashIndex = raw.indexOf("#");
   const rawPath = hashIndex < 0 ? raw : raw.slice(0, hashIndex);
   const fragment = hashIndex < 0 ? undefined : raw.slice(hashIndex + 1);
-  const path = normalizePath(rawPath);
+  const path = normalizePath(decodeLocalDelimiterEscapesOnce(rawPath));
   if (path === "") return undefined;
   return {
     kind: "file",

@@ -77,6 +77,26 @@ describe("session link extraction", () => {
     }
   });
 
+  it("preserves encoded local delimiters as path characters", () => {
+    for (const [encoded, decoded] of [["%23", "#"], ["%3F", "?"]] as const) {
+      const text = `/tmp/a${encoded}b.txt`;
+      const match = extractSessionLinks(text)[0];
+      expect(match).toMatchObject({ target: text, kind: "file" });
+      if (match === undefined) throw new Error("Expected an encoded local path");
+      const canonical = canonicalSessionLinkTarget(match.target);
+      expect(canonical).toMatchObject({
+        path: `/tmp/a${decoded}b.txt`,
+        identity: `file\u0000/tmp/a${decoded}b.txt`,
+      });
+      expect(canonical?.fragment).toBeUndefined();
+    }
+
+    expect(canonicalSessionLinkTarget("/tmp/a.txt#section")).toMatchObject({
+      path: "/tmp/a.txt",
+      fragment: "section",
+    });
+  });
+
   it("preserves drive authorities in accepted file URLs", () => {
     for (const target of ["file://C:/work/a.txt", "file://C:\\work\\a.txt"]) {
       expect(canonicalSessionLinkTarget(target)).toMatchObject({
