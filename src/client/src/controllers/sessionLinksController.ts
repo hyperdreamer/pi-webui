@@ -413,7 +413,7 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
     }
     const pendingIndex = this.nextPendingIndex;
     this.nextPendingIndex += 1;
-    const projected = liveRows(completion, active.sessionId, active.branchEpoch);
+    const projected = liveRows(completion, active.sessionId, active.branchEpoch, pendingIndex);
     const rows = projected.rows;
     const entry: LiveJournalEntry = { event: completion.event, rows, sequence: completion.sequence, pendingIndex, bytes, truncated: projected.truncated };
     this.journal.push(entry);
@@ -426,6 +426,8 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
         ...(projected.truncated && this.snapshotValue.incompleteReason !== "journal-overflow"
           ? { status: "incomplete" as const, truncated: true, incompleteReason: "scan-budget" as const } : {}),
       });
+    } else if (this.snapshotValue.status === "loading") {
+      this.publish({ links: mergeLinkRows(this.snapshotValue.links, rows) });
     }
   }
 
@@ -769,7 +771,7 @@ function isLinkLiveEvent(event: SessionUiEvent): boolean {
     || event.type === "shell.end";
 }
 
-function liveRows(completion: LiveCompletion, sessionId: string, branchEpoch: number): { rows: PluginSessionLink[]; truncated: boolean } {
+function liveRows(completion: LiveCompletion, sessionId: string, branchEpoch: number, pendingIndex: number): { rows: PluginSessionLink[]; truncated: boolean } {
   const rows: PluginSessionLink[] = [];
   const evidence: { index: number; path: string; start: number }[] = [];
   const assistantParts: string[] = [];
@@ -777,7 +779,7 @@ function liveRows(completion: LiveCompletion, sessionId: string, branchEpoch: nu
   let assistantLength = 0;
   let remaining = MAX_PROJECTED_MESSAGE_BYTES;
   let truncated = completion.parts.length > MAX_PROJECTED_PARTS;
-  for (const [partIndex, part] of completion.parts.slice(0, MAX_PROJECTED_PARTS).entries()) {
+  for (const part of completion.parts.slice(0, MAX_PROJECTED_PARTS)) {
     if (remaining <= 0) {
       truncated = true;
       break;
@@ -792,10 +794,10 @@ function liveRows(completion: LiveCompletion, sessionId: string, branchEpoch: nu
       assistantLength = offset + text.length;
     }
     const matches = extractSessionLinks(text);
-    for (const [matchIndex, match] of matches.entries()) {
+    for (const match of matches) {
       const canonical = canonicalSessionLinkTarget(match.target);
       if (canonical === undefined) continue;
-      const ordinal = { message: LIVE_MESSAGE_SENTINEL, part: partIndex, match: matchIndex };
+      const ordinal = { message: LIVE_MESSAGE_SENTINEL, part: pendingIndex, match: rows.length };
       const row: PluginSessionLink = {
         id: canonical.identity,
         target: canonical.target,

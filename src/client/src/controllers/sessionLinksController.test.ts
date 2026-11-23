@@ -96,6 +96,19 @@ describe("SessionLinksController", () => {
       message: { role: "assistant", content: "[new](/tmp/new.txt)" },
       seq: 11,
     }, { socketIncarnation: 1, seq: 11 });
+    controller.liveEvent({ machineId: "local", sessionId: "session-1" }, {
+      type: "message.end",
+      message: { role: "assistant", content: "[second](/tmp/second.txt)" },
+      seq: 12,
+    }, { socketIncarnation: 1, seq: 12 });
+
+    expect(controller.snapshot()).toMatchObject({
+      status: "loading",
+      links: [
+        { target: "/tmp/new.txt", pending: true, lastOrdinal: { message: 2_147_483_647, part: 0, match: 0 } },
+        { target: "/tmp/second.txt", pending: true, lastOrdinal: { message: 2_147_483_647, part: 1, match: 0 } },
+      ],
+    });
 
     resolveLinks?.(authoritative);
     await flush();
