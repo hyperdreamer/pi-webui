@@ -218,12 +218,6 @@ export function projectLiveEvent(
     return undefined;
   }
 
-  if (event.type === "assistant.delta") {
-    const previous = typeof accumulator.assistantMessage === "string" ? accumulator.assistantMessage : "";
-    accumulator.assistantMessage = previous + event.text;
-    return undefined;
-  }
-
   const parts = projectLiveVisibleParts(event, accumulator);
   if (parts === undefined) return undefined;
   const completedText = parts.map((part) => part.text).join("\n");

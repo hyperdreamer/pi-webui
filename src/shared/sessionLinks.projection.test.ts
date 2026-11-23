@@ -64,23 +64,18 @@ describe("session link projection", () => {
     expect(projectLiveVisibleParts({ type: "tool.end", toolName: "read", toolCallId: "t1", text: "first hidden second", content, isError: false }, {})).toEqual(restored);
   });
 
-  it("consumes streamed assistant state once at completion", () => {
+  it("does not project assistant deltas into a later completion", () => {
     const accumulator = {};
     projectLiveEvent({ type: "assistant.delta", text: "[file](/tmp/live.txt)" }, accumulator);
-    expect(projectLiveEvent({ type: "message.end" }, accumulator)).toEqual({ completedText: "[file](/tmp/live.txt)", ordinalUnit: "message" });
     expect(projectLiveEvent({ type: "message.end" }, accumulator)).toBeUndefined();
     expect(projectLiveEvent({ type: "message.append", message: { role: "assistant", content: "done" } }, accumulator)?.completedText).toBe("done");
-    expect(projectLiveEvent({ type: "message.end" }, accumulator)).toBeUndefined();
   });
 
-  it("keeps assistant delta state through unrelated message events", () => {
+  it("keeps partial assistant deltas inert across unrelated message events", () => {
     const accumulator = {};
     projectLiveEvent({ type: "assistant.delta", text: "[file](/tmp/preserved.txt)" }, accumulator);
     expect(projectLiveEvent({ type: "message.append", message: { role: "user", content: "unrelated" } }, accumulator)).toBeUndefined();
-    expect(projectLiveEvent({ type: "message.end" }, accumulator)).toEqual({
-      completedText: "[file](/tmp/preserved.txt)",
-      ordinalUnit: "message",
-    });
+    expect(projectLiveEvent({ type: "message.end" }, accumulator)).toBeUndefined();
   });
 
   it("preserves empty-output shell completion fields", () => {
