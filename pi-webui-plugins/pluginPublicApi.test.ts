@@ -2,6 +2,25 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 
+const requiredPluginDocs = [
+  "### Reading links from the selected session",
+  "### Reading linked artifacts",
+  "capabilities?.sessionLinks === true",
+  "sessionLinks",
+  "subscribe()",
+  "incompleteReason",
+  "firstOrdinal",
+  "lastOrdinal",
+  "probe(link, { maxBytes })",
+  "read(link)",
+  "pathAccess.allowedPaths",
+  "Settings → General → External path access",
+  "2 MiB",
+  "Refresh",
+  "session-graph",
+];
+const requiredNavigationText = "**Progress graph** appears in the Activity Rail when a session is selected and the host provides the session-link capability.";
+
 const pluginRoot = "pi-webui-plugins";
 const forbiddenPatterns = [
   { pattern: /\bfetch\s*\(\s*["'`]\//u, message: "direct browser fetch with absolute URL" },
@@ -24,6 +43,17 @@ describe("bundled PI WEBUI plugins", () => {
     }
 
     expect(violations).toEqual([]);
+  });
+
+  it("documents the session-link capability and bundled Session Graph identity", async () => {
+    const pluginDocs = await readFile("docs/plugins.md", "utf8");
+    const navigationDocs = await readFile("docs/navigation-panel.md", "utf8");
+    for (const text of requiredPluginDocs) expect(pluginDocs).toContain(text);
+    expect(pluginDocs).toContain("**Plugin id:** `session-graph`");
+    expect(pluginDocs).toContain("**Activity id:** `session.graph`");
+    expect(navigationDocs).toContain(requiredNavigationText);
+    expect(navigationDocs).toContain("Settings → General → External path access");
+    expect(navigationDocs).toContain("**Refresh** rescans the session and rereads the selected artifact.");
   });
 });
 

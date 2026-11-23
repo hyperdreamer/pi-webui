@@ -50,6 +50,8 @@ Each visible row keeps its severity, received time, message, truncation notice w
 
 The session daemon owns the notification inbox in memory. Switching sessions does not dismiss either session's notifications. Stopping or archiving a session, replacing its runtime, or restarting the session daemon may clear notifications under the existing lifecycle rules. The Activity Rail does not add a permanent notification history. The notification list moves out of the notices above chat, while unrelated session warnings, speech errors, action-blocking errors, and legacy command output remain in their existing contexts.
 
+**Progress graph** appears in the Activity Rail when a session is selected and the host provides the session-link capability. It shows the newest readable graph-shaped text artifact, or an explicit empty, loading, error, or incomplete state. A denied local path explains that its root must be added under **Settings → General → External path access**. **Refresh** rescans the session and rereads the selected artifact.
+
 ## Developer verification
 
 Run `npm run verify` for the standard checks. Run `npm run verify:narrow-navigation-header` separately for actual header geometry, container-query boundaries, native keyboard activation, and reload placement. The latter requires a discoverable Chromium executable or `CHROME_BIN=/path/to/chrome` and fails if Chromium is unavailable.
