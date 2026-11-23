@@ -58,11 +58,6 @@ export async function resolveLatestGraph(
       continue;
     }
 
-    if (graphSignals(probeResult.text) < 2) {
-      if (probeCount >= PROBE_BUDGET) return incomplete("probe-budget");
-      continue;
-    }
-
     if (readCount >= READ_BUDGET) return incomplete("read-budget");
     readCount += 1;
     const artifact = await read(link);
@@ -143,11 +138,18 @@ function verificationResult(link: PluginSessionLink, artifact: PluginSessionArti
   const filenameFingerprint = tokens[0];
   const filenameDigest = tokens.at(-1);
   return filenameDigest?.toLowerCase() === verification.digest.toLowerCase()
-    && filenameFingerprint?.toLowerCase() === verification.fingerprint.toLowerCase();
+    && filenameFingerprint?.toLowerCase() === verification.fingerprint.toLowerCase()
+    && hasAdjacentFilenameEvidence(link.target, verification.fingerprint, verification.digest);
 }
 
 function filenameHashes(target: string): string[] {
   const path = target.replace(/[?#].*$/u, "");
   const basename = path.split(/[\\/]/u).at(-1) ?? path;
   return basename.match(/[0-9a-f]{64}/giu)?.map((value) => value.toLowerCase()) ?? [];
+}
+
+function hasAdjacentFilenameEvidence(target: string, fingerprint: string, digest: string): boolean {
+  const path = target.replace(/[?#].*$/u, "");
+  const basename = path.split(/[\\/]/u).at(-1) ?? path;
+  return basename.toLowerCase().includes(`${fingerprint.toLowerCase()}-${digest.toLowerCase()}`);
 }

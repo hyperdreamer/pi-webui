@@ -31,7 +31,7 @@ function link(target: string, kind: "file" | "url" = target.startsWith("http") ?
   };
 }
 
-const graphLink = { ...link(pmFullRenderTarget), verification: { digest: D, fingerprint: F, ordinal: { message: 1, part: 0, match: 0 } } };
+const graphLink = { ...link(pmFullRenderTarget), label: "Progress graph", verification: { digest: D, fingerprint: F, ordinal: { message: 1, part: 0, match: 0 } } };
 
 function snapshot(status: PluginSessionLinkSnapshot["status"] = "ready"): PluginSessionLinkSnapshot {
   return {
@@ -152,22 +152,148 @@ describe("session graph Activity Rail plugin", () => {
     openButton?.click();
     expect(open).toHaveBeenCalledWith(urlGraphTarget, "_blank", "noopener,noreferrer");
     expect(element.shadowRoot?.querySelector(".metadata-rail")).not.toBeNull();
+    const rejectedWrite = vi.fn(async () => { throw new Error("clipboard denied"); });
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: rejectedWrite } });
+    element.shadowRoot?.querySelector<HTMLButtonElement>("[data-copy-path]")?.click();
+    await flush();
+    expect(element.shadowRoot?.textContent).toContain("Could not copy the linked path.");
   });
 
-  it("renders empty, error, incomplete, and loading states", async () => {
-    const fakeLinks = createFakeLinks(snapshot("idle"));
+  it("renders idle, loading, empty, and newer-unreadable states", async () => {
+    const idleLinks = createFakeLinks(snapshot("idle"));
+    const idleHost = { requestRender: vi.fn(), close: vi.fn() };
+    const idleElement = document.createElement("session-linked-graph") as HTMLElement & { context?: ActivityRailContext };
+    idleElement.context = { state: { selectedSession: { id: "session-1" } }, sessionLinks: idleLinks, host: idleHost } as unknown as ActivityRailContext;
+    document.body.append(idleElement);
+    expect(idleElement.shadowRoot?.textContent).toContain("Select a session");
+    idleLinks.emit({ ...snapshot("loading"), revision: 2 });
+    await Promise.resolve();
+    expect(idleElement.shadowRoot?.querySelector(".skeleton")).not.toBeNull();
+    idleLinks.emit({ ...snapshot("ready"), links: [], revision: 3 });
+    await flush();
+    expect(idleElement.shadowRoot?.textContent).toContain("No progress graph found");
+
+    const newer = { ...link("/tmp/newer-denied.txt"), lastOrdinal: { message: 2, part: 0, match: 0 } };
+    const graphLinks = createFakeLinks({ ...snapshot(), links: [newer, graphLink] });
+    graphLinks.probe = vi.fn(async (candidate: PluginSessionLink) => candidate === newer
+      ? { ok: false as const, link: candidate, text: "", bytes: 0, truncated: false, error: { code: "denied" as const, message: "denied" } }
+      : { ok: true as const, link: candidate, text: pmFullRenderText, bytes: pmFullRenderText.length, truncated: false });
+    graphLinks.read = vi.fn(async (candidate: PluginSessionLink) => graphArtifact(candidate));
+    const graphHost = { requestRender: vi.fn(), close: vi.fn() };
+    const graphElement = document.createElement("session-linked-graph") as HTMLElement & { context?: ActivityRailContext };
+    graphElement.context = { state: { selectedSession: { id: "session-1" } }, sessionLinks: graphLinks, host: graphHost } as unknown as ActivityRailContext;
+    document.body.append(graphElement);
+    await flush();
+    await flush();
+    await flush();
+    await flush();
+    expect(graphElement.shadowRoot?.textContent).toContain("latest readable graph");
+    expect(graphElement.shadowRoot?.textContent).toContain("A newer graph could not be read.");
+  });
+
+  it("invalidates cached artifacts when the session identity changes", async () => {
+    const fakeLinks = createFakeLinks();
     const host = { requestRender: vi.fn(), close: vi.fn() };
-    plugin.activate({ apiVersion: 1, pluginId: "session-graph", html: stubTag, svg: stubTag, capabilities: { sessionLinks: true } });
+    const firstText = `${pmFullRenderText}\nSESSION ONE`;
+    const secondText = `${pmFullRenderText}\nSESSION TWO`;
+    const read = vi.fn(async (candidate: PluginSessionLink) => graphArtifact(candidate, firstText));
+    fakeLinks.read = read;
+    const context = { state: { selectedSession: { id: "session-1" } }, sessionLinks: fakeLinks, host } as unknown as ActivityRailContext;
+    const element = document.createElement("session-linked-graph") as HTMLElement & { context?: ActivityRailContext };
+    element.context = context;
+    document.body.append(element);
+    await flush();
+
+    const secondLink = { ...graphLink, sessionId: "session-2", branchEpoch: 2 };
+    fakeLinks.read = read;
+    read.mockImplementation(async (candidate) => graphArtifact(candidate, secondText));
+    element.context = { ...context, state: { selectedSession: { id: "session-2" } } };
+    fakeLinks.emit({ ...snapshot(), sessionId: "session-2", branchEpoch: 2, revision: 2, links: [secondLink] });
+    await flush();
+
+    expect(read.mock.calls.length).toBeGreaterThanOrEqual(2);
+    expect(read.mock.calls.at(-1)?.[0]).toMatchObject({ sessionId: "session-2", branchEpoch: 2 });
+    expect(element.shadowRoot?.querySelector("pre")?.textContent).toContain(secondText);
+  });
+
+  it("resolves retained links from an incomplete snapshot and keeps its banner", async () => {
+    const fakeLinks = createFakeLinks({ ...snapshot("incomplete"), incompleteReason: "probe-budget" });
+    const host = { requestRender: vi.fn(), close: vi.fn() };
     const element = document.createElement("session-linked-graph") as HTMLElement & { context?: ActivityRailContext };
     element.context = { state: { selectedSession: { id: "session-1" } }, sessionLinks: fakeLinks, host } as unknown as ActivityRailContext;
     document.body.append(element);
-    expect(element.shadowRoot?.textContent).toContain("Select a session");
-    fakeLinks.emit({ ...snapshot("loading"), revision: 2 });
-    await Promise.resolve();
-    expect(element.shadowRoot?.textContent).toContain("Loading");
-    fakeLinks.emit({ ...snapshot("incomplete"), revision: 3, incompleteReason: "probe-budget" });
-    await Promise.resolve();
-    expect(element.shadowRoot?.textContent).toContain("incomplete");
+    await flush();
+
+    expect(element.shadowRoot?.querySelector("pre")?.textContent).toContain("PROGRESS done: 3/4");
+    expect(element.shadowRoot?.textContent).toContain("Search incomplete");
+    expect(element.shadowRoot?.textContent).toContain("probe-budget");
+  });
+
+  it("offers Refresh in error and graphless incomplete states", async () => {
+    for (const initial of [
+      { ...snapshot("error"), links: [], error: "The session links could not be loaded." },
+      { ...snapshot("incomplete"), links: [], incompleteReason: "probe-budget" as const },
+    ]) {
+      const fakeLinks = createFakeLinks(initial);
+      const host = { requestRender: vi.fn(), close: vi.fn() };
+      const element = document.createElement("session-linked-graph") as HTMLElement & { context?: ActivityRailContext };
+      element.context = { state: { selectedSession: { id: "session-1" } }, sessionLinks: fakeLinks, host } as unknown as ActivityRailContext;
+      document.body.append(element);
+      await flush();
+      expect(element.shadowRoot?.querySelector("[data-refresh]")).not.toBeNull();
+      element.remove();
+    }
+  });
+
+  it("refreshes with a bypass-cache read", async () => {
+    const fakeLinks = createFakeLinks();
+    const host = { requestRender: vi.fn(), close: vi.fn() };
+    const context = { state: { selectedSession: { id: "session-1" } }, sessionLinks: fakeLinks, host } as unknown as ActivityRailContext;
+    const element = document.createElement("session-linked-graph") as HTMLElement & { context?: ActivityRailContext };
+    element.context = context;
+    document.body.append(element);
+    await flush();
+    vi.mocked(fakeLinks.read).mockClear();
+
+    element.shadowRoot?.querySelector<HTMLButtonElement>("[data-refresh]")?.click();
+    await flush();
+
+    const readCall = vi.mocked(fakeLinks.read).mock.calls.at(-1);
+    expect(readCall?.[0]).toEqual(graphLink);
+    expect(readCall?.[1]?.bypassCache).toBe(true);
+    expect(readCall?.[1]?.signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it("renders the selected artifact metadata", async () => {
+    const fakeLinks = createFakeLinks();
+    const host = { requestRender: vi.fn(), close: vi.fn() };
+    const element = document.createElement("session-linked-graph") as HTMLElement & { context?: ActivityRailContext };
+    element.context = { state: { selectedSession: { id: "session-1" } }, sessionLinks: fakeLinks, host } as unknown as ActivityRailContext;
+    document.body.append(element);
+    await flush();
+
+    const metadata = element.shadowRoot?.querySelector(".artifact-metadata")?.textContent ?? "";
+    expect(metadata).toContain("Session");
+    expect(metadata).toContain("session-1");
+    expect(metadata).toContain("Source");
+    expect(metadata).toContain("assistant");
+    expect(metadata).toContain("Progress graph");
+    expect(metadata).toContain(pmFullRenderTarget);
+    expect(metadata).toContain("Size");
+    expect(metadata).toContain("SHA-256");
+    expect(metadata).toContain(D);
+  });
+
+  it("renders the narrow stacked layout", async () => {
+    vi.stubGlobal("innerWidth", 600);
+    const fakeLinks = createFakeLinks();
+    const host = { requestRender: vi.fn(), close: vi.fn() };
+    const element = document.createElement("session-linked-graph") as HTMLElement & { context?: ActivityRailContext };
+    element.context = { state: { selectedSession: { id: "session-1" } }, sessionLinks: fakeLinks, host } as unknown as ActivityRailContext;
+    document.body.append(element);
+    await flush();
+
+    expect(element.shadowRoot?.querySelector("main")?.className).toContain("stacked");
   });
 });
 

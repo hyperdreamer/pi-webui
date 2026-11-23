@@ -14,10 +14,18 @@ interface CachedArtifact {
   readonly artifact: PluginSessionArtifactResult & { ok: true };
 }
 
+interface CacheIdentity {
+  readonly service: PluginSessionLinks;
+  readonly machineId: string;
+  readonly sessionId: string;
+  readonly branchEpoch: number;
+}
+
 interface ElementState {
   readonly kind: "idle" | "loading" | "empty" | "ready" | "error" | "incomplete";
   readonly resolution?: GraphResolution;
   readonly message?: string;
+  readonly incompleteReason?: PluginSessionLinkSnapshot["incompleteReason"];
 }
 
 export function defineSessionLinkedGraphElement(): void {
@@ -47,6 +55,7 @@ class SessionLinkedGraphElement extends BaseElement {
   private forceRead = 0;
   private readonly cache = new Map<string, CachedArtifact>();
   private readonly latestCacheKeyByTarget = new Map<string, string>();
+  private cacheIdentity: CacheIdentity | undefined;
   private readonly root: ShadowRoot;
 
   constructor() {
@@ -55,20 +64,29 @@ class SessionLinkedGraphElement extends BaseElement {
   }
 
   set context(value: ActivityRailContext | undefined) {
+    const previousSessionId = this.contextSessionId();
+    // Tests and older hosts may omit machine from the runtime context.
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+    const previousMachineId = this.contextValue?.machine?.id;
     const nextService = value?.sessionLinks;
     const identityChanged = nextService !== this.service;
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+    const selectionChanged = previousSessionId !== selectedSessionId(value) || previousMachineId !== value?.machine?.id;
     this.contextValue = value;
-    if (!identityChanged) {
+    if (!identityChanged && !selectionChanged) {
       this.render();
       return;
     }
     this.stopOperation();
-    this.unsubscribe?.();
-    this.unsubscribe = undefined;
-    this.service = nextService;
+    if (identityChanged) {
+      this.unsubscribe?.();
+      this.unsubscribe = undefined;
+      this.service = nextService;
+    }
+    this.clearArtifactCache();
     this.snapshotValue = nextService?.snapshot();
     this.state = stateForSnapshot(this.snapshotValue);
-    if (this.connected && nextService !== undefined) this.subscribe(nextService);
+    if (this.connected && identityChanged && nextService !== undefined) this.subscribe(nextService);
     this.render();
     if (this.connected) void this.resolveCurrent(false);
   }
@@ -116,8 +134,15 @@ class SessionLinkedGraphElement extends BaseElement {
     const snapshot = this.snapshotValue;
     const context = this.contextValue;
     if (!this.connected || service === undefined || snapshot === undefined || context === undefined) return;
-    if (snapshot.status !== "ready") return;
+    if (snapshot.status !== "ready" && snapshot.status !== "incomplete") return;
+    if (this.contextSessionId() !== snapshot.sessionId) return;
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+    const machineId = context.machine?.id;
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+    if (machineId !== undefined && machineId !== snapshot.machineId) return;
 
+    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
+    this.ensureCacheIdentity(service, snapshot, machineId ?? snapshot.machineId);
     const revision = ++this.operationRevision;
     const controller = new AbortController();
     this.operationController?.abort();
@@ -142,12 +167,14 @@ class SessionLinkedGraphElement extends BaseElement {
       const resolution = await resolveLatestGraph(snapshot, (link, options) => service.probe(link, { ...options, signal: controller.signal }), read);
       if (!this.isCurrentOperation(revision, service, sessionId, branchEpoch, controller)) return;
       this.state = resolution.status === "ready"
-        ? { kind: "ready", resolution }
+        ? { kind: "ready", resolution, ...(snapshot.status === "incomplete" && snapshot.incompleteReason !== undefined ? { incompleteReason: snapshot.incompleteReason } : {}) }
         : resolution.status === "error"
           ? { kind: "error", resolution }
           : resolution.status === "incomplete"
-            ? { kind: "incomplete", resolution }
-            : { kind: "empty", resolution };
+            ? { kind: "incomplete", resolution, ...(resolution.incompleteReason === undefined ? {} : { incompleteReason: resolution.incompleteReason }) }
+            : snapshot.status === "incomplete"
+              ? { kind: "incomplete", resolution, ...(snapshot.incompleteReason === undefined ? {} : { incompleteReason: snapshot.incompleteReason, message: snapshot.incompleteReason }) }
+              : { kind: "empty", resolution };
       this.render();
     } catch (error) {
       if (!this.isCurrentOperation(revision, service, sessionId, branchEpoch, controller)) return;
@@ -179,6 +206,29 @@ class SessionLinkedGraphElement extends BaseElement {
     this.operationController = undefined;
   }
 
+  private ensureCacheIdentity(service: PluginSessionLinks, snapshot: PluginSessionLinkSnapshot, machineId: string): void {
+    const current: CacheIdentity = {
+      service,
+      machineId,
+      sessionId: snapshot.sessionId,
+      branchEpoch: snapshot.branchEpoch,
+    };
+    const previous = this.cacheIdentity;
+    if (previous?.service !== current.service
+      || previous.machineId !== current.machineId
+      || previous.sessionId !== current.sessionId
+      || previous.branchEpoch !== current.branchEpoch) {
+      this.clearArtifactCache();
+      this.cacheIdentity = current;
+    }
+  }
+
+  private clearArtifactCache(): void {
+    this.cache.clear();
+    this.latestCacheKeyByTarget.clear();
+    this.cacheIdentity = undefined;
+  }
+
   private cachedArtifact(link: PluginSessionLink): (PluginSessionArtifactResult & { ok: true }) | undefined {
     const key = this.latestCacheKeyByTarget.get(link.target);
     if (key === undefined) return undefined;
@@ -199,9 +249,7 @@ class SessionLinkedGraphElement extends BaseElement {
   }
 
   private contextSessionId(): string | undefined {
-    const selected = this.contextValue?.state.selectedSession;
-    if (typeof selected !== "object" || selected === null || !("id" in selected) || typeof selected.id !== "string") return undefined;
-    return selected.id;
+    return selectedSessionId(this.contextValue);
   }
 
   private render(): void {
@@ -256,6 +304,12 @@ class SessionLinkedGraphElement extends BaseElement {
   }
 }
 
+function selectedSessionId(context: ActivityRailContext | undefined): string | undefined {
+  const selected = context?.state.selectedSession;
+  if (typeof selected !== "object" || selected === null || !("id" in selected) || typeof selected.id !== "string") return undefined;
+  return selected.id;
+}
+
 function stateForSnapshot(snapshot: PluginSessionLinkSnapshot | undefined): ElementState {
   if (snapshot === undefined || snapshot.status === "idle") return { kind: "idle" };
   if (snapshot.status === "loading") return { kind: "loading" };
@@ -272,24 +326,38 @@ function renderState(state: ElementState): string {
   if (state.kind === "idle") return `<section class="empty-state"><h2>Session graph</h2><p>Select a session to find a progress graph.</p></section>`;
   if (state.kind === "loading") return `<section class="loading-state" aria-busy="true"><div class="skeleton"></div><div class="skeleton short"></div><p>Loading progress graph...</p></section>`;
   if (state.kind === "empty") return `<section class="empty-state"><h2>No progress graph found</h2><p>Linked artifacts did not contain a graph.</p></section>`;
-  if (state.kind === "error") return `<section class="error-state" role="alert"><h2>Progress graph unavailable</h2><p>${escapeHtml(state.resolution?.error?.message ?? state.message ?? "The graph could not be loaded.")}</p></section>`;
-  if (state.kind === "incomplete") return `<section class="incomplete-state" role="status"><h2>Graph search incomplete</h2><p>${escapeHtml(state.resolution?.incompleteReason ?? state.message ?? "The graph search reached its budget.")}</p></section>`;
+  if (state.kind === "error") return `<section class="error-state" role="alert"><h2>Progress graph unavailable</h2><p>${escapeHtml(state.resolution?.error?.message ?? state.message ?? "The graph could not be loaded.")}</p><button type="button" data-refresh>Refresh</button></section>`;
+  if (state.kind === "incomplete") return `<section class="incomplete-state" role="status"><h2>Graph search incomplete</h2><p>${escapeHtml(state.resolution?.incompleteReason ?? state.incompleteReason ?? state.message ?? "The graph search reached its budget.")}</p><button type="button" data-refresh>Refresh</button></section>`;
 
   const resolution = state.resolution;
   if (resolution?.status !== "ready" || resolution.link === undefined || resolution.text === undefined) return "";
   const link = resolution.link;
+  const artifact = resolution.artifact;
+  const source = link.source.toolName === undefined ? link.source.kind : `${link.source.kind} · ${link.source.toolName}`;
   const verification = resolution.verified === false
-    ? `<p class="verification-warning">linked artifact · sha256:${escapeHtml(resolution.artifact?.sha256 ?? "unknown")}</p>`
+    ? `<p class="verification-warning">linked artifact · sha256:${escapeHtml(artifact?.sha256 ?? "unknown")}</p>`
     : `<p class="verification-status">${resolution.verified === true ? "Verified artifact" : "Linked artifact"}</p>`;
   const newer = resolution.newerUnreadable === undefined ? "" : `<p class="newer-unreadable">A newer graph could not be read.</p>`;
+  const incomplete = state.incompleteReason === undefined ? "" : `<p class="search-incomplete" role="status">Search incomplete · ${escapeHtml(state.incompleteReason)}</p>`;
+  const metadata = `<dl class="artifact-metadata">
+    <div><dt>Session</dt><dd>${escapeHtml(link.sessionId)}</dd></div>
+    <div><dt>Source</dt><dd>${escapeHtml(source)}</dd></div>
+    ${link.label === undefined ? "" : `<div><dt>Link</dt><dd>${escapeHtml(link.label)}</dd></div>`}
+    <div><dt>Target</dt><dd>${escapeHtml(link.target)}</dd></div>
+    <div><dt>Size</dt><dd>${artifact === undefined ? "unknown" : String(artifact.size)} bytes</dd></div>
+    <div><dt>SHA-256</dt><dd>${escapeHtml(artifact?.sha256 ?? "unknown")}</dd></div>
+    ${link.verification === undefined ? "" : `<div><dt>Expected digest</dt><dd>${escapeHtml(link.verification.digest)}</dd></div><div><dt>Expected fingerprint</dt><dd>${escapeHtml(link.verification.fingerprint ?? "none")}</dd></div><div><dt>Evidence ordinal</dt><dd>${String(link.verification.ordinal.message)}.${String(link.verification.ordinal.part)}.${String(link.verification.ordinal.match)}</dd></div>`}
+  </dl>`;
   const action = isHttpUrl(link.target)
     ? `<button type="button" data-open-url>Open</button>`
     : "";
   return `<section class="ready-state">
     <div class="metadata-rail">
       <h2>${escapeHtml(resolution.title ?? "Progress graph")}</h2>
+      ${incomplete}
       ${verification}
       ${newer}
+      ${metadata}
       <button type="button" data-copy-path>Copy path</button>
       ${action}
       <button type="button" data-refresh>Refresh</button>

@@ -586,6 +586,40 @@ describe("session links regression coverage", () => {
     expect(await controller.read(denied)).toMatchObject({ ok: false, error: { code: "denied" } });
   });
 
+  it("keeps the later ordinal when merging authoritative and live rows in either order", async () => {
+    const dependencies = createDependencies((resolve) => { resolve(authoritative); });
+    const controller = new SessionLinksController(dependencies);
+    controller.selected(select);
+    await flush();
+    controller.liveEvent(target, { type: "message.end", message: { role: "assistant", content: "[graph](/tmp/graph.txt)" }, seq: 11 }, { socketIncarnation: 1, seq: 11 });
+    const later = controller.snapshot().links.find((link) => link.target === "/tmp/graph.txt");
+    expect(later).toMatchObject({ firstOrdinal: { message: 3 }, lastOrdinal: { message: 4 }, occurrences: 2 });
+
+    const olderLiveBase = { ...authoritative, links: [{ ...graphLink, firstOrdinal: { message: 20, part: 0, match: 0 }, lastOrdinal: { message: 20, part: 0, match: 0 } }] };
+    const secondDependencies = createDependencies((resolve) => { resolve(olderLiveBase); });
+    const second = new SessionLinksController(secondDependencies);
+    second.selected(select);
+    await flush();
+    second.liveEvent(target, { type: "message.end", message: { role: "assistant", content: "[graph](/tmp/graph.txt)" }, seq: 11 }, { socketIncarnation: 1, seq: 11 });
+    expect(second.snapshot().links.find((link) => link.target === "/tmp/graph.txt")).toMatchObject({ firstOrdinal: { message: 4 }, lastOrdinal: { message: 20 }, occurrences: 2 });
+  });
+
+  it("retains newer verification evidence when aggregate fields otherwise match", async () => {
+    const fingerprint = "f".repeat(64);
+    const digest = "d".repeat(64);
+    const path = `/abs/state/reports/progress-12-main-${fingerprint}-${digest}.txt`;
+    const initial = { ...graphLink, target: path, id: `file\u0000${path}`, verification: { digest, fingerprint, ordinal: { message: 3, part: 0, match: 0 } } };
+    const dependencies = createDependencies((resolve) => { resolve({ ...authoritative, links: [initial] }); });
+    const controller = new SessionLinksController(dependencies);
+    controller.selected(select);
+    await flush();
+    controller.liveEvent(target, { type: "message.end", message: { role: "assistant", content: `[graph](${path})\nFingerprint: sha256:${fingerprint}` }, seq: 11 }, { socketIncarnation: 1, seq: 11 });
+    const merged = controller.snapshot().links.find((link) => link.target === path);
+    expect(merged?.verification).toEqual({ digest, fingerprint, ordinal: { message: 4, part: 0, match: 0 } });
+    expect(merged?.verification?.digest).toBe(initial.verification.digest);
+    expect(merged?.verification?.fingerprint).toBe(initial.verification.fingerprint);
+  });
+
   it("uses the newest verification evidence when an assistant repeats a citation", async () => {
     const fingerprint = "f".repeat(64);
     const digest = "d".repeat(64);
