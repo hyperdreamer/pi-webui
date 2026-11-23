@@ -1,0 +1,262 @@
+import { describe, expect, it, vi } from "vitest";
+/* eslint-disable @typescript-eslint/require-await, @typescript-eslint/no-non-null-assertion */
+import type {
+  PluginSessionArtifactErrorCode,
+  PluginSessionArtifactResult,
+  PluginSessionLink,
+  PluginSessionLinkSnapshot,
+  PluginSessionProbeResult,
+} from "@hyperdreamer/pi-webui/plugin-api";
+import { resolveLatestGraph } from "./graphResolver.js";
+
+const F = "f".repeat(64);
+const D = "d".repeat(64);
+const pmFullRenderTarget = `/abs/state/reports/progress-12-main-${F}-${D}.txt`;
+const pmFullRenderText = `Render: #12 | boundary: ready | mode: full\n│ SESSION SOURCE\n├─ Design ····· done\n└─ Lanes 0/9 pending\nPROGRESS done: 3/4`;
+const pmFullRenderLink: PluginSessionLink = {
+  id: `file\u0000${pmFullRenderTarget}`,
+  target: pmFullRenderTarget,
+  label: "Progress graph",
+  kind: "file",
+  occurrences: 1,
+  firstOrdinal: { message: 12, part: 0, match: 0 },
+  lastOrdinal: { message: 12, part: 0, match: 0 },
+  sessionId: "session-1",
+  branchEpoch: 1,
+  source: { kind: "assistant" },
+  verification: { digest: D, fingerprint: F, ordinal: { message: 12, part: 0, match: 0 } },
+};
+const pmCitationMessage = `[graph](${pmFullRenderTarget})\nFingerprint: sha256:${F}`;
+const newerNonGraphText = "A short operational note about the deployment. No tables, rails, meters, or summary counts.";
+const nonPmGraphText = `RELEASE FLOW   run 42
+────────────────
+✓ Build ······ done
+│
+● Publish
+├─ ○ registry   2/4 [████░░░░░░]  50% running
+└─ ○ mirror     0/2 [░░░░░░░░░░]   0% pending
+────────────────
+SUMMARY 2 of 6 steps complete`;
+const extensionlessGraphTarget = "/tmp/latest-graph";
+const urlGraphTarget = "https://graphs.example.test/latest";
+const graphlessPmNamedText = "A report named progress-12.txt containing ordinary prose.";
+
+function linkFor(target: string, ordinal: number, kind: "file" | "url" = "file"): PluginSessionLink {
+  return {
+    id: `${kind}\u0000${target}`,
+    target,
+    kind,
+    occurrences: 1,
+    firstOrdinal: { message: ordinal, part: 0, match: 0 },
+    lastOrdinal: { message: ordinal, part: 0, match: 0 },
+    sessionId: "session-1",
+    branchEpoch: 1,
+    source: { kind: "assistant" },
+  };
+}
+
+function snapshotFor(target: string, linkText = target): PluginSessionLinkSnapshot {
+  const link = linkFor(target, 1, target.startsWith("http") ? "url" : "file");
+  return {
+    status: "ready",
+    machineId: "local",
+    sessionId: "session-1",
+    sessionCwd: "/repo",
+    messageCount: 2,
+    branchEpoch: 1,
+    revision: 1,
+    links: [{ ...link, target: link.target, label: linkText }],
+    truncated: false,
+  };
+}
+
+function snapshotWith(links: readonly PluginSessionLink[]): PluginSessionLinkSnapshot {
+  return { ...snapshotFor(links[0]?.target ?? "/tmp/empty.txt"), links };
+}
+
+const graphArtifact = (link: PluginSessionLink, text: string, sha256 = "a".repeat(64)): PluginSessionArtifactResult => ({
+  ok: true,
+  link,
+  text,
+  size: new TextEncoder().encode(text).byteLength,
+  sha256,
+  fetchedAt: "2026-11-22T00:00:00.000Z",
+});
+
+const probeText = vi.fn(async (link: PluginSessionLink) => {
+  const text = contentForTarget(link.target);
+  return { ok: true as const, link, text, bytes: new TextEncoder().encode(text).byteLength, truncated: false };
+});
+const readGraph = vi.fn(async (link: PluginSessionLink) => graphArtifact(link, contentForTarget(link.target)));
+const newerNonGraphLinks = Array.from({ length: 13 }, (_, index) => linkFor(`/tmp/newer-${String(index)}.txt`, 30 - index));
+
+function contentForTarget(target: string): string {
+  if (target === pmFullRenderTarget) return pmFullRenderText;
+  if (target.includes("non-pm") || target === extensionlessGraphTarget || target === urlGraphTarget) return nonPmGraphText;
+  if (target.includes("citation")) return pmCitationMessage;
+  return newerNonGraphText;
+}
+
+function errorProbe(link: PluginSessionLink, code: PluginSessionArtifactErrorCode): PluginSessionProbeResult {
+  return { ok: false, link, text: "", bytes: 0, truncated: false, error: { code, message: code } };
+}
+
+function errorRead(link: PluginSessionLink, code: PluginSessionArtifactErrorCode): PluginSessionArtifactResult {
+  return { ok: false, link, error: { code, message: code } };
+}
+
+function graphProbe(link: PluginSessionLink, text = nonPmGraphText): PluginSessionProbeResult {
+  return { ok: true, link, text, bytes: new TextEncoder().encode(text).byteLength, truncated: false };
+}
+
+describe("resolveLatestGraph", () => {
+  it("finds an older content-shaped graph after more than twelve newer non-graph links", async () => {
+    const result = await resolveLatestGraph(snapshotWith([...newerNonGraphLinks, pmFullRenderLink]), probeText, readGraph);
+    expect(result.status).toBe("ready");
+    expect(result.link).toBe(pmFullRenderLink);
+    expect(result.title).toBe("latest graph");
+    expect(probeText).toHaveBeenCalledTimes(14);
+  });
+
+  it("accepts extensionless and non-PM graph content", async () => {
+    expect((await resolveLatestGraph(snapshotFor(extensionlessGraphTarget), probeText, readGraph)).status).toBe("ready");
+    const nonPm = linkFor("/tmp/non-pm-graph", 2);
+    const result = await resolveLatestGraph(snapshotWith([nonPm]), probeText, readGraph);
+    expect(result.status).toBe("ready");
+    expect(result.link).toBe(nonPm);
+  });
+
+  it("treats a newer accepted-text full-read failure as terminal", async () => {
+    const newerAcceptedText = linkFor("/tmp/newer-accepted.txt", 30);
+    const probeAcceptedThenFail = vi.fn(async (link: PluginSessionLink) => graphProbe(link, nonPmGraphText));
+    const readFails = vi.fn(async (link: PluginSessionLink) => errorRead(link, "not-found"));
+    const result = await resolveLatestGraph(snapshotWith([newerAcceptedText, pmFullRenderLink]), probeAcceptedThenFail, readFails);
+    expect(result).toMatchObject({ status: "error", error: { code: "not-found" } });
+    expect(readFails).toHaveBeenCalledTimes(1);
+  });
+
+  it("labels an older successful graph as latest readable graph after a newer probe failure", async () => {
+    const newerDenied = linkFor("/tmp/newer-denied.txt", 30);
+    const probeDeniedThenGraph = vi.fn(async (link: PluginSessionLink) => link === newerDenied
+      ? errorProbe(link, "denied")
+      : graphProbe(link, pmFullRenderText));
+    const result = await resolveLatestGraph(snapshotWith([newerDenied, pmFullRenderLink]), probeDeniedThenGraph, readGraph);
+    expect(result).toMatchObject({ status: "ready", title: "latest readable graph", newerUnreadable: { target: newerDenied.target, code: "denied" } });
+  });
+
+  it("probes strictly sequentially with the resolver byte limit", async () => {
+    const links = [linkFor("/tmp/first.txt", 2), linkFor("/tmp/second.txt", 1)];
+    const probe = vi.fn(async (link: PluginSessionLink, options?: { maxBytes?: number }) => {
+      expect(options).toEqual({ maxBytes: 8192 });
+      return graphProbe(link, nonPmGraphText);
+    });
+    const read = vi.fn(async (link: PluginSessionLink) => graphArtifact(link, "ordinary text"));
+    const result = await resolveLatestGraph(snapshotWith([links[0]!, links[1]!]), probe, read);
+    expect(probe).toHaveBeenNthCalledWith(1, links[0], { maxBytes: 8192 });
+    expect(probe).toHaveBeenNthCalledWith(2, links[1], { maxBytes: 8192 });
+    expect(result.status).toBe("empty");
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("stops after the probe budget without claiming a latest graph", async () => {
+    const links = Array.from({ length: 25 }, (_, index) => linkFor(`/tmp/probe-${String(index)}.txt`, 100 - index));
+    const probe = vi.fn(async (link: PluginSessionLink) => errorProbe(link, "unsupported"));
+    const read = vi.fn(async (link: PluginSessionLink) => graphArtifact(link, nonPmGraphText));
+    const result = await resolveLatestGraph(snapshotWith(links), probe, read);
+    expect(probe).toHaveBeenCalledTimes(24);
+    expect(result).toMatchObject({ status: "incomplete", incompleteReason: "probe-budget" });
+    expect(result.title).toBeUndefined();
+  });
+
+  it("stops after the full-read budget without claiming a latest graph", async () => {
+    const links = Array.from({ length: 10 }, (_, index) => linkFor(`/tmp/read-${String(index)}.txt`, 100 - index));
+    const probe = vi.fn(async (link: PluginSessionLink) => graphProbe(link, nonPmGraphText));
+    const read = vi.fn(async (link: PluginSessionLink) => graphArtifact(link, "ordinary text"));
+    const result = await resolveLatestGraph(snapshotWith(links), probe, read);
+    expect(read).toHaveBeenCalledTimes(8);
+    expect(result).toMatchObject({ status: "incomplete", incompleteReason: "read-budget" });
+    expect(result.title).toBeUndefined();
+  });
+
+  it("allows the final permitted full read to publish a graph", async () => {
+    const links = Array.from({ length: 8 }, (_, index) => linkFor(`/tmp/final-${String(index)}.txt`, 100 - index));
+    const final = links[7];
+    if (final === undefined) throw new Error("Expected final candidate");
+    const result = await resolveLatestGraph(
+      snapshotWith(links),
+      async (link) => graphProbe(link, nonPmGraphText),
+      async (link) => graphArtifact(link, link === final ? nonPmGraphText : "ordinary text"),
+    );
+    expect(result).toMatchObject({ status: "ready", link: final });
+  });  it("requires two independent graph signals and leaves title absent for graphless results", async () => {
+    const singleSignalTexts = [
+      "graph #12",
+      "│ one branch",
+      "[░░]",
+      "done: 1/2",
+    ];
+    for (const text of singleSignalTexts) {
+      const link = linkFor(`/tmp/${String(text.length)}.txt`, 10);
+      const result = await resolveLatestGraph(snapshotWith([link]), async (candidate) => graphProbe(candidate, nonPmGraphText), async (candidate) => graphArtifact(candidate, text));
+      expect(result).toMatchObject({ status: "empty" });
+      expect(result.title).toBeUndefined();
+    }
+    const graphlessLink = linkFor("/tmp/progress-12.txt", 10);
+    const graphless = await resolveLatestGraph(snapshotWith([graphlessLink]), async (candidate) => graphProbe(candidate, graphlessPmNamedText), async (candidate) => graphArtifact(candidate, graphlessPmNamedText));
+    expect(graphless).toMatchObject({ status: "empty" });
+    expect(graphless.title).toBeUndefined();
+  });
+
+  it("reads URLs and one-pass encoded file targets through the provided service", async () => {
+    const urlLink = linkFor(urlGraphTarget, 4, "url");
+    const encoded = linkFor("file:///tmp/a%20b.txt", 3, "file");
+    const read = vi.fn(async (link: PluginSessionLink) => graphArtifact(link, nonPmGraphText));
+    const result = await resolveLatestGraph(snapshotWith([urlLink, encoded]), async (link) => graphProbe(link, nonPmGraphText), read);
+    expect(result.status).toBe("ready");
+    expect(read).toHaveBeenCalledWith(urlLink);
+    expect(read).not.toHaveBeenCalledWith(encoded);
+    expect(encoded.target).toBe("file:///tmp/a%20b.txt");
+  });
+
+  it("arbitrates unsupported, denied, network, cors, status, and too-large probe failures", async () => {
+    const codes: PluginSessionArtifactErrorCode[] = ["unsupported", "denied", "network", "cors", "status", "too-large"];
+    const links = codes.map((code, index) => linkFor(`/tmp/${code}.txt`, 20 - index));
+    const probe = vi.fn(async (link: PluginSessionLink) => errorProbe(link, codes.find((code) => link.target.includes(code)) ?? "unavailable"));
+    const result = await resolveLatestGraph(snapshotWith(links), probe, async (link) => graphArtifact(link, nonPmGraphText));
+    expect(result).toMatchObject({ status: "error", error: { code: "unsupported" } });
+    expect(result.title).toBeUndefined();
+  });
+
+  it.each(["not-found", "denied", "network", "status"] as const)("returns a full-read %s failure terminally", async (code) => {
+    const newer = linkFor(`/tmp/accepted-${code}.txt`, 4);
+    const older = linkFor("/tmp/older-graph.txt", 3);
+    const result = await resolveLatestGraph(
+      snapshotWith([newer, older]),
+      async (link) => graphProbe(link, nonPmGraphText),
+      async (link) => errorRead(link, code),
+    );
+    expect(result).toMatchObject({ status: "error", error: { code } });
+  });
+
+  it("uses exact verification bytes and filename evidence", async () => {
+    const filenameDigestOnly = { ...linkFor(`/tmp/report-${D}.txt`, 4), verification: { digest: D, ordinal: { message: 4, part: 0, match: 0 } } };
+    const adjacentAgree = { ...linkFor(`/tmp/report-${F}-${D}.txt`, 4), verification: { digest: D, fingerprint: F, ordinal: { message: 4, part: 0, match: 0 } } };
+    const adjacentDisagree = { ...adjacentAgree, verification: { ...adjacentAgree.verification, fingerprint: "a".repeat(64) } };
+    const nonAdjacent = { ...adjacentAgree, verification: { digest: D, ordinal: { message: 4, part: 0, match: 0 } } };
+    const wrongBytes = { ...adjacentAgree, verification: { ...adjacentAgree.verification } };
+    const malformed = { ...linkFor(`/tmp/report-${F}-not-a-digest.txt`, 4), verification: { digest: D, fingerprint: F, ordinal: { message: 4, part: 0, match: 0 } } };
+    const resolve = (link: PluginSessionLink, sha256 = D) => resolveLatestGraph(snapshotWith([link]), async (candidate) => graphProbe(candidate, nonPmGraphText), async (candidate) => graphArtifact(candidate, nonPmGraphText, sha256));
+
+    await expect(resolve(filenameDigestOnly)).resolves.toMatchObject({ status: "ready", verified: true });
+    await expect(resolve(adjacentAgree)).resolves.toMatchObject({ status: "ready", verified: true });
+    await expect(resolve(adjacentDisagree)).resolves.toMatchObject({ status: "ready", verified: false });
+    await expect(resolve(nonAdjacent)).resolves.toMatchObject({ status: "ready", verified: true });
+    await expect(resolve(wrongBytes, "b".repeat(64))).resolves.toMatchObject({ status: "ready", verified: false });
+    await expect(resolve(malformed)).resolves.toMatchObject({ status: "ready", verified: false });
+  });
+
+  it("preserves the exact fixture evidence inputs", () => {
+    expect(pmCitationMessage).toContain(F);
+    expect(pmFullRenderText).toContain("PROGRESS done: 3/4");
+  });
+});
