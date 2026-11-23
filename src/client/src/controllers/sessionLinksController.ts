@@ -786,10 +786,10 @@ function liveRows(completion: LiveCompletion, sessionId: string, branchEpoch: nu
     const limited = bytes.byteLength > remaining;
     const text = limited ? new TextDecoder("utf-8", { fatal: true }).decode(bytes.slice(0, remaining), { stream: true }) : part.text;
     remaining -= encoder.encode(text).byteLength;
-    const offset = assistantLength;
+    const offset = assistantParts.length === 0 ? 0 : assistantLength + 1;
     if (part.source.kind === "assistant") {
       assistantParts.push(text);
-      assistantLength += text.length;
+      assistantLength = offset + text.length;
     }
     const matches = extractSessionLinks(text);
     for (const [matchIndex, match] of matches.entries()) {
@@ -820,7 +820,7 @@ function liveRows(completion: LiveCompletion, sessionId: string, branchEpoch: nu
       break;
     }
   }
-  const assistantText = assistantParts.join("");
+  const assistantText = assistantParts.join("\n");
   for (const candidate of evidence) {
     const row = rows[candidate.index];
     if (row === undefined) continue;

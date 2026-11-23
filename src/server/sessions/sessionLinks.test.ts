@@ -202,6 +202,24 @@ describe("PiSessionService session links", () => {
     await updated.service.dispose();
   });
 
+  it("joins assistant visible parts before extracting adjacent fingerprint evidence", async () => {
+    const citation = [
+      { type: "text", text: `[graph](${progressPath})` },
+      { type: "text", text: `Fingerprint: sha256:${F}` },
+    ];
+    const { service } = serviceWith("split-evidence", [assistant(citation)]);
+    try {
+      const response = await service.sessionLinks({ id: "split-evidence", cwd: "/repo" });
+      expect(response.links[0]?.verification).toEqual({
+        digest: D,
+        fingerprint: F,
+        ordinal: { message: 0, part: 0, match: 0 },
+      });
+    } finally {
+      await service.dispose();
+    }
+  });
+
   it("rejects prefix lookups when the resolved id is not byte-equal", async () => {
     const { service } = serviceWith("prefix", [], { resolvedId: "prefix-session-id" });
     await expect(service.sessionLinks({ id: "prefix", cwd: "/repo" })).rejects.toMatchObject({ code: "session-mismatch" });

@@ -2870,10 +2870,10 @@ export class PiSessionService implements SessionRouteService {
         const textBytes = encoder.encode(text).byteLength;
         messageBytes += textBytes;
         totalBytes += textBytes;
-        const assistantTextOffset = assistantTextLength;
+        const assistantTextOffset = assistantTextParts.length === 0 ? 0 : assistantTextLength + 1;
         if (part.source.kind === "assistant") {
           assistantTextParts.push(text);
-          assistantTextLength += text.length;
+          assistantTextLength = assistantTextOffset + text.length;
         }
         const matches = extractSessionLinks(text);
         const matchLimit = Math.min(matches.length, SESSION_LINK_MATCH_LIMIT);
@@ -2960,7 +2960,7 @@ export class PiSessionService implements SessionRouteService {
       }
 
       if (parts.length > SESSION_LINK_PART_LIMIT) truncated = true;
-      const assistantText = assistantTextParts.join("");
+      const assistantText = assistantTextParts.join("\n");
       for (const candidate of evidenceCandidates) {
         const verification = sessionLinkVerification(candidate.path, assistantText, candidate.matchStart, candidate.ordinal);
         if (verification === undefined) continue;

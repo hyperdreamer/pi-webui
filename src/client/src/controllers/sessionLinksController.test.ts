@@ -588,6 +588,31 @@ describe("session links regression coverage", () => {
     });
   });
 
+  it("joins assistant visible parts before extracting live fingerprint evidence", async () => {
+    const fingerprint = "f".repeat(64);
+    const digest = "d".repeat(64);
+    const path = `/tmp/report-${fingerprint}-${digest}.txt`;
+    const dependencies = createDependencies((resolve) => { resolve({ ...authoritative, links: [] }); });
+    const controller = new SessionLinksController(dependencies);
+    controller.selected(select);
+    await flush();
+
+    controller.liveEvent(target, {
+      type: "message.end",
+      message: { role: "assistant", content: [
+        { type: "text", text: `[graph](${path})` },
+        { type: "text", text: `Fingerprint: sha256:${fingerprint}` },
+      ] },
+      seq: 11,
+    }, { socketIncarnation: 1, seq: 11 });
+
+    expect(controller.snapshot().links[0]?.verification).toEqual({
+      digest,
+      fingerprint,
+      ordinal: { message: 4, part: 0, match: 0 },
+    });
+  });
+
   it("discovers tool output only from tool.end", async () => {
     const dependencies = createDependencies((resolve) => { resolve({ ...authoritative, links: [] }); });
     const controller = new SessionLinksController(dependencies);
