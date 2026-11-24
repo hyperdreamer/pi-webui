@@ -125,8 +125,15 @@ class FakeWebSocket {
   }
 }
 
+function isVoidCallback(value: unknown): value is () => void {
+  return typeof value === "function";
+}
+
 describe("socket instance isolation", () => {
-  const setTimeoutSpy = vi.fn(() => 1);
+  const setTimeoutSpy = vi.fn((callback?: () => void) => {
+    void callback;
+    return 1;
+  });
 
   beforeEach(() => {
     FakeWebSocket.instances.length = 0;
@@ -196,6 +203,28 @@ describe("socket instance isolation", () => {
     expect(deliveredIncarnations).toEqual([1]);
   });
 
+  it("preserves the reconnect and incarnation callback signatures", () => {
+    const socket = new SessionSocket();
+    const onIncarnation = vi.fn();
+    const onReconnect = vi.fn();
+    const target = { id: "session-1", cwd: "/repo" };
+
+    socket.connect(target, vi.fn(), onReconnect, "local", undefined, onIncarnation);
+    const first = FakeWebSocket.instances[0];
+    if (first === undefined) throw new Error("expected first session socket");
+    first.onopen?.();
+    first.onclose?.();
+    const retry = setTimeoutSpy.mock.calls.at(-1)?.[0];
+    if (!isVoidCallback(retry)) throw new Error("expected reconnect timer callback");
+    retry();
+    const second = FakeWebSocket.instances[1];
+    if (second === undefined) throw new Error("expected retry session socket");
+    second.onopen?.();
+
+    expect(onIncarnation).toHaveBeenNthCalledWith(1, 1);
+    expect(onIncarnation).toHaveBeenNthCalledWith(2, 2);
+    expect(onReconnect).toHaveBeenCalledWith();
+  });
   it("does not attribute a queued global frame to a replacement machine", async () => {
     const socket = new RealtimeSocket();
     const oldHandler = vi.fn();

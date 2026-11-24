@@ -15,6 +15,19 @@ export interface SessionProxyRequest {
   body?: unknown;
 }
 
+type CancellableSessionReadPath =
+  | "/sessions"
+  | "/sessions/:sessionId/links"
+  | "/sessions/:sessionId/locator";
+
+const CANCELLABLE_SESSION_PROXY_PREFIXES = new Set(["/api", "/api/machines/local"]);
+
+const CANCELLABLE_SESSION_READ_ROUTES = [
+  { method: "GET", path: "/sessions" },
+  { method: "GET", path: "/sessions/:sessionId/links" },
+  { method: "GET", path: "/sessions/:sessionId/locator" },
+] as const satisfies readonly { method: "GET"; path: CancellableSessionReadPath }[];
+
 const FORWARDED_RESPONSE_HEADERS = [
   "content-type",
   "cache-control",
@@ -58,10 +71,10 @@ export function registerSessionProxyRoutes(app: FastifyInstance, daemon: Session
 }
 
 /**
- * Forwards one browser request to the session daemon. Only the receiving gateway's
- * own session-list read (exact `/sessions` with a nonempty `cwd`) takes the
- * browser's lifecycle signal, so a dropped browser stops the daemon transport and
- * its buffering without touching accepted mutations or daemon enumeration.
+ * Forwards one browser request to the session daemon. The receiving gateway's
+ * own session-list, link-index, and locator reads (each with a nonempty `cwd`)
+ * take the browser's lifecycle signal, so a dropped browser stops the daemon
+ * transport and its buffering without touching accepted mutations or enumeration.
  */
 export async function proxySessionDaemonRequest(
   daemon: SessionProxyDaemon,
@@ -69,7 +82,7 @@ export async function proxySessionDaemonRequest(
   request: SessionProxyRequest,
   reply: FastifyReply,
 ): Promise<FastifyReply | undefined> {
-  const disconnect = isRemoteSessionListRead(prefix, request) ? createReplyDisconnectScope(reply) : undefined;
+  const disconnect = isCancellableRemoteSessionRead(prefix, request) ? createReplyDisconnectScope(reply) : undefined;
   const signal = disconnect?.signal;
   try {
     const upstream = await daemon.request(request.method, stripPrefix(request.url, prefix), request.body, signal);
@@ -92,12 +105,23 @@ export async function proxySessionDaemonRequest(
   }
 }
 
-function isRemoteSessionListRead(prefix: string, request: SessionProxyRequest): boolean {
-  if (prefix !== "/api" || request.method !== "GET") return false;
+function isCancellableRemoteSessionRead(prefix: string, request: SessionProxyRequest): boolean {
+  if (!CANCELLABLE_SESSION_PROXY_PREFIXES.has(prefix) || request.method !== "GET") return false;
   const target = new URL(stripPrefix(request.url, prefix), "http://sessiond.invalid");
-  if (target.pathname !== "/sessions") return false;
-  const cwd = target.searchParams.get("cwd");
-  return cwd !== null && cwd !== "";
+  const hasCwd = target.searchParams.get("cwd") !== null && target.searchParams.get("cwd") !== "";
+  if (!hasCwd) return false;
+
+  return CANCELLABLE_SESSION_READ_ROUTES.some((route) => {
+    if (route.method !== request.method) return false;
+    const routeSegments = route.path.split("/");
+    const targetSegments = target.pathname.split("/");
+    if (routeSegments.length !== targetSegments.length) return false;
+    return routeSegments.every((segment, index) =>
+      segment.startsWith(":")
+        ? (targetSegments[index] ?? "") !== ""
+        : targetSegments[index] === segment,
+    );
+  });
 }
 
 function isDisconnected(signal: AbortSignal | undefined, reply: FastifyReply): boolean {

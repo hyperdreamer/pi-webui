@@ -1,6 +1,8 @@
 import type { DeleteWorkspaceFileResponse, FileSuggestion, HostSpeechSpeakRequest, HostSpeechStatus, HostSpeechStopResponse, HostSpeechTerminalResult, Machine, MachineCreateRequest, MachineUpdateRequest, ModelConnectionTestRequest, ModelDiscoveryRequest, ModelsConfigDocument, ModelsConfigSaveResponse, MoveWorkspaceFileOptions, PiPackageInstallRequest, PiPackageRemoveRequest, PiPackageScope, PiPackageUpdateRequest, PiWebUiConfigValues, PromptAttachment, ProjectUsageCountRequest, ProjectUsageCountResponse, ProjectUsageRequest, ProjectUsageResponse, RecentProjectEntry, RunTerminalCommandInput, SessionBulkMutationRef, SessionCleanupRequest, SessionNotificationDismissThrough, SessionRef, SessionTreeNavigateRequest, SessionUnreadAcknowledgeRequest, TerminalCommandRun, TerminalCommandRunFilter, WriteWorkspaceFileOptions } from "../../../shared/apiTypes";
 import type { PiPackagePluginMutationRequest, PiPackagePluginsResponse } from "../../../shared/apiTypes";
+import type { SessionLinksResponse, SessionLocatorResponse } from "../../../shared/apiTypes";
 import type { SessionDefaultsUpdate } from "../../../shared/apiTypes";
+import type { PluginSessionArtifactResult, PluginSessionLink, PluginSessionProbeResult } from "../plugins/types";
 import type { SessionReorderRequest } from "../../../shared/apiTypes";
 import type { SessionModelPolicyUpdate, StarterModelPolicyPreference } from "../../../shared/apiTypes";
 import type { SpeechInputSettingsResponse, SpeechInputSettingsUpdate, SpeechInputTranscribeResponse } from "../../../shared/apiTypes";
@@ -72,7 +74,11 @@ import {
   parseReloaded,
   parseRestored,
   parseSavedAttachments,
+  parseSessionArtifactProbeResponse,
+  parseSessionArtifactResponse,
   parseSessionBulkArchiveResponse,
+  parseSessionLinksResponse,
+  parseSessionLocatorResponse,
   parseSessionBulkDeleteArchivedResponse,
   parseSessionCleanupExecuteResponse,
   parseSessionCleanupPreviewResponse,
@@ -102,7 +108,8 @@ import {
   parseSystemInfoResponse,
   parseSystemMetricsResponse,
 } from "./parsers";
-import { machineGitDiffPath, messagePath } from "./urls";
+import { canonicalSessionLinkTarget } from "../../../shared/sessionLinks";
+import { machineGitDiffPath, messagePath, sessionArtifactPath, sessionLinksPath, sessionLocatorPath } from "./urls";
 
 const machinePrefix = (machineId = "local") => `api/machines/${encodeURIComponent(machineId)}`;
 
@@ -450,7 +457,60 @@ export const workspacesApi = {
   },
 };
 
+function artifactPathForLink(link: PluginSessionLink): string | undefined {
+  if (link.kind === "url") return link.target;
+  const canonical = canonicalSessionLinkTarget(link.target);
+  if (canonical === undefined) return undefined;
+  return canonical.path;
+}
+
+function artifactRequestInit(signal: AbortSignal | undefined, bypassCache = false): RequestInit | undefined {
+  const init: RequestInit = {
+    ...(bypassCache ? { cache: "no-store" } : {}),
+    ...abortable(signal),
+  };
+  return init;
+}
+
+async function readSessionArtifact(
+  link: PluginSessionLink,
+  machineId: string,
+  cwd: string,
+  bypassCache: boolean,
+  signal: AbortSignal | undefined,
+): Promise<PluginSessionArtifactResult> {
+  const path = artifactPathForLink(link);
+  if (path === undefined) return { ok: false, link, error: { code: "malformed", message: "The link is not a valid file or URL target." } };
+  try {
+    const response = await requestJson(sessionArtifactPath(machineId, link.sessionId, path, { cwd }), artifactRequestInit(signal, bypassCache));
+    return parseSessionArtifactResponse(response.body, link, response.status);
+  } catch {
+    return { ok: false, link, error: { code: "unavailable", message: "The session or file service is unavailable." } };
+  }
+}
+
+async function probeSessionArtifact(
+  link: PluginSessionLink,
+  machineId: string,
+  cwd: string,
+  maxBytes: number,
+  signal: AbortSignal | undefined,
+): Promise<PluginSessionProbeResult> {
+  const path = artifactPathForLink(link);
+  if (path === undefined) return { ok: false, link, text: "", bytes: 0, truncated: false, error: { code: "malformed", message: "The link is not a valid file or URL target." } };
+  try {
+    const response = await requestJson(sessionArtifactPath(machineId, link.sessionId, path, { cwd, mode: "probe", maxBytes }), artifactRequestInit(signal));
+    return parseSessionArtifactProbeResponse(response.body, link, response.status);
+  } catch {
+    return { ok: false, link, text: "", bytes: 0, truncated: false, error: { code: "unavailable", message: "The session or file service is unavailable." } };
+  }
+}
+
 export const sessionsApi = {
+  links: (session: SessionRef, machineId = "local", signal?: AbortSignal): Promise<SessionLinksResponse> => request(sessionLinksPath(machineId, session.id, session.cwd), parseSessionLinksResponse, abortable(signal)),
+  locator: (session: SessionRef, machineId = "local", signal?: AbortSignal): Promise<SessionLocatorResponse> => request(sessionLocatorPath(machineId, session.id, session.cwd), parseSessionLocatorResponse, abortable(signal)),
+  artifactProbe: (link: PluginSessionLink, machineId: string, cwd: string, maxBytes: number, signal?: AbortSignal): Promise<PluginSessionProbeResult> => probeSessionArtifact(link, machineId, cwd, maxBytes, signal),
+  artifactRead: (link: PluginSessionLink, machineId: string, cwd: string, bypassCache: boolean, signal?: AbortSignal): Promise<PluginSessionArtifactResult> => readSessionArtifact(link, machineId, cwd, bypassCache, signal),
   sessions: (cwd: string, machineId = "local", signal?: AbortSignal, onResponse?: ResponseStarted) => request(`${machinePrefix(machineId)}/sessions?cwd=${encodeURIComponent(cwd)}`, arrayOf(parseSessionInfo), abortable(signal), onResponse),
   reorder: (session: SessionRef, input: SessionReorderRequest, machineId = "local") => request(sessionPath(session, "reorder", machineId), parseSessionReorderResponse, {
     method: "POST",

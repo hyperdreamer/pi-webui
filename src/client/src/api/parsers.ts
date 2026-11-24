@@ -6,7 +6,9 @@ import type { ClientSessionModelPolicyStatus, ExactModelSelection, SessionModelP
 import type { SpeechInputSettings, SpeechInputSettingsResponse, SpeechInputTranscribeResponse } from "../../../shared/apiTypes";
 import type { MemoryEntry, MemorySnapshotResponse } from "../../../shared/apiTypes";
 import type { LearnedSkill, LearnedSkillsSnapshotResponse } from "../../../shared/apiTypes";
+import type { SessionLinkOrdinal, SessionLinkRecord, SessionLinksResponse, SessionLocatorResponse } from "../../../shared/apiTypes";
 import { validateMachineRequestTimeoutMs } from "../../../shared/machineRequestTimeout";
+import type { PluginSessionArtifactErrorCode, PluginSessionArtifactResult, PluginSessionLink, PluginSessionProbeResult } from "../plugins/types";
 import type { SkillInfo, SkillInstallInfo, SkillInstallScope, SkillMutationResponse, SkillSearchResponse, SkillsCheckResponse, SkillsResponse, SkillUpdateResponse, SkillUpdateResult, SkillUpdateState } from "../../../shared/apiTypes";
 import { MODEL_TIERS, RECENT_PROJECT_LIMIT, UTILITY_MODEL_SLOTS } from "../../../shared/apiTypes";
 import { UTILITY_MODEL_SESSION_ONLY } from "../../../shared/apiTypes";
@@ -605,6 +607,193 @@ export function parseSessionExtensionEntries(value: unknown): SessionExtensionEn
     seq: requireNonNegativeSafeInteger(record, "seq"),
     readRevision: requireNonNegativeSafeInteger(record, "readRevision"),
   };
+}
+
+export function parseSessionLinksResponse(value: unknown): SessionLinksResponse {
+  const record = requirePlainRecord(value, "session links response");
+  assertOnlyFields(record, ["contractVersion", "sessionId", "cwd", "seq", "readRevision", "messageCount", "links", "truncated", "oldestScannedIndex"], "session links response");
+  if (record["contractVersion"] !== 1) throw new Error("Invalid session links contract version");
+  const oldestScannedIndex = record["oldestScannedIndex"];
+  if (typeof oldestScannedIndex !== "number" || !Number.isSafeInteger(oldestScannedIndex) || (oldestScannedIndex < 0 && oldestScannedIndex !== -1)) {
+    throw new Error("Invalid oldestScannedIndex field");
+  }
+  return {
+    contractVersion: 1,
+    sessionId: requireString(record, "sessionId"),
+    cwd: requireString(record, "cwd"),
+    seq: requireNonNegativeSafeInteger(record, "seq"),
+    readRevision: requireNonNegativeSafeInteger(record, "readRevision"),
+    messageCount: requireNonNegativeSafeInteger(record, "messageCount"),
+    links: boundedArrayOf(record["links"], parseSessionLinkRecord, 400, "links"),
+    truncated: requireBoolean(record, "truncated"),
+    oldestScannedIndex,
+  };
+}
+
+export function parseSessionLocatorResponse(value: unknown): SessionLocatorResponse {
+  const record = requirePlainRecord(value, "session locator response");
+  assertOnlyFields(record, ["contractVersion", "sessionId", "cwd"], "session locator response");
+  if (record["contractVersion"] !== 1) throw new Error("Invalid session locator contract version");
+  return {
+    contractVersion: 1,
+    sessionId: requireString(record, "sessionId"),
+    cwd: requireNonEmptyString(record, "cwd"),
+  };
+}
+
+function parseSessionLinkRecord(value: unknown): SessionLinkRecord {
+  const record = requirePlainRecord(value, "session link");
+  assertOnlyFields(record, ["id", "target", "label", "kind", "occurrences", "firstOrdinal", "lastOrdinal", "sessionId", "source", "verification"], "session link");
+  const label = record["label"] === undefined ? undefined : requireString(record, "label");
+  const occurrences = requireNonNegativeSafeInteger(record, "occurrences");
+  if (occurrences === 0) throw new Error("Session link occurrences must be positive");
+  const verification = record["verification"] === undefined ? undefined : parseSessionLinkVerification(record["verification"]);
+  return {
+    id: requireNonEmptyString(record, "id"),
+    target: requireString(record, "target"),
+    ...(label === undefined ? {} : { label }),
+    kind: parseSessionLinkKind(record["kind"]),
+    occurrences,
+    firstOrdinal: parseSessionLinkOrdinal(record["firstOrdinal"]),
+    lastOrdinal: parseSessionLinkOrdinal(record["lastOrdinal"]),
+    sessionId: requireString(record, "sessionId"),
+    source: parseSessionLinkSource(record["source"]),
+    ...(verification === undefined ? {} : { verification }),
+  };
+}
+
+function parseSessionLinkKind(value: unknown): "file" | "url" {
+  if (value !== "file" && value !== "url") throw new Error("Invalid session link kind");
+  return value;
+}
+
+function parseSessionLinkOrdinal(value: unknown): SessionLinkOrdinal {
+  const record = requirePlainRecord(value, "session link ordinal");
+  assertOnlyFields(record, ["message", "part", "match"], "session link ordinal");
+  return {
+    message: requireSessionLinkOrdinalValue(record, "message"),
+    part: requireSessionLinkOrdinalValue(record, "part"),
+    match: requireSessionLinkOrdinalValue(record, "match"),
+  };
+}
+
+function requireSessionLinkOrdinalValue(record: Record<string, unknown>, key: string): number {
+  const value = requireNonNegativeSafeInteger(record, key);
+  if (key !== "message" && value >= 1000) throw new Error(`Session link ordinal exceeds limit: ${key}`);
+  return value;
+}
+
+function parseSessionLinkSource(value: unknown): SessionLinkRecord["source"] {
+  const record = requirePlainRecord(value, "session link source");
+  assertOnlyFields(record, ["kind", "toolName"], "session link source");
+  const kind = record["kind"];
+  if (kind !== "assistant" && kind !== "tool" && kind !== "bash" && kind !== "custom" && kind !== "system") {
+    throw new Error("Invalid session link source kind");
+  }
+  const toolName = record["toolName"] === undefined ? undefined : requireString(record, "toolName");
+  return { kind, ...(toolName === undefined ? {} : { toolName }) };
+}
+
+function parseSessionLinkVerification(value: unknown): NonNullable<SessionLinkRecord["verification"]> {
+  const record = requirePlainRecord(value, "session link verification");
+  assertOnlyFields(record, ["digest", "fingerprint", "ordinal"], "session link verification");
+  const digest = requireSessionLinkDigest(record, "digest");
+  const fingerprint = record["fingerprint"] === undefined ? undefined : requireSessionLinkDigest(record, "fingerprint");
+  return {
+    digest,
+    ...(fingerprint === undefined ? {} : { fingerprint }),
+    ordinal: parseSessionLinkOrdinal(record["ordinal"]),
+  };
+}
+
+function requireSessionLinkDigest(record: Record<string, unknown>, key: string): string {
+  const value = requireString(record, key);
+  if (!/^[0-9a-f]{64}$/u.test(value)) throw new Error(`Invalid session link evidence field: ${key}`);
+  return value;
+}
+
+const SESSION_ARTIFACT_UNAVAILABLE_MESSAGE = "The session or file service is unavailable.";
+
+export function parseSessionArtifactResponse(value: unknown, link: PluginSessionLink, status: number): PluginSessionArtifactResult {
+  if (status >= 200 && status < 300) {
+    try {
+      const artifact = parseSessionArtifactBody(value);
+      if (artifact.truncated) return unavailableArtifactResult(link, status);
+      return {
+        ok: true,
+        link,
+        text: artifact.content,
+        size: artifact.size,
+        sha256: artifact.sha256,
+        modifiedAt: artifact.modifiedAt,
+        ...(artifact.mediaType === undefined ? {} : { mediaType: artifact.mediaType }),
+        fetchedAt: new Date().toISOString(),
+      };
+    } catch {
+      return unavailableArtifactResult(link, status);
+    }
+  }
+
+  try {
+    const record = requirePlainRecord(value, "session artifact error response");
+    assertOnlyFields(record, ["error"], "session artifact error response");
+    const error = requirePlainRecord(record["error"], "session artifact error");
+    assertOnlyFields(error, ["code", "message", "status"], "session artifact error");
+    const code = parseSessionArtifactErrorCode(error["code"]);
+    const message = requireString(error, "message");
+    const nestedStatus = error["status"] === undefined ? status : requireStatus(error["status"]);
+    return { ok: false, link, error: { code, message, status: nestedStatus } };
+  } catch {
+    return unavailableArtifactResult(link, status);
+  }
+}
+
+export function parseSessionArtifactProbeResponse(value: unknown, link: PluginSessionLink, status: number): PluginSessionProbeResult {
+  if (status >= 200 && status < 300) {
+    try {
+      const artifact = parseSessionArtifactBody(value);
+      return { ok: true, link, text: artifact.content, bytes: artifact.size, truncated: artifact.truncated, ...(artifact.mediaType === undefined ? {} : { mediaType: artifact.mediaType }) };
+    } catch {
+      return { ok: false, link, text: "", bytes: 0, truncated: false, error: { code: "unavailable", message: SESSION_ARTIFACT_UNAVAILABLE_MESSAGE, status } };
+    }
+  }
+  const result = parseSessionArtifactResponse(value, link, status);
+  return result.ok
+    ? { ok: false, link, text: "", bytes: 0, truncated: false, error: { code: "unavailable", message: SESSION_ARTIFACT_UNAVAILABLE_MESSAGE, status } }
+    : { ok: false, link, text: "", bytes: 0, truncated: false, error: result.error };
+}
+
+function parseSessionArtifactBody(value: unknown): { content: string; size: number; modifiedAt: string; sha256: string; mediaType?: string; truncated: boolean } {
+  const record = requirePlainRecord(value, "session artifact response");
+  assertOnlyFields(record, ["path", "content", "size", "modifiedAt", "sha256", "mediaType", "truncated"], "session artifact response");
+  requireString(record, "path");
+  const sha256 = requireString(record, "sha256");
+  if (!/^[0-9a-f]{64}$/u.test(sha256)) throw new Error("Invalid session artifact sha256");
+  return {
+    content: requireString(record, "content"),
+    size: requireNonNegativeSafeInteger(record, "size"),
+    modifiedAt: requireString(record, "modifiedAt"),
+    sha256,
+    ...(record["mediaType"] === undefined ? {} : { mediaType: requireString(record, "mediaType") }),
+    truncated: requireBoolean(record, "truncated"),
+  };
+}
+
+function parseSessionArtifactErrorCode(value: unknown): PluginSessionArtifactErrorCode {
+  const codes: readonly PluginSessionArtifactErrorCode[] = ["denied", "not-found", "unsupported", "too-large", "malformed", "network", "cors", "status", "stale", "session-mismatch", "unavailable"];
+  if (typeof value !== "string") throw new Error("Invalid session artifact error code");
+  const code = codes.find((candidate) => candidate === value);
+  if (code === undefined) throw new Error("Invalid session artifact error code");
+  return code;
+}
+
+function requireStatus(value: unknown): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 100 || value > 599) throw new Error("Invalid session artifact error status");
+  return value;
+}
+
+function unavailableArtifactResult(link: PluginSessionLink, status: number): PluginSessionArtifactResult {
+  return { ok: false, link, error: { code: "unavailable", message: SESSION_ARTIFACT_UNAVAILABLE_MESSAGE, status } };
 }
 
 export function parseSessionUnreadCatalogSnapshot(value: unknown): SessionUnreadCatalogSnapshot {

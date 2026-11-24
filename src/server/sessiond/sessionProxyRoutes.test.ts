@@ -362,9 +362,27 @@ describe("receiving gateway session-list cancellation", () => {
     expect(pending.calls[0]?.signal?.aborted).toBe(true);
     expect(listReply.writes).toEqual([]);
 
+    const cancellable = [
+      ["/api", "/api/sessions?cwd=%2Frepo"],
+      ["/api", "/api/sessions/s1/links?cwd=%2Frepo"],
+      ["/api", "/api/sessions/s1/locator?cwd=%2Frepo"],
+      ["/api/machines/local", "/api/machines/local/sessions?cwd=%2Frepo"],
+      ["/api/machines/local", "/api/machines/local/sessions/s1/links?cwd=%2Frepo"],
+      ["/api/machines/local", "/api/machines/local/sessions/s1/locator?cwd=%2Frepo"],
+    ] as const;
+    for (const [prefix, url] of cancellable) {
+      const reply = makeObservedReply();
+      pending.calls.length = 0;
+      const run = proxySessionDaemonRequest(pending.daemon, prefix, { method: "GET", url }, reply.reply);
+      expect(pending.calls[0]?.signal).toBeInstanceOf(AbortSignal);
+      pending.calls[0]?.resolve(okDaemonResponse("{\"ok\":true}"));
+      await expect(run).resolves.toBe(reply.reply);
+    }
+
     const unsignalled: { prefix?: string; request: { method: string; url: string; body?: unknown } }[] = [
-      { prefix: "/api/machines/local", request: { method: "GET", url: "/api/machines/local/sessions?cwd=%2Frepo" } },
       { request: { method: "GET", url: "/sessions" } },
+      { request: { method: "GET", url: "/sessions/s1/status?cwd=%2Frepo" } },
+      { request: { method: "POST", url: "/sessions/s1/prompt", body: { text: "hi" } } },
       { request: { method: "GET", url: "/sessions?cwd=" } },
       { request: { method: "GET", url: "/sessions/unread?cwd=%2Frepo" } },
       { request: { method: "GET", url: "/sessiond/health" } },
@@ -379,6 +397,24 @@ describe("receiving gateway session-list cancellation", () => {
       pending.calls[0]?.resolve(okDaemonResponse("{\"ok\":true}"));
       await expect(run).resolves.toBe(reply.reply);
     }
+  });
+
+  it("forwards the daemon locator call with its browser-owned cancellation signal", async () => {
+    const pending = pendingSessionDaemon();
+    const reply = makeObservedReply();
+    const run = proxySessionDaemonRequest(pending.daemon, "/api/machines/local", {
+      method: "GET",
+      url: "/api/machines/local/sessions/session%20full/locator?cwd=%2Frepo",
+    }, reply.reply);
+
+    expect(pending.calls[0]?.method).toBe("GET");
+    expect(pending.calls[0]?.path).toBe("/sessions/session%20full/locator?cwd=%2Frepo");
+    expect(pending.calls[0]?.signal).toBeInstanceOf(AbortSignal);
+    pending.calls[0]?.resolve(okDaemonResponse(JSON.stringify({ contractVersion: 1, sessionId: "session full", cwd: "/repo" })));
+
+    await expect(run).resolves.toBe(reply.reply);
+    expect(reply.writes).toHaveLength(1);
+    expect(reply.writes[0]?.body).toEqual({ contractVersion: 1, sessionId: "session full", cwd: "/repo" });
   });
 
   it("does not turn a cancelled list transport into a daemon error response", async () => {

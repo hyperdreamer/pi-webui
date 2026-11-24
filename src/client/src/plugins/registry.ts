@@ -43,7 +43,11 @@ export class PluginRegistry {
       pluginId: id,
       html,
       svg,
-      capabilities: { activityRailItems: true, sessionExtensionEntries: true },
+      capabilities: {
+        activityRailItems: true,
+        sessionExtensionEntries: true,
+        sessionLinks: true,
+      },
     });
     const contributions = result.contributions;
     for (const action of contributions.actions ?? []) this.actions.push(this.qualifyAction(id, action, registration.machineId, registration.sourcePluginId));

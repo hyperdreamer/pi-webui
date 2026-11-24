@@ -1,0 +1,9 @@
+{
+  "name": "@pi-webui/session-graph-plugin",
+  "private": true,
+  "piWebUi": {
+    "plugins": [
+      { "id": "session-graph", "module": "pi-webui-plugin.js" }
+    ]
+  }
+}

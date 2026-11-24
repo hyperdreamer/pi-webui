@@ -244,6 +244,12 @@ Learned Skills is bundled with PI WEBUI and enabled by default. To disable it, u
 }
 ```
 
+### Session Graph
+
+**Plugin id:** `session-graph`
+**Activity id:** `session.graph`
+**What it does:** adds a **Progress graph** Activity Rail activity that discovers linked text artifacts in the selected session, chooses the newest readable graph-shaped document, and displays its text with size, digest, source, and verification evidence. It uses the generic session-link and artifact capabilities and has no PM dependency. It is hidden when no session is selected or the host does not advertise `sessionLinks`.
+
 ### Updates
 
 **Plugin id:** `updates`
@@ -1140,6 +1146,67 @@ Each entry provides:
 The list is bounded: only the most recent entries per session are forwarded. Treat it as a recent window over the extension's state, not as complete history, and read the extension's own latest entry to derive current state.
 
 Entries update as the extension writes them, so a panel or label re-renders without a page reload. The host also re-reads them when the session daemon confirms the event subscription is live and on each session refresh, because a read taken before the subscription can miss what was written in between. A failed read leaves the previous state in place rather than clearing it. Callback-based contributions such as workspace labels still return synchronously; build labels from this state through the same plugin-owned cache pattern used for other async reads.
+
+### Reading links from the selected session
+
+`PluginRuntimeContext.sessionLinks` is an optional, stable service for the currently selected session. Check `capabilities?.sessionLinks === true` during activation and check `context.sessionLinks` before use. The host creates one service for the application and passes the same object to every Activity Rail context. Call `subscribe()` when a custom element connects and call the returned unsubscribe function when it disconnects. The service publishes immutable snapshots with the statuses `idle`, `loading`, `ready`, `error`, and `incomplete`.
+
+A snapshot carries `machineId`, `sessionId`, canonical `sessionCwd`, `messageCount`, `branchEpoch`, a monotonic `revision`, oldest-first `links`, `truncated`, and an optional `incompleteReason` of `scan-budget`, `journal-overflow`, `probe-budget`, or `read-budget`. A link is identified by its canonical target identity. Its `firstOrdinal` and `lastOrdinal` are `{ message, part, match }` tuples. Repeated citations are one link with an `occurrences` count. A `pending` link came from the live stream and is not ranked while the snapshot is loading.
+
+Call `refresh()` to rescan the selected session. The host scans the complete current branch with bounded text, row, time, and live-journal budgets. `incomplete` is a usable partial result with an explicit reason. A plugin must not describe an incomplete result as the latest complete state.
+
+Assistant citations may carry `verification` evidence. The evidence includes a digest token from the target filename, an optional adjacent `Fingerprint: sha256:<hex>` line, and the occurrence ordinal that supplied it. Evidence is selected by evidence ordinal during merges. Evidence-free citations do not erase it.
+
+The discovery projection preserves the shared visible fields from restored and live messages. For example, the raw `toolResult` content and the raw `bashExecution` fields, including `fullOutputPath`, remain available to the projection:
+
+```json
+{
+  "role": "toolResult",
+  "toolCallId": "read-1",
+  "toolName": "read",
+  "content": "See [graph](/tmp/graph.txt)",
+  "details": { "diff": "-old\\n+new" }
+}
+```
+
+```json
+{
+  "role": "bashExecution",
+  "command": "npm test",
+  "excludeFromContext": true,
+  "output": "ok",
+  "exitCode": 0,
+  "cancelled": false,
+  "truncated": true,
+  "fullOutputPath": "/tmp/full-output.log"
+}
+```
+
+A PM full-render link may be followed by its adjacent citation fingerprint. The `<F>` and `<D>` markers below stand for the 64-character fingerprint and digest tokens in the target filename:
+
+```text
+[Progress graph](</abs/state/reports/progress-12-main-<F>-<D>.txt>)
+Fingerprint: sha256:<F>
+Render: #12 | boundary: ready | mode: full
+[graph](/abs/state/reports/progress-12-main-<F>-<D>.txt)
+Fingerprint: sha256:<F>
+```
+
+The verification label requires the SHA-256 of the exact read bytes to match the recorded digest. When a fingerprint is recorded, it must match the filename's second 64-hex token, counted from the left for every filename shape. The two-token PM example above remains a linked artifact when `<F>` differs from `<D>`. A filename with distinct fingerprint and digest values can verify with a third token, placing the fingerprint second and the digest last.
+
+Non-PM graph links, extensionless graph files, local-host file URLs, encoded paths with spaces, denied external paths, and their `%2520` round-trip are handled as link targets. Examples include `[graph](/tmp/graph.txt)`, `[graph](file:///tmp/extensionless-graph)`, `file://localhost/tmp/a b.txt`, `file:///tmp/a%2520b.txt`, and `file:///srv/denied/graph.txt`.
+
+The scanner decodes percent escapes once. `file:///tmp/a%2520b.txt` produces target `file:///tmp/a%20b.txt` and reads the literal `%20` filename. Literal pathname delimiters use target escapes so the target alone carries the complete read identity. For example, `file:///tmp/a%23b.txt` produces target `file:///tmp/a\#b.txt` and reads `/tmp/a#b.txt`. A literal question mark in a file URL uses `\?`. Unescaped `#section` remains a display fragment. Plugins pass the discovered link directly to `probe()` and `read()` and use `link.target` for copying.
+
+### Reading linked artifacts
+
+Use `probe(link, { maxBytes })` for classification. `maxBytes` is an integer from 1 through 2 MiB and defaults to 8,192; an out-of-range value returns `malformed`. It returns a decoded prefix, exact bytes read, and `truncated`. Use `read(link)` for a complete artifact. A successful read is never truncated and includes exact-byte `size`, SHA-256, `fetchedAt`, and `modifiedAt` for local files.
+
+Local file links are resolved through the selected session's owning machine and its existing workspace or external-path policy. Absolute paths require a configured root in `pathAccess.allowedPaths` under **Settings → General → External path access**. Relative paths resolve against the session cwd. Local reads are available through local and remote machine federation and have a 2 MiB complete-read limit. Extensionless UTF-8 files are accepted. Binary and invalid UTF-8 content is rejected.
+
+HTTP(S) links are fetched by the browser with omitted credentials, redirect scheme checks, CORS enforcement, 10-second total and 5-second header deadlines, bounded UTF-8 reads, and accepted `text/*`, JSON, and NDJSON media types. Ordinary reads use the browser cache. Refresh and `bypassCache` use `no-store`. The service never proxies an HTTP(S) read through the server.
+
+Use application-relative paths returned by PI WEBUI helpers so plugins also work under nested deployments. The host resolves each path once. A file artifact response preserves nested `{ error: { code, message } }` details and maps an unavailable or unparsable response to `unavailable`.
 
 ## Private and experimental PI WEBUI APIs
 

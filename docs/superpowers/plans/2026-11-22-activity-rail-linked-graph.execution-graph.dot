@@ -1,0 +1,17 @@
+digraph pm_execution {
+  rankdir=LR;
+  node [shape=box];
+  T-001 [label="T-001\nPlugin capability and shared session-link recognition\nadvanced"];
+  T-002 [label="T-002\nDaemon link index and session locator\nadvanced"];
+  T-003 [label="T-003\nAuthorized linked-artifact route\nadvanced"];
+  T-004 [label="T-004\nApplication-relative artifact paths and parser\nadvanced"];
+  T-005 [label="T-005\nSession link controller and host wiring\ncapable"];
+  T-006 [label="T-006\nBundled session-graph Activity Rail activity\nadvanced"];
+  T-007 [label="T-007\nPlugin and user documentation\nstandard"];
+  T-001 -> T-002;
+  T-002 -> T-003;
+  T-003 -> T-004;
+  T-004 -> T-005;
+  T-005 -> T-006;
+  T-006 -> T-007;
+}

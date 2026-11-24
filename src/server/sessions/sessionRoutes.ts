@@ -23,9 +23,11 @@ import {
   type SessionTreeSummaryChoice,
   type SessionUnreadAcknowledgeRequest,
 } from "../../shared/apiTypes.js";
+import { createReplyDisconnectScope } from "../http/replyDisconnect.js";
 import { projectBrowserMessageResponse } from "../browserMessageProjection.js";
 import { normalizeRequestCwd } from "../workingDirectory.js";
 import type { SessionEventHub } from "../realtime/sessionEventHub.js";
+import { SessionIdentityMismatchError } from "./sessionService.js";
 import type { SessionRouteLookup, SessionRouteService } from "./sessionService.js";
 import { RememberCurrentModelPolicyConflictError } from "./rememberCurrentModelPolicy.js";
 import { normalizeSessionCleanupRequest } from "./sessionCleanup.js";
@@ -221,6 +223,40 @@ export function registerSessionRoutes(app: FastifyInstance, sessions: SessionRou
       return projectBrowserMessageResponse(messages);
     } catch (error) {
       return reply.code(404).send({ error: errorMessage(error) });
+    }
+  });
+
+  app.get<{ Params: { sessionId: string }; Querystring: SessionQuery }>(`${prefix}/sessions/:sessionId/links`, async (request, reply) => {
+    let lookup: SessionLookup;
+    try {
+      lookup = sessionLinkLookup(request.params.sessionId, request.query);
+    } catch (error) {
+      return reply.code(400).send({ error: { code: "malformed", message: errorMessage(error) } });
+    }
+    const disconnect = createReplyDisconnectScope(reply);
+    try {
+      const response = await sessions.sessionLinks(lookup, disconnect.signal);
+      if (disconnect.signal.aborted || reply.raw.destroyed) return await reply;
+      return response;
+    } catch (error) {
+      if (disconnect.signal.aborted || reply.raw.destroyed) return await reply;
+      return await reply.code(sessionLinkErrorStatus(error)).send({ error: sessionLinkErrorBody(error) });
+    } finally {
+      disconnect.dispose();
+    }
+  });
+
+  app.get<{ Params: { sessionId: string }; Querystring: SessionQuery }>(`${prefix}/sessions/:sessionId/locator`, async (request, reply) => {
+    let lookup: SessionLookup;
+    try {
+      lookup = sessionLinkLookup(request.params.sessionId, request.query);
+    } catch (error) {
+      return reply.code(400).send({ error: { code: "malformed", message: errorMessage(error) } });
+    }
+    try {
+      return await sessions.sessionLocator(lookup);
+    } catch (error) {
+      return reply.code(sessionLinkErrorStatus(error)).send({ error: sessionLinkErrorBody(error) });
     }
   });
 
@@ -848,6 +884,29 @@ function rememberModelPolicyLookup(
     throw new Error("cwd query parameter must be a string");
   }
   return sessionLookupFromCwd(id, cwd);
+}
+
+function sessionLinkLookup(id: string, query: unknown): SessionLookup {
+  if (!isRecord(query) || Object.keys(query).length !== 1 || typeof query["cwd"] !== "string" || query["cwd"] === "") {
+    throw new Error("Exactly one non-empty cwd query parameter is required.");
+  }
+  return { id, cwd: normalizeRequestCwd(query["cwd"]) };
+}
+
+function sessionLinkErrorStatus(error: unknown): 404 | 409 | 500 {
+  if (error instanceof SessionIdentityMismatchError || (typeof error === "object" && error !== null && "code" in error && error.code === "session-mismatch")) return 409;
+  if (isSessionNotFoundError(error)) return 404;
+  return 500;
+}
+
+function sessionLinkErrorBody(error: unknown): { code: string; message: string } {
+  if (error instanceof SessionIdentityMismatchError || (typeof error === "object" && error !== null && "code" in error && error.code === "session-mismatch")) {
+    return { code: "session-mismatch", message: "The requested session identity did not match." };
+  }
+  if (isSessionNotFoundError(error)) {
+    return { code: "not-found", message: "The session was not found." };
+  }
+  return { code: "unavailable", message: "The session or file service is unavailable." };
 }
 
 function sessionLookupFromQuery(id: string, query: SessionQuery): SessionLookup {

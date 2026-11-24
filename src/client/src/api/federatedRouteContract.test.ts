@@ -96,6 +96,13 @@ describe("federated route contract", () => {
     ]);
   });
 
+  it("allowlists daemon session link and locator reads", () => {
+    expect(FEDERATED_HTTP_ROUTES).toEqual(expect.arrayContaining([
+      { method: "GET", path: "/sessions/:sessionId/links" },
+      { method: "GET", path: "/sessions/:sessionId/locator" },
+    ]));
+  });
+
   it("allowlists read-only full-history exports for remote machines", () => {
     expect(FEDERATED_HTTP_ROUTES.find((route) => route.path === "/sessions/:sessionId/export")).toEqual({
       method: "GET",
@@ -247,7 +254,7 @@ describe("federated route contract", () => {
     vi.stubGlobal("document", { baseURI: "https://pi.example.test/nested/pi-webui/" });
 
     expect(MACHINE_SCOPED_CLIENT_APIS.sessionsApi).toBe(sessionsApi);
-    expect(Object.keys(FEDERATED_ROUTE_SCENARIOS.sessionsApi)).toHaveLength(60);
+    expect(Object.keys(FEDERATED_ROUTE_SCENARIOS.sessionsApi)).toHaveLength(64);
 
     await runFederatedRouteScenarios({
       apis: { sessionsApi: MACHINE_SCOPED_CLIENT_APIS.sessionsApi },
@@ -494,7 +501,7 @@ describe("federated route contract", () => {
     // own shape. The row total itself is counted from the registry, so this pins execution rather
     // than restating a literal.
     const registryRowCount = scenarioRegistryRowCount(FEDERATED_ROUTE_SCENARIOS);
-    expect(registryRowCount).toBe(129);
+    expect(registryRowCount).toBe(133);
     expect(vi.mocked(fetch).mock.calls).toHaveLength(registryRowCount);
 
     const observedRoutes = uniqueHttpRoutes(

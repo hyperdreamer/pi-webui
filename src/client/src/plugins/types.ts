@@ -13,6 +13,8 @@ export type SvgTemplateTag = (strings: TemplateStringsArray, ...values: unknown[
 export interface PluginHostCapabilities {
   activityRailItems?: true;
   sessionExtensionEntries?: true;
+  /** Present and true when the host provides `PluginRuntimeContext.sessionLinks`. */
+  sessionLinks?: true;
 }
 
 export interface PluginContributionIdentity {
@@ -140,6 +142,116 @@ export interface PluginRuntimeContext {
   reloadSession: () => void | Promise<void>;
   deleteCachedNewSession: () => void | Promise<void>;
   stopActiveWork: () => void | Promise<void>;
+  sessionLinks?: PluginSessionLinks;
+}
+
+// eslint-disable-next-line @typescript-eslint/consistent-type-definitions
+export type SessionLinkOrdinal = {
+  readonly message: number;
+  readonly part: number;
+  readonly match: number;
+};
+
+export interface PluginSessionLinkSnapshot {
+  status: "idle" | "loading" | "ready" | "error" | "incomplete";
+  machineId: string;
+  sessionId: string;
+  sessionCwd: string;
+  messageCount: number;
+  branchEpoch: number;
+  revision: number;
+  links: readonly PluginSessionLink[];
+  truncated: boolean;
+  incompleteReason?: "scan-budget" | "journal-overflow" | "probe-budget" | "read-budget";
+  error?: string;
+}
+
+export interface PluginSessionLink {
+  id: string;
+  target: string;
+  label?: string;
+  kind: "file" | "url";
+  occurrences: number;
+  firstOrdinal: SessionLinkOrdinal;
+  lastOrdinal: SessionLinkOrdinal;
+  sessionId: string;
+  branchEpoch: number;
+  pending?: true;
+  liveSeq?: number;
+  source: { kind: "assistant" | "tool" | "bash" | "custom" | "system"; toolName?: string };
+  verification?: {
+    digest: string;
+    fingerprint?: string;
+    ordinal: SessionLinkOrdinal;
+  };
+}
+
+export interface PluginSessionProbeResult {
+  ok: boolean;
+  link: PluginSessionLink;
+  text: string;
+  bytes: number;
+  truncated: boolean;
+  mediaType?: string;
+  error?: {
+    code: PluginSessionArtifactErrorCode;
+    message: string;
+    status?: number;
+  };
+}
+
+export type PluginSessionArtifactErrorCode =
+  | "denied"
+  | "not-found"
+  | "unsupported"
+  | "too-large"
+  | "malformed"
+  | "network"
+  | "cors"
+  | "status"
+  | "stale"
+  | "session-mismatch"
+  | "unavailable";
+
+export type PluginSessionArtifactResult =
+  | {
+      ok: true;
+      link: PluginSessionLink;
+      text: string;
+      size: number;
+      sha256: string;
+      modifiedAt?: string;
+      mediaType?: string;
+      fetchedAt: string;
+    }
+  | {
+      ok: false;
+      link: PluginSessionLink;
+      error: {
+        code: PluginSessionArtifactErrorCode;
+        message: string;
+        status?: number;
+      };
+    };
+
+export interface PluginSessionLinks {
+  /** Returns the same frozen object identity until a new revision is published. */
+  snapshot(): PluginSessionLinkSnapshot;
+  /** Runs listeners after the new snapshot is stored. */
+  subscribe(listener: () => void): () => void;
+  /** Resolves only after the authoritative daemon response has been merged. */
+  refresh(): Promise<void>;
+  /** May return a truncated successful prefix. */
+  probe(
+    link: PluginSessionLink,
+    options?: { maxBytes?: number; signal?: AbortSignal },
+  ): Promise<PluginSessionProbeResult>;
+  /** A link with a different session identity or branch epoch returns stale without reading its target. */
+  /** Never returns a successful truncated artifact. */
+  read(
+    link: PluginSessionLink,
+    options?: { bypassCache?: boolean; signal?: AbortSignal },
+  ): Promise<PluginSessionArtifactResult>;
 }
 
 export interface PluginAction {
