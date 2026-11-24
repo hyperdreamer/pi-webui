@@ -3,5 +3,8 @@
   "compilerOptions": {
     "noEmit": true
   },
-  "include": ["pi-webui-plugins/**/*.ts"]
+  "include": [
+    "pi-webui-plugins/**/*.ts",
+    "src/client/src/vite-env.d.ts"
+  ]
 }
