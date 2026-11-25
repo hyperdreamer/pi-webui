@@ -105,6 +105,18 @@ describe("FormattedText live LaTeX rendering", () => {
     expect(settled.textContent).not.toBe("first $x^2$");
   });
 
+  it("keeps inline formulas in prose flow on the text baseline", async () => {
+    const element = await mountFormattedText("The domain is $F: U \\to \\mathbb{R}^2$ along the curve.", false);
+    expect(formattedContainer(element).querySelector(".math-inline")).not.toBeNull();
+
+    const inlineRule = cssDeclarationBlock(FormattedText.styles.toString(), ".math-inline");
+    expect(inlineRule).toBeDefined();
+    if (inlineRule === undefined) return;
+    expect(inlineRule).toMatch(/display:\s*inline\s*;/u);
+    expect(inlineRule).toMatch(/vertical-align:\s*baseline\s*;/u);
+    expect(inlineRule).not.toMatch(/overflow-x\s*:\s*auto/u);
+  });
+
   it("contains settled display math horizontally without vertical clipping", async () => {
     const element = await mountFormattedText("\\[\\n\\int_0^1 x^2\\,dx\\n\\]", false);
     const firstDisplay = formattedContainer(element).querySelector<HTMLElement>(".math-display");
