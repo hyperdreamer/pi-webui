@@ -165,7 +165,7 @@ export class FormattedText extends LitElement {
     formattedTextStyles,
     css`
       .formatted.plain { white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
-      .math-inline { display: inline-block; max-width: 100%; overflow-x: auto; vertical-align: -0.25em; }
+      .math-inline { display: inline; vertical-align: baseline; }
       .math-display { display: block; max-width: 100%; overflow-x: auto; margin: 10px 0; }
       .math-display > mjx-container { margin: 0; }
     `,
