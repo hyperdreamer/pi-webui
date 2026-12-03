@@ -18,6 +18,7 @@ export type {
   PiWebUiStatusSeverity,
   PiWebUiVersionResponse,
   SessionExtensionEntry,
+  SessionSkillResource,
   TerminalCommandRun,
   TerminalCommandRunFilter,
   TerminalCommandRunHandle,
@@ -91,6 +92,7 @@ export interface PluginRuntimeState {
    * `data`.
    */
   sessionExtensionEntries?: readonly SessionExtensionEntry[];
+  projectManagerSkillInstalled?: boolean;
   workspaceTool?: string;
   mainView?: string;
   piWebUiStatus?: PiWebUiStatusResponse;
@@ -172,6 +174,12 @@ export interface PluginSessionLink {
   };
 }
 
+export interface PluginSessionProbeOptions {
+  readonly maxBytes?: number;
+  readonly bypassCache?: boolean;
+  readonly signal?: AbortSignal;
+}
+
 export interface PluginSessionProbeResult {
   ok: boolean;
   link: PluginSessionLink;
@@ -220,6 +228,25 @@ export type PluginSessionArtifactResult =
       };
     };
 
+export interface PluginSessionGraphResolution {
+  status: "empty" | "ready" | "error" | "incomplete";
+  link?: PluginSessionLink;
+  text?: string;
+  artifact?: PluginSessionArtifactResult & { ok: true };
+  verified?: boolean;
+  title?: "latest graph" | "latest readable graph";
+  newerUnreadable?: { target: string; code: PluginSessionArtifactErrorCode };
+  error?: { code: PluginSessionArtifactErrorCode; message: string; status?: number };
+  incompleteReason?: "probe-budget" | "read-budget";
+}
+
+export interface PluginSessionGraphAvailability {
+  status: "idle" | "loading" | "empty" | "ready" | "error" | "incomplete";
+  resolution?: PluginSessionGraphResolution;
+  snapshotRevision?: number;
+  sourceSnapshot?: { status: "ready" | "incomplete"; incompleteReason?: "scan-budget" | "journal-overflow" };
+}
+
 export interface PluginSessionLinks {
   /** Returns the same frozen object identity until a new revision is published. */
   snapshot(): PluginSessionLinkSnapshot;
@@ -230,13 +257,13 @@ export interface PluginSessionLinks {
   /** May return a truncated successful prefix. */
   probe(
     link: PluginSessionLink,
-    options?: { maxBytes?: number; signal?: AbortSignal },
+    options?: PluginSessionProbeOptions,
   ): Promise<PluginSessionProbeResult>;
   /** A link with a different session identity or branch epoch returns stale without reading its target. */
   /** Never returns a successful truncated artifact. */
   read(
     link: PluginSessionLink,
-    options?: { bypassCache?: boolean; signal?: AbortSignal },
+    options?: PluginSessionProbeOptions,
   ): Promise<PluginSessionArtifactResult>;
 }
 
@@ -327,6 +354,7 @@ export interface WorkspacePanelContribution {
 export interface ActivityRailHost {
   requestRender(): void;
   close(): void;
+  refreshSessionGraph?: () => Promise<void>;
 }
 
 export interface ActivityRailWorkspaceScope {
@@ -338,6 +366,7 @@ export interface ActivityRailWorkspaceScope {
 export interface ActivityRailContext extends PluginRuntimeContext {
   machine: PluginMachine;
   workspaceScope?: ActivityRailWorkspaceScope;
+  sessionGraphResolution?: PluginSessionGraphAvailability;
   host: ActivityRailHost;
 }
 
@@ -346,6 +375,7 @@ export interface ActivityRailContribution {
   title: string;
   icon: TemplateResult;
   order?: number;
+  badgeLabel?: string;
   visible?: (context: ActivityRailContext) => boolean;
   badge?: (context: ActivityRailContext) => string | number | TemplateResult | undefined;
   render: (context: ActivityRailContext) => TemplateResult;

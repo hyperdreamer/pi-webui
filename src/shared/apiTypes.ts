@@ -678,6 +678,20 @@ export interface SkillsResponse {
   skills: SkillInfo[];
 }
 
+export interface SessionSkillResource {
+  readonly name: string;
+  readonly filePath: string;
+  readonly sourceInfo: { readonly source?: string; readonly scope?: string };
+}
+
+export interface SessionSkillResourcesResponse {
+  readonly sessionId: string;
+  readonly runtimeGeneration: number;
+  readonly runtimeStatus: "absent" | "discovering" | "ready";
+  readonly ready: boolean;
+  skills: SessionSkillResource[];
+}
+
 export interface SkillMutationResponse {
   success: true;
 }
@@ -724,6 +738,50 @@ export interface SkillUpdateResponse {
   skill?: SkillInfo;
   output?: string;
 }
+
+export type SkillCatalogMutationOperation =
+  | "skill-install"
+  | "skill-update"
+  | "skill-toggle"
+  | "pi-package-install"
+  | "pi-package-remove"
+  | "pi-package-update"
+  | "pi-package-enable"
+  | "pi-package-disable";
+
+export interface SkillCatalogPackageIdentity {
+  kind: "skill" | "pi-package";
+  id: string;
+  scope?: "global" | "project" | "user";
+}
+
+export type SkillCatalogMutationState = "FLUSHED" | "UNKNOWN_COMMITTED";
+
+export interface SkillCatalogMutationIdentity {
+  mutationId: string;
+  profileIdentity: ActiveAgentProfileDescriptor;
+  packageIdentity: SkillCatalogPackageIdentity;
+  operation: SkillCatalogMutationOperation;
+  cwd: string;
+  configurationScope: "global" | "project";
+}
+
+export interface SkillCatalogMutationEvidence {
+  kind: "profile-configuration";
+  evidenceRevision: number;
+  invocationStartedAt: string;
+  observedAt: string;
+  configurationDigest: string;
+}
+
+export interface SkillCatalogMutationRequest extends SkillCatalogMutationIdentity {
+  state: SkillCatalogMutationState;
+  evidence: SkillCatalogMutationEvidence;
+}
+
+export type SkillCatalogMutationResponse =
+  | { acknowledged: true; mutationId: string; catalogGeneration: number }
+  | { acknowledged: false; mutationId: string; pending: true; retryable: true; code: "SKILLS_CATALOG_MUTATION_PENDING" };
 
 export type PiWebUiAgentDirEnvSource = "pi-webui" | "pi-compatibility";
 
@@ -1430,6 +1488,7 @@ export interface SlashCommand {
   name: string;
   description?: string;
   source: "extension" | "prompt" | "skill" | "builtin";
+  skillResource?: SessionSkillResource;
 }
 
 export interface FileSuggestion {
