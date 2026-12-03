@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { SessionRef } from "../../../shared/apiTypes";
 import * as urls from "./urls";
-import { sessionArtifactPath, sessionLinksPath, sessionLocatorPath } from "./urls";
+import { sessionArtifactPath, sessionLinksPath, sessionLocatorPath, sessionSkillResourcesPath } from "./urls";
 
 type SessionHistoryPath = (session: SessionRef, machineId?: string) => string;
 
@@ -19,6 +19,12 @@ describe("session link and artifact paths", () => {
     );
     expect(sessionArtifactPath("remote /?", "session /?", "/tmp/space file.txt", { cwd: "/repo with spaces", mode: "probe", maxBytes: 8192 })).toBe(
       "api/machines/remote%20%2F%3F/session-artifacts/session%20%2F%3F?cwd=%2Frepo+with+spaces&path=%2Ftmp%2Fspace+file.txt&mode=probe&maxBytes=8192",
+    );
+  });
+
+  it("builds an application-relative skill-resource path with encoded machine, session, and cwd values", () => {
+    expect(sessionSkillResourcesPath("machine/a", "session ?", "/repo with spaces")).toBe(
+      "api/machines/machine%2Fa/sessions/session%20%3F/skill-resources?cwd=%2Frepo+with+spaces",
     );
   });
 

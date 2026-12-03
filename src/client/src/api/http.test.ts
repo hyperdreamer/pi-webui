@@ -30,6 +30,27 @@ describe("request errors", () => {
       .rejects.toMatchObject({ message: "Recent project is registered", status: 409 });
   });
 
+  it("preserves structured package mutation unknown-outcome fields", async () => {
+    vi.stubGlobal("fetch", vi.fn<FetchLike>(() => Promise.resolve(new Response(
+      JSON.stringify({
+        error: "Package mutation outcome is unknown",
+        code: "PI_PACKAGE_MUTATION_UNKNOWN",
+        mutationId: "mutation-1",
+        retryable: true,
+      }),
+      { status: 503, statusText: "Service Unavailable", headers: { "content-type": "application/json" } },
+    ))));
+
+    await expect(request("api/pi-packages/install", (value) => value))
+      .rejects.toMatchObject({
+        message: "Package mutation outcome is unknown",
+        status: 503,
+        code: "PI_PACKAGE_MUTATION_UNKNOWN",
+        mutationId: "mutation-1",
+        retryable: true,
+      });
+  });
+
   it("preserves the status-text fallback and exposes the response status", async () => {
     vi.stubGlobal("fetch", vi.fn<FetchLike>(() => Promise.resolve(new Response(
       "not-json",

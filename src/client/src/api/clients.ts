@@ -1,6 +1,6 @@
 import type { DeleteWorkspaceFileResponse, FileSuggestion, HostSpeechSpeakRequest, HostSpeechStatus, HostSpeechStopResponse, HostSpeechTerminalResult, Machine, MachineCreateRequest, MachineUpdateRequest, ModelConnectionTestRequest, ModelDiscoveryRequest, ModelsConfigDocument, ModelsConfigSaveResponse, MoveWorkspaceFileOptions, PiPackageInstallRequest, PiPackageRemoveRequest, PiPackageScope, PiPackageUpdateRequest, PiWebUiConfigValues, PromptAttachment, ProjectUsageCountRequest, ProjectUsageCountResponse, ProjectUsageRequest, ProjectUsageResponse, RecentProjectEntry, RunTerminalCommandInput, SessionBulkMutationRef, SessionCleanupRequest, SessionNotificationDismissThrough, SessionRef, SessionTreeNavigateRequest, SessionUnreadAcknowledgeRequest, TerminalCommandRun, TerminalCommandRunFilter, WriteWorkspaceFileOptions } from "../../../shared/apiTypes";
 import type { PiPackagePluginMutationRequest, PiPackagePluginsResponse } from "../../../shared/apiTypes";
-import type { SessionLinksResponse, SessionLocatorResponse } from "../../../shared/apiTypes";
+import type { SessionLinksResponse, SessionLocatorResponse, SessionSkillResourcesResponse } from "../../../shared/apiTypes";
 import type { SessionDefaultsUpdate } from "../../../shared/apiTypes";
 import type { PluginSessionArtifactResult, PluginSessionLink, PluginSessionProbeResult } from "../plugins/types";
 import type { SessionReorderRequest } from "../../../shared/apiTypes";
@@ -89,6 +89,7 @@ import {
   parseSessionModelPolicyResponse,
   parseSessionReorderResponse,
   parseSessionNotificationInboxSnapshot,
+  parseSessionSkillResourcesResponse,
   parseSessionStatus,
   parseSessionExtensionEntries,
   parseSessionSystemPrompt,
@@ -109,7 +110,7 @@ import {
   parseSystemMetricsResponse,
 } from "./parsers";
 import { canonicalSessionLinkTarget } from "../../../shared/sessionLinks";
-import { machineGitDiffPath, messagePath, sessionArtifactPath, sessionLinksPath, sessionLocatorPath } from "./urls";
+import { machineGitDiffPath, messagePath, sessionArtifactPath, sessionLinksPath, sessionLocatorPath, sessionSkillResourcesPath } from "./urls";
 
 const machinePrefix = (machineId = "local") => `api/machines/${encodeURIComponent(machineId)}`;
 
@@ -358,7 +359,7 @@ function skillsListPath(cwd: string, machineId = "local"): string {
 }
 
 export const skillsConfigApi = {
-  list: (cwd: string, machineId = "local"): Promise<SkillsResponse> => request(skillsListPath(cwd, machineId), parseSkillsResponse),
+  list: (cwd: string, machineId = "local", signal?: AbortSignal): Promise<SkillsResponse> => request(skillsListPath(cwd, machineId), parseSkillsResponse, abortable(signal)),
   toggle: (input: SkillToggleRequest, machineId = "local"): Promise<SkillMutationResponse> => request(skillsConfigPath(machineId), parseSkillMutationResponse, { method: "PATCH", body: JSON.stringify(input) }),
   search: (input: SkillSearchRequest, machineId = "local"): Promise<SkillSearchResponse> => request(`${skillsConfigPath(machineId)}/search`, parseSkillSearchResponse, { method: "POST", body: JSON.stringify(input) }),
   install: (input: SkillInstallRequest, machineId = "local"): Promise<SkillMutationResponse> => request(`${skillsConfigPath(machineId)}/install`, parseSkillMutationResponse, { method: "POST", body: JSON.stringify(input) }),
@@ -507,6 +508,7 @@ async function probeSessionArtifact(
 }
 
 export const sessionsApi = {
+  skillResources: (sessionId: string, cwd: string, machineId = "local", signal?: AbortSignal): Promise<SessionSkillResourcesResponse> => request(sessionSkillResourcesPath(machineId, sessionId, cwd), parseSessionSkillResourcesResponse, abortable(signal)),
   links: (session: SessionRef, machineId = "local", signal?: AbortSignal): Promise<SessionLinksResponse> => request(sessionLinksPath(machineId, session.id, session.cwd), parseSessionLinksResponse, abortable(signal)),
   locator: (session: SessionRef, machineId = "local", signal?: AbortSignal): Promise<SessionLocatorResponse> => request(sessionLocatorPath(machineId, session.id, session.cwd), parseSessionLocatorResponse, abortable(signal)),
   artifactProbe: (link: PluginSessionLink, machineId: string, cwd: string, maxBytes: number, signal?: AbortSignal): Promise<PluginSessionProbeResult> => probeSessionArtifact(link, machineId, cwd, maxBytes, signal),

@@ -85,6 +85,11 @@ const artifactLink: PluginSessionLink = {
 
 /** Session, notification, model-selection, and auth calls; every row must stay allowlisted on the federated proxy. */
 const sessionsScenarios = {
+  skillResources: [{
+    kind: "machine",
+    route: { method: "GET", path: "/sessions/:sessionId/skill-resources" },
+    args: (m: string) => [session.id, session.cwd, m],
+  }],
   links: [{
     kind: "machine",
     route: { method: "GET", path: "/sessions/:sessionId/links" },
