@@ -1411,8 +1411,8 @@ export function parseSkillResource(value: unknown): SessionSkillResource {
     name: requireNonEmptyString(record, "name"),
     filePath: requireNonEmptyString(record, "filePath"),
     sourceInfo: {
-      ...optionalField("source", optionalString(sourceInfo, "source")),
-      ...optionalField("scope", optionalString(sourceInfo, "scope")),
+      ...optionalField("source", sourceInfo["source"] === undefined ? undefined : requireNonEmptyString(sourceInfo, "source")),
+      ...optionalField("scope", sourceInfo["scope"] === undefined ? undefined : requireNonEmptyString(sourceInfo, "scope")),
     },
   };
 }

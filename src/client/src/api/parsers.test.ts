@@ -79,8 +79,32 @@ describe("skill-resource parsers", () => {
       { name: "skill", filePath: "/skill/SKILL.md", sourceInfo: null },
       { name: "skill", filePath: "/skill/SKILL.md", sourceInfo: { source: 4 } },
       { name: "skill", filePath: "/skill/SKILL.md", sourceInfo: { scope: false } },
+      { name: "skill", filePath: "/skill/SKILL.md", sourceInfo: { source: "" } },
+      { name: "skill", filePath: "/skill/SKILL.md", sourceInfo: { scope: "" } },
+      { name: "skill", filePath: "/skill/SKILL.md", sourceInfo: { source: "", scope: "" } },
     ]) {
       expect(() => parseSkillResource(malformed)).toThrow();
+    }
+  });
+
+  it("rejects empty optional provenance strings through resource response and slash-command parsing", () => {
+    const resource = {
+      name: "project-manager",
+      filePath: "/repo/.pi/skills/project-manager/SKILL.md",
+      sourceInfo: {},
+    };
+    const response = {
+      sessionId: "s1",
+      runtimeGeneration: 1,
+      runtimeStatus: "ready",
+      ready: true,
+      skills: [],
+    };
+
+    for (const sourceInfo of [{ source: "" }, { scope: "" }, { source: "", scope: "" }]) {
+      const malformedResource = { ...resource, sourceInfo };
+      expect(() => parseSessionSkillResourcesResponse({ ...response, skills: [malformedResource] })).toThrow();
+      expect(() => parseSlashCommand({ name: "project-manager:plan", source: "skill", skillResource: malformedResource })).toThrow();
     }
   });
 
