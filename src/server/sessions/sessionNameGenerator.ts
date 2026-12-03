@@ -115,7 +115,7 @@ export function fallbackSessionName(
 export function normalizeSessionName(value: string): string | undefined {
   const title = (value.split("\n", 1)[0] ?? "")
     .replace(/^\s*(title|session title)\s*:\s*/i, "")
-    .replace(/^\s*["'`]+|["'`.,;:!?。，、；：！？…]+\s*$/g, "")
+    .replace(/^\s*["'`]+|["'`.。，、；：！？…]+\s*$/g, "")
     .replace(/\s+/g, " ")
     .trim();
   return title === "" ? undefined : title;
@@ -166,13 +166,12 @@ function resolveMaxLength(value: number | undefined): number {
 }
 
 /**
- * The leading clause of unspaced text, so a fallback name ends at the first
- * natural break instead of at the display cap. CJK punctuation always ends a
- * clause; ASCII punctuation only does at a word boundary, so an unspaced
- * identifier such as `api.example.com` survives intact.
+ * The leading clause of unspaced text, cut at a CJK clause mark so a fallback
+ * name ends at a natural break instead of at the display cap. Scripts without
+ * such marks keep the whole token and are shortened by the display cap.
  */
 function firstClause(value: string): string {
-  const match = /[。，、；：！？…]|[!?;:,](?=\s|$)/u.exec(value);
+  const match = /[。，、；：！？…]/u.exec(value);
   return match !== null && match.index > 0 ? value.slice(0, match.index) : value;
 }
 

@@ -20,6 +20,8 @@ export interface LoadedPiWebUiConfig {
   modelTiersError?: string;
   /** Malformed external utility settings are reported without blocking unrelated config use. */
   utilityModelsError?: string;
+  /** Malformed external title settings are reported without blocking unrelated config use. */
+  sessionNamingError?: string;
 }
 
 export interface EffectivePiWebUiConfig extends Omit<PiWebUiConfig, "uploads" | "spawnSessions" | "subsessions" | "agent"> {
@@ -161,13 +163,18 @@ export function loadPiWebUiConfig(options: LoadOptions = {}): LoadedPiWebUiConfi
   const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
   if (!isRecord(parsed)) throw new Error(`PI WEBUI config must be a JSON object: ${path}`);
 
-  const parsedConfig = parsePiWebUiConfig(parsed, path, { allowInvalidModelTiers: true, allowInvalidUtilityModels: true });
+  const parsedConfig = parsePiWebUiConfig(parsed, path, {
+    allowInvalidModelTiers: true,
+    allowInvalidUtilityModels: true,
+    allowInvalidSessionNaming: true,
+  });
   return {
     path,
     exists: true,
     config: parsedConfig.config,
     ...(parsedConfig.modelTiersError === undefined ? {} : { modelTiersError: parsedConfig.modelTiersError }),
     ...(parsedConfig.utilityModelsError === undefined ? {} : { utilityModelsError: parsedConfig.utilityModelsError }),
+    ...(parsedConfig.sessionNamingError === undefined ? {} : { sessionNamingError: parsedConfig.sessionNamingError }),
   };
 }
 
@@ -225,6 +232,7 @@ export function savePiWebUiConfig(config: PiWebUiConfig, options: SavePiWebUiCon
   if (normalized.tts !== undefined) delete existing["tts"];
   if (normalized.modelTiers !== undefined) delete existing["modelTiers"];
   if (normalized.utilityModels !== undefined) delete existing["utilityModels"];
+  if (normalized.sessionNaming !== undefined) delete existing["sessionNaming"];
   // Only an explicit speech save may replace the raw speech subtree; an
   // unrelated save preserves the persisted credential source byte-for-byte.
   if (piWebUiConfigRecord(config)["speechInput"] !== undefined) delete existing["speechInput"];
@@ -421,6 +429,7 @@ interface ParsedPiWebUiConfig {
   config: PiWebUiConfig;
   modelTiersError?: string;
   utilityModelsError?: string;
+  sessionNamingError?: string;
 }
 
 function piWebUiConfigRecord(config: PiWebUiConfig): Record<string, unknown> {
@@ -446,7 +455,7 @@ function piWebUiConfigRecord(config: PiWebUiConfig): Record<string, unknown> {
   };
 }
 
-function parsePiWebUiConfig(value: Record<string, unknown>, path: string, options: { allowInvalidModelTiers?: boolean; allowInvalidUtilityModels?: boolean } = {}): ParsedPiWebUiConfig {
+function parsePiWebUiConfig(value: Record<string, unknown>, path: string, options: { allowInvalidModelTiers?: boolean; allowInvalidUtilityModels?: boolean; allowInvalidSessionNaming?: boolean } = {}): ParsedPiWebUiConfig {
   let modelTiers: ModelTierLadder | undefined;
   let modelTiersError: string | undefined;
   if (value["modelTiers"] !== undefined) {
@@ -469,6 +478,17 @@ function parsePiWebUiConfig(value: Record<string, unknown>, path: string, option
     }
   }
 
+  let sessionNaming: PiWebUiSessionNamingConfig | undefined;
+  let sessionNamingError: string | undefined;
+  if (value["sessionNaming"] !== undefined) {
+    try {
+      sessionNaming = parseSessionNamingConfig(value["sessionNaming"], path);
+    } catch (error) {
+      if (options.allowInvalidSessionNaming !== true) throw error;
+      sessionNamingError = error instanceof Error ? error.message : String(error);
+    }
+  }
+
   return {
     config: {
       ...(value["host"] !== undefined ? { host: parseString(value["host"], "host", path) } : {}),
@@ -488,10 +508,11 @@ function parsePiWebUiConfig(value: Record<string, unknown>, path: string, option
       ...(value["tts"] !== undefined ? { tts: parseTtsConfig(value["tts"], path) } : {}),
       ...(value["speechInput"] !== undefined ? { speechInput: parseSpeechInputConfig(value["speechInput"], path) } : {}),
       ...(value["sessiond"] !== undefined ? { sessiond: parsePiWebUiSessiondConfig(value["sessiond"], path) } : {}),
-      ...(value["sessionNaming"] !== undefined ? { sessionNaming: parseSessionNamingConfig(value["sessionNaming"], path) } : {}),
+      ...(sessionNaming === undefined ? {} : { sessionNaming }),
     },
     ...(modelTiersError === undefined ? {} : { modelTiersError }),
     ...(utilityModelsError === undefined ? {} : { utilityModelsError }),
+    ...(sessionNamingError === undefined ? {} : { sessionNamingError }),
   };
 }
 

@@ -469,6 +469,13 @@ describe("sessionNameGenerator", () => {
     expect(fallbackSessionName("修复登录超时,同时补充")).toBe("修复登录超时,同时补充");
   });
 
+  it("keeps ASCII trailing punctuation from a technical title", async () => {
+    expect(normalizeSessionName("Support ??")).toBe("Support ??");
+    expect(cleanSessionName("Support ??")).toBe("Support ??");
+    await expect(generateShortSessionName(streamThatCompletes("Support ??"), fakeModel(), "How do I use the ?? operator?"))
+      .resolves.toEqual({ ok: true, title: "Support ??" });
+  });
+
   it("strips trailing CJK punctuation from a title", () => {
     expect(normalizeSessionName("修复登录超时。")).toBe("修复登录超时");
     expect(normalizeSessionName("修复登录超时！？…")).toBe("修复登录超时");

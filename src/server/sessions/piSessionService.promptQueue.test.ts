@@ -439,6 +439,28 @@ describe("PiSessionService prompt, queue, and auth warnings", () => {
     await service.dispose();
   });
 
+  it("keeps relay handoff names structural under a short configured limit", async () => {
+    const activeModel = testModel();
+    const streamFn = vi.fn<StreamFn>(() => { throw new Error("relay naming must not call the model"); });
+    const fake = fakeRuntime("relay-naming-session", { model: activeModel, agent: { streamFunction: streamFn } });
+    const service = new PiSessionService(new CapturingSessionEventHub(), {
+      agentDir: TEST_AGENT_DIR,
+      modelRuntime: testModelRuntime,
+      utilityModelResolver: utilityResolverFor([]),
+      sessionNaming: () => ({ prompt: "用简体中文命名。", maxLength: 12 }),
+      createAgentRuntime: runtimeCreator(fake.runtime),
+      sessionManager: sessionGateway([sessionRecord("relay-naming-session")]),
+      heartbeatIntervalMs: 60_000,
+    });
+
+    await service.prompt(sessionRef("relay-naming-session"), 'Relay "handoff-check" leg 2 begins now.\n\nYou are the next runner.');
+    await vi.waitFor(() => { expect(fake.session.sessionName).toBe("Relay handoff-check leg 2"); });
+
+    expect(fake.session.sessionName).toHaveLength(25);
+    expect(streamFn).not.toHaveBeenCalled();
+    await service.dispose();
+  });
+
   it("applies the configured title instruction and length limit", async () => {
     const activeModel = testModel();
     const streamFn = vi.fn<StreamFn>(() => completedTitleStream(activeModel.id, "修复登录超时并补充回归测试"));

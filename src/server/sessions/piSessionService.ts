@@ -1414,6 +1414,8 @@ export class PiSessionService implements SessionRouteService {
   private readonly modelTierRegistry: ModelTierRegistry<AgentModel>;
   private readonly utilityModelResolver: UtilityModelResolver<AgentModel>;
   private readonly sessionNaming: () => PiWebUiSessionNamingConfig | undefined;
+  /** Keeps a broken naming config from logging on every new session. */
+  private sessionNamingConfigLogged = false;
   private readonly workspaceActivity:
     | Pick<
         WorkspaceActivityService,
@@ -1521,16 +1523,16 @@ export class PiSessionService implements SessionRouteService {
     this.sessionNaming =
       deps.sessionNaming ??
       (() => {
+        // Config loading is lenient for this subtree, so an invalid value leaves
+        // the rest of the config usable and naming falls back to the built-in
+        // instruction. A broken file still throws, and must not break prompting.
         try {
-          return loadPiWebUiConfig().config.sessionNaming;
+          const loaded = loadPiWebUiConfig();
+          this.reportSessionNamingConfigProblem(loaded.sessionNamingError);
+          return loaded.config.sessionNaming;
         } catch (error: unknown) {
-          // A malformed config must not break prompting; naming simply falls
-          // back to the built-in instruction until the file is repaired.
-          this.logger.info(
-            {
-              error: error instanceof Error ? error.message : String(error),
-            },
-            "failed to read session naming config"
+          this.reportSessionNamingConfigProblem(
+            error instanceof Error ? error.message : String(error)
           );
           return undefined;
         }
@@ -6107,6 +6109,13 @@ export class PiSessionService implements SessionRouteService {
     for (const timer of this.compactionDrainTimers.values())
       clearTimeout(timer);
     this.compactionDrainTimers.clear();
+  }
+
+  /** Logs one naming-config problem per daemon lifetime. */
+  private reportSessionNamingConfigProblem(error: string | undefined): void {
+    if (error === undefined || this.sessionNamingConfigLogged) return;
+    this.sessionNamingConfigLogged = true;
+    this.logger.info({ error }, "ignoring invalid session naming config");
   }
 
   private maybeGenerateSessionName(
