@@ -186,6 +186,43 @@ describe("PI WEBUI config persistence", () => {
     expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual({ utilityModels, future: { enabled: true }, port: 9000 });
   });
 
+  it("persists and reads automatic session naming overrides", () => {
+    const sessionNaming = { prompt: "用简体中文命名，格式为「动作｜对象」，不超过 12 个汉字。", maxLength: 12 };
+
+    const saved = savePiWebUiConfig({ sessionNaming }, testOptions());
+
+    expect(saved.config.sessionNaming).toEqual(sessionNaming);
+    expect(loadPiWebUiConfig(testOptions()).config.sessionNaming).toEqual(sessionNaming);
+  });
+
+  it.each([
+    [{ prompt: 42 }, "sessionNaming.prompt must be a string"],
+    [{ prompt: "   " }, "sessionNaming.prompt must not be empty"],
+    [{ prompt: "x".repeat(2_001) }, "sessionNaming.prompt must be at most 2000 characters"],
+    [{ maxLength: 0 }, "sessionNaming.maxLength must be an integer between 1 and 120"],
+    [{ maxLength: 1.5 }, "sessionNaming.maxLength must be an integer between 1 and 120"],
+    [{ maxLength: 121 }, "sessionNaming.maxLength must be an integer between 1 and 120"],
+    [{ maxLength: "12" }, "sessionNaming.maxLength must be an integer between 1 and 120"],
+    [{ future: true }, "sessionNaming contains unknown key"],
+  ])("rejects malformed session naming %j", async (sessionNaming, message) => {
+    await writeFile(configPath, `${JSON.stringify({ sessionNaming })}\n`, "utf8");
+
+    expect(() => loadPiWebUiConfig(testOptions())).toThrow(message);
+  });
+
+  it("retains session naming overrides while saving an unrelated update", async () => {
+    const sessionNaming = { maxLength: 12 };
+    await writeFile(configPath, `${JSON.stringify({ sessionNaming, future: { enabled: true } }, null, 2)}\n`, "utf8");
+
+    savePiWebUiConfig({ port: 9000 }, testOptions());
+
+    expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual({
+      sessionNaming,
+      future: { enabled: true },
+      port: 9000,
+    });
+  });
+
   it("expresses utility slot clear requests and validation responses", () => {
     const update = {
       lightweight: null,

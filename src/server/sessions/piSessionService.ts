@@ -122,6 +122,7 @@ import type {
   SessionUnreadAcknowledgeRequest,
   SessionUnreadCatalogSnapshot,
   SessionWarning,
+  PiWebUiSessionNamingConfig,
 } from "../../shared/apiTypes.js";
 import {
   assertSubmittedSessionsCurrent,
@@ -1215,6 +1216,11 @@ export interface PiSessionServiceDependencies {
   modelTierRegistry?: ModelTierRegistry<AgentModel>;
   /** Injectable utility resolver; production resolves global config for each operation. */
   utilityModelResolver?: UtilityModelResolver<AgentModel>;
+  /**
+   * Injectable automatic-title settings reader; production reads the global
+   * config for each new session so a saved change applies without a restart.
+   */
+  sessionNaming?: () => PiWebUiSessionNamingConfig | undefined;
   /** Daemon-owned limiter applied to every session stream call. */
   modelRateLimitOwner?: ModelRateLimitOwner;
   heartbeatIntervalMs?: number;
@@ -1407,6 +1413,7 @@ export class PiSessionService implements SessionRouteService {
   private readonly modelRuntime: ModelRuntime;
   private readonly modelTierRegistry: ModelTierRegistry<AgentModel>;
   private readonly utilityModelResolver: UtilityModelResolver<AgentModel>;
+  private readonly sessionNaming: () => PiWebUiSessionNamingConfig | undefined;
   private readonly workspaceActivity:
     | Pick<
         WorkspaceActivityService,
@@ -1510,6 +1517,23 @@ export class PiSessionService implements SessionRouteService {
         modelRuntime: this.modelRuntime,
         thinkingLevelsForModel: runtimeThinkingLevels,
         logger: this.logger,
+      });
+    this.sessionNaming =
+      deps.sessionNaming ??
+      (() => {
+        try {
+          return loadPiWebUiConfig().config.sessionNaming;
+        } catch (error: unknown) {
+          // A malformed config must not break prompting; naming simply falls
+          // back to the built-in instruction until the file is repaired.
+          this.logger.info(
+            {
+              error: error instanceof Error ? error.message : String(error),
+            },
+            "failed to read session naming config"
+          );
+          return undefined;
+        }
       });
     this.now = deps.now ?? (() => new Date());
     this.notificationStore =
@@ -6106,6 +6130,8 @@ export class PiSessionService implements SessionRouteService {
     const model = session.model;
     if (model === undefined) return;
 
+    const naming = this.sessionNaming();
+
     void runWithUtilityModelFallback(
       this.utilityModelResolver,
       "lightweight",
@@ -6114,7 +6140,8 @@ export class PiSessionService implements SessionRouteService {
         const result = await generateShortSessionName(
           session.agent.streamFunction,
           attempt.model,
-          firstMessage
+          firstMessage,
+          naming
         );
         if (result.ok) return result;
         this.logger.info(
@@ -6143,7 +6170,7 @@ export class PiSessionService implements SessionRouteService {
       .then((result) => {
         this.applyGeneratedSessionName(
           session,
-          result?.title ?? fallbackSessionName(firstMessage)
+          result?.title ?? fallbackSessionName(firstMessage, naming?.maxLength)
         );
       })
       .catch((error: unknown) => {

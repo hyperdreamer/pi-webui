@@ -68,6 +68,7 @@ Process restarts depend on the key:
 - `agent.command` / `agent.dir` / `spawnSessions` / `subsessions`: restart the session daemon on that machine.
 - `modelTiers`: saved settings apply immediately in **Settings → Model tiers**; validates all six ladder rows atomically.
 - `utilityModels`: saved settings apply immediately in **Settings → Utility models**; existing sessions use updated values on their next utility operation.
+- `sessionNaming`: config-file managed (no Settings card yet); the session daemon reads it on each automatic title, so the next first prompt uses the new value without a service restart. Sessions that already have a name are not renamed.
 - `tts`: saved voice/rate settings apply to the next utterance; no service restart required.
 - `speechInput`: saved provider, language, transcript-polishing preference, and cloud settings apply to the next dictation run; no service restart required for saves. The already-committed transcript-polishing route and session-daemon service changes require one manual `pi-webui-sessiond.service` restart when this feature is installed or updated because both services adopt the shared config-mutation coordinator.
 - `pathAccess`: applies on the next request; existing file views may need a browser refresh.
@@ -186,6 +187,7 @@ Rows with JSON key `—` are runtime-only environment variables, not config-file
 | Web/API to session daemon URL | `sessiond.url` | `PI_WEBUI_SESSIOND_URL` | Global/web/API | Not supported locally | Restart web/API |
 | Model tier routing ladder | `modelTiers` | — | Global | Not supported locally | Saved settings apply immediately on save; requires remote peer capability `settings.modelTiers` |
 | Utility model routing | `utilityModels` | — | Global | Not supported locally | Saved settings apply immediately on the next utility operation; requires remote peer capability `settings.utilityModels` |
+| Automatic session naming | `sessionNaming.prompt`, `sessionNaming.maxLength` | — | Global | Not supported locally | Applies to the next automatic title; no service restart |
 | Local gateway text to speech | `tts` | — | Global | Not supported locally | Next utterance after settings save; no service restart |
 | Speech input (dictation) | `speechInput` | — | Global (gateway) | Not supported locally | Next dictation run after settings save; installing/updating this feature requires one manual session-daemon restart |
 | Plugin enablement/settings and global tasks | `plugins.<id>.enabled`, `plugins.<id>.settings`, `plugins.workspace-tasks.settings.globalTasks` | — | Global | Plugin-owned global settings; Project task catalogs remain in each selected workspace's `.pi-webui/tasks.json` | Reload browser tab / Tasks panel |
@@ -367,6 +369,25 @@ Custom providers can carry optional **TPM** (tokens per minute) and **RPM** (req
   "utilityModels": {
     "lightweight": { "provider": "acme", "id": "small", "thinkingLevel": "low" },
     "context": "session"
+  }
+}
+```
+
+### Session naming
+
+PI WEBUI names a session automatically from its first prompt, using the `lightweight` utility model described in [Utility models](#utility-models). `sessionNaming` changes the instruction and the length limit for that one-off naming call. It is machine-global, stored in `$PI_WEBUI_CONFIG` or `~/.config/pi-webui/config.json`, and currently edited only in that file.
+
+- `sessionNaming.prompt` replaces the built-in instruction. PI WEBUI still appends its “return only the title, with no quotes or punctuation” contract and still normalizes, validates, and shortens the answer, so a prompt can request a language, a separator, or a prefix such as `修复｜登录超时`, but cannot make the title a paragraph.
+- `sessionNaming.maxLength` caps the stored title at 1–120 Unicode code points. The default is 60. Shortening stops at a whitespace boundary when one exists and never splits a surrogate pair.
+- The built-in instruction asks for the title in the language of the request, so a Chinese prompt already gets a Chinese title without configuration. Set `prompt` to pin one language or a stricter format.
+- The fallback used when the utility model is unavailable or rejects its answer follows the same limit. For text without spaces (Chinese, Japanese, Thai, …) it stops at the first clause instead of running to the display cap.
+- Only sessions that are still unnamed are affected. Rename an existing session with the `n <name>` command.
+
+```json
+{
+  "sessionNaming": {
+    "prompt": "用简体中文命名，格式为「动作｜对象」，不超过 12 个汉字，不要标点。",
+    "maxLength": 12
   }
 }
 ```

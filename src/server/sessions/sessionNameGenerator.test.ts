@@ -120,8 +120,8 @@ describe("sessionNameGenerator", () => {
       expect(timeout).toHaveBeenCalledExactlyOnceWith(10_000);
       expect(streamFn).toHaveBeenCalledExactlyOnceWith(model, {
         messages: [
-          { role: "system", content: "Generate a concise title for a coding-agent chat session. Return only the title, with no quotes or punctuation wrapper.", timestamp: 0 },
-          { role: "user", content: `Create a 2-6 word title for this request:\n\n${suffix}`, timestamp },
+          { role: "system", content: "Generate a concise title for a coding-agent chat session. Write the title in the language of the request.\nReturn only the title, with no quotes or punctuation wrapper.", timestamp: 0 },
+          { role: "user", content: `Create a short title for this request:\n\n${suffix}`, timestamp },
         ],
       }, { maxTokens: 256, signal });
       expect(streamFn.mock.calls[0]?.[0]).toBe(model);
@@ -435,5 +435,43 @@ describe("sessionNameGenerator", () => {
     expect(fallbackSessionName("We need a session title")).toBe("We need a session title");
     expect(fallbackSessionName("x".repeat(61))).toBe("x".repeat(60));
     expect(fallbackSessionName("𠮷".repeat(61))).toBe("𠮷".repeat(60));
+  });
+
+  it("replaces the built-in instruction while keeping the output contract", async () => {
+    const streamFn = vi.fn<StreamFn>(streamThatCompletes("修复｜登录超时"));
+    await expect(generateShortSessionName(streamFn, fakeModel(), "登录总是超时，帮我修一下", {
+      prompt: "用简体中文命名，格式为「动作｜对象」，不超过 12 个汉字。",
+    })).resolves.toEqual({ ok: true, title: "修复｜登录超时" });
+    expect(streamFn.mock.calls[0]?.[1].messages[0]).toMatchObject({
+        role: "system",
+        content: "用简体中文命名，格式为「动作｜对象」，不超过 12 个汉字。\nReturn only the title, with no quotes or punctuation wrapper.",
+    });
+  });
+
+  it("shortens a configured title at code-point boundaries", async () => {
+    await expect(generateShortSessionName(
+      streamThatCompletes("修复登录超时并补充回归测试"), fakeModel(), "修复登录超时", { maxLength: 8 },
+    )).resolves.toEqual({ ok: true, title: "修复登录超时并补" });
+  });
+
+  it("ignores a non-positive configured limit", async () => {
+    await expect(generateShortSessionName(streamThatCompletes("修复登录超时"), fakeModel(), "修复登录超时", { maxLength: 0 }))
+      .resolves.toEqual({ ok: true, title: "修复登录超时" });
+    expect(shortenSessionName("界".repeat(70), 0)).toBe("界".repeat(60));
+  });
+
+  it("cuts an unspaced fallback at its first clause and honors the limit", () => {
+    expect(fallbackSessionName("修复登录超时问题，同时补充回归测试。")).toBe("修复登录超时问题");
+    expect(fallbackSessionName("修复登录超时问题，同时补充回归测试。", 6)).toBe("修复登录超时");
+    expect(fallbackSessionName("修复登录超时问题并补充完整的回归测试用例"))
+      .toBe("修复登录超时问题并补充完整的回归测试用例");
+    expect(fallbackSessionName("api.example.com")).toBe("api.example.com");
+    expect(fallbackSessionName("修复登录超时,同时补充")).toBe("修复登录超时,同时补充");
+  });
+
+  it("strips trailing CJK punctuation from a title", () => {
+    expect(normalizeSessionName("修复登录超时。")).toBe("修复登录超时");
+    expect(normalizeSessionName("修复登录超时！？…")).toBe("修复登录超时");
+    expect(cleanSessionName("修复登录超时，", 6)).toBe("修复登录超时");
   });
 });

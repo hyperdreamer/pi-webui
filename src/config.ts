@@ -2,7 +2,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
-import { MODEL_TIERS, UTILITY_MODEL_SESSION_ONLY, type ModelTier, type ModelTierLadder, type PiWebUiAgentDirEnvSource, type PiWebUiConfigValues, type PiWebUiSessiondConfig, type PiWebUiSpeechInputCloudConfig, type PiWebUiSpeechInputConfig, type SpeechInputProviderPreference, type TierModelRef, type UtilityModelBinding, type UtilityModelSettings } from "./shared/apiTypes.js";
+import { MODEL_TIERS, UTILITY_MODEL_SESSION_ONLY, type ModelTier, type ModelTierLadder, type PiWebUiAgentDirEnvSource, type PiWebUiConfigValues, type PiWebUiSessionNamingConfig, type PiWebUiSessiondConfig, type PiWebUiSpeechInputCloudConfig, type PiWebUiSpeechInputConfig, type SpeechInputProviderPreference, type TierModelRef, type UtilityModelBinding, type UtilityModelSettings } from "./shared/apiTypes.js";
 import { isPiCompanionCommand, usesPiCodingAgentStateCompatibility } from "./shared/activeAgentProfile.js";
 import { normalizeBrowserOrigin } from "./shared/browserOrigins.js";
 import { isPiWebUiPluginId, piWebUiPluginIdPattern } from "./shared/pluginIds.js";
@@ -436,6 +436,7 @@ function piWebUiConfigRecord(config: PiWebUiConfig): Record<string, unknown> {
     ...(config.maxUploadBytes !== undefined ? { maxUploadBytes: config.maxUploadBytes } : {}),
     ...(config.modelTiers !== undefined ? { modelTiers: config.modelTiers } : {}),
     ...(config.utilityModels !== undefined ? { utilityModels: config.utilityModels } : {}),
+    ...(config.sessionNaming !== undefined ? { sessionNaming: config.sessionNaming } : {}),
     ...(config.spawnSessions !== undefined ? { spawnSessions: config.spawnSessions } : {}),
     ...(config.subsessions !== undefined ? { subsessions: config.subsessions } : {}),
     ...(config.agent !== undefined ? { agent: config.agent } : {}),
@@ -487,6 +488,7 @@ function parsePiWebUiConfig(value: Record<string, unknown>, path: string, option
       ...(value["tts"] !== undefined ? { tts: parseTtsConfig(value["tts"], path) } : {}),
       ...(value["speechInput"] !== undefined ? { speechInput: parseSpeechInputConfig(value["speechInput"], path) } : {}),
       ...(value["sessiond"] !== undefined ? { sessiond: parsePiWebUiSessiondConfig(value["sessiond"], path) } : {}),
+      ...(value["sessionNaming"] !== undefined ? { sessionNaming: parseSessionNamingConfig(value["sessionNaming"], path) } : {}),
     },
     ...(modelTiersError === undefined ? {} : { modelTiersError }),
     ...(utilityModelsError === undefined ? {} : { utilityModelsError }),
@@ -494,6 +496,58 @@ function parsePiWebUiConfig(value: Record<string, unknown>, path: string, option
 }
 
 const SESSIOND_CONFIG_KEYS = new Set(["host", "port", "url"]);
+
+const SESSION_NAMING_CONFIG_KEYS = new Set(["prompt", "maxLength"]);
+/**
+ * Upper bound for `sessionNaming.maxLength`. The default is 60 code points;
+ * the extra headroom lets a workspace opt into longer names without letting a
+ * typo turn an automatic title into an unbounded string.
+ */
+const SESSION_NAMING_MAX_LENGTH_LIMIT = 120;
+const SESSION_NAMING_PROMPT_MAX_LENGTH = 2_000;
+
+export function parseSessionNamingConfig(value: unknown, path: string): PiWebUiSessionNamingConfig {
+  if (!isRecord(value)) throw new Error(`PI WEBUI config sessionNaming must be an object: ${path}`);
+  const unknownKey = Object.keys(value).find((key) => !SESSION_NAMING_CONFIG_KEYS.has(key));
+  if (unknownKey !== undefined) {
+    throw new Error(`PI WEBUI config sessionNaming contains unknown key ${JSON.stringify(unknownKey)}: ${path}`);
+  }
+
+  const prompt = value["prompt"];
+  let parsedPrompt: string | undefined;
+  if (prompt !== undefined) {
+    if (typeof prompt !== "string") {
+      throw new Error(`PI WEBUI config sessionNaming.prompt must be a string: ${path}`);
+    }
+    const trimmed = prompt.trim();
+    if (trimmed === "") {
+      throw new Error(`PI WEBUI config sessionNaming.prompt must not be empty: ${path}`);
+    }
+    if (trimmed.length > SESSION_NAMING_PROMPT_MAX_LENGTH) {
+      throw new Error(`PI WEBUI config sessionNaming.prompt must be at most ${String(SESSION_NAMING_PROMPT_MAX_LENGTH)} characters: ${path}`);
+    }
+    parsedPrompt = trimmed;
+  }
+
+  const maxLength = value["maxLength"];
+  let parsedMaxLength: number | undefined;
+  if (maxLength !== undefined) {
+    if (
+      typeof maxLength !== "number" ||
+      !Number.isInteger(maxLength) ||
+      maxLength < 1 ||
+      maxLength > SESSION_NAMING_MAX_LENGTH_LIMIT
+    ) {
+      throw new Error(`PI WEBUI config sessionNaming.maxLength must be an integer between 1 and ${String(SESSION_NAMING_MAX_LENGTH_LIMIT)}: ${path}`);
+    }
+    parsedMaxLength = maxLength;
+  }
+
+  return {
+    ...(parsedPrompt === undefined ? {} : { prompt: parsedPrompt }),
+    ...(parsedMaxLength === undefined ? {} : { maxLength: parsedMaxLength }),
+  };
+}
 
 export function parsePiWebUiSessiondConfig(value: unknown, path: string): PiWebUiSessiondConfig {
   if (!isRecord(value)) throw new Error(`PI WEBUI config sessiond must be an object: ${path}`);

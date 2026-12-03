@@ -439,6 +439,29 @@ describe("PiSessionService prompt, queue, and auth warnings", () => {
     await service.dispose();
   });
 
+  it("applies the configured title instruction and length limit", async () => {
+    const activeModel = testModel();
+    const streamFn = vi.fn<StreamFn>(() => completedTitleStream(activeModel.id, "修复登录超时并补充回归测试"));
+    const fake = fakeRuntime("configured-name-session", { model: activeModel, agent: { streamFunction: streamFn } });
+    const service = new PiSessionService(new CapturingSessionEventHub(), {
+      agentDir: TEST_AGENT_DIR,
+      modelRuntime: testModelRuntime,
+      utilityModelResolver: utilityResolverFor([]),
+      sessionNaming: () => ({ prompt: "用简体中文命名，不超过 8 个汉字。", maxLength: 8 }),
+      createAgentRuntime: runtimeCreator(fake.runtime),
+      sessionManager: sessionGateway([sessionRecord("configured-name-session")]),
+      heartbeatIntervalMs: 60_000,
+    });
+
+    await service.prompt(sessionRef("configured-name-session"), "请修复登录超时问题");
+    await vi.waitFor(() => { expect(fake.session.sessionName).toBe("修复登录超时并补"); });
+
+    expect(streamFn.mock.calls[0]?.[1].messages[0]).toMatchObject({
+      content: "用简体中文命名，不超过 8 个汉字。\nReturn only the title, with no quotes or punctuation wrapper.",
+    });
+    await service.dispose();
+  });
+
   it("uses the narrowed active-model snapshot for first-prompt title fallback", async () => {
     const activeModel = testModel();
     const streamFn = vi.fn<StreamFn>((streamModel) => completedTitleStream(streamModel.id, "Snapshot model title"));
