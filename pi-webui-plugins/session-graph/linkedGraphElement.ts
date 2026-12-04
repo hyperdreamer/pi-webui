@@ -92,7 +92,7 @@ class SessionLinkedGraphElement extends BaseElement {
     const focused = actionForIdentity(this.root, previous.focusedAction);
     if (focused !== null) {
       focused.focus();
-    } else if (previous.focusedAction !== undefined && previous.graphKey !== nextGraphKey) {
+    } else if (previous.focusedAction !== undefined) {
       this.root.querySelector<HTMLElement>("[data-graph-heading]")?.focus();
     }
   }
@@ -130,6 +130,18 @@ class SessionLinkedGraphElement extends BaseElement {
 
 function stateForAvailability(availability: PluginSessionGraphAvailability | undefined): ElementState {
   const resolution = availability?.resolution;
+  if (availability?.status === "error") {
+    return { kind: "error", ...(resolution === undefined ? {} : { resolution }) };
+  }
+  if (availability?.status === "empty" && availability.sourceSnapshot?.status === "incomplete") {
+    return {
+      kind: "incomplete",
+      ...(resolution === undefined ? {} : { resolution }),
+      incompleteSnapshot: true,
+      ...(availability.sourceSnapshot.incompleteReason === undefined ? {} : { incompleteReason: availability.sourceSnapshot.incompleteReason }),
+    };
+  }
+
   if (resolution?.status === "ready" && resolution.link !== undefined && resolution.text !== undefined) {
     const sourceSnapshot = availability?.sourceSnapshot;
     return {
@@ -147,8 +159,6 @@ function stateForAvailability(availability: PluginSessionGraphAvailability | und
   if (availability === undefined || availability.status === "idle") return { kind: "idle" };
   if (availability.status === "loading") return { kind: "loading", ...(resolution === undefined ? {} : { resolution }) };
   if (availability.status === "empty") return { kind: "empty", ...(resolution === undefined ? {} : { resolution }) };
-  if (availability.status === "error") return { kind: "error", ...(resolution === undefined ? {} : { resolution }) };
-
   if (resolution?.status === "incomplete") {
     return {
       kind: "incomplete",
@@ -164,14 +174,22 @@ function stateForAvailability(availability: PluginSessionGraphAvailability | und
 }
 
 function graphKey(state: ElementState): string | undefined {
-  if (state.kind !== "ready" || state.resolution?.status !== "ready") return undefined;
+  if (state.kind !== "ready" || state.resolution?.status !== "ready" || state.resolution.link === undefined) return undefined;
+  const { link, artifact } = state.resolution;
   return JSON.stringify({
     text: state.resolution.text,
-    link: state.resolution.link,
-    artifact: state.resolution.artifact,
+    link: {
+      id: link.id,
+      target: link.target,
+      label: link.label,
+      sessionId: link.sessionId,
+      source: link.source,
+      verification: link.verification,
+    },
+    artifact: artifact === undefined ? undefined : { size: artifact.size, sha256: artifact.sha256 },
     verified: state.resolution.verified,
     title: state.resolution.title,
-    newerUnreadable: state.resolution.newerUnreadable,
+    newerUnreadable: state.resolution.newerUnreadable !== undefined,
     incompleteSnapshot: state.incompleteSnapshot,
     incompleteReason: state.incompleteReason,
     message: state.message,
@@ -192,15 +210,23 @@ function actionForIdentity(root: ShadowRoot, identity: string | undefined): HTML
 }
 
 function renderState(state: ElementState): string {
-  if (state.kind === "idle") return `<section class="empty-state"><h2>Session graph</h2><p>Select a session to find a progress graph.</p></section>`;
-  if (state.kind === "loading") return `<section class="loading-state" aria-busy="true"><div class="skeleton"></div><div class="skeleton short"></div><p>Loading progress graph...</p></section>`;
-  if (state.kind === "empty") return `<section class="empty-state"><h2>No progress graph found</h2><p>Linked artifacts did not contain a graph.</p></section>`;
+  if (state.kind === "idle") return `<section class="empty-state"><h2 data-graph-heading tabindex="-1">Session graph</h2><p>Select a session to find a progress graph.</p></section>`;
+  if (state.kind === "loading") return `<section class="loading-state" aria-busy="true"><h2 data-graph-heading tabindex="-1">Session graph</h2><div class="skeleton"></div><div class="skeleton short"></div><p>Loading progress graph...</p></section>`;
+  if (state.kind === "empty") return `<section class="empty-state"><h2 data-graph-heading tabindex="-1">No progress graph found</h2><p>Linked artifacts did not contain a graph.</p></section>`;
   if (state.kind === "error") {
     const message = capabilityErrorMessage(state.resolution?.error, state.resolution?.link) ?? state.message ?? "The session or file service is unavailable.";
-    return `<section class="error-state" role="alert"><h2>Progress graph unavailable</h2><p>${escapeHtml(message)}</p><button type="button" data-refresh data-focus-id="refresh">Refresh</button></section>`;
+    const retainsGraph = state.resolution?.status === "ready" && state.resolution.link !== undefined && state.resolution.text !== undefined;
+    const refresh = retainsGraph ? "" : `<button type="button" data-refresh data-focus-id="refresh">Refresh</button>`;
+    const feedback = `<section class="error-state" role="alert"><h2 data-graph-heading tabindex="-1">Progress graph unavailable</h2><p>${escapeHtml(message)}</p>${refresh}</section>`;
+    return retainsGraph
+      ? `<section class="source-error-state">${feedback}${renderReadyState(state)}</section>`
+      : feedback;
   }
-  if (state.kind === "incomplete") return `<section class="incomplete-state" role="status"><h2>Graph search incomplete</h2><p>${escapeHtml(state.resolution?.incompleteReason ?? state.incompleteReason ?? state.message ?? "The graph search reached its budget.")}</p><button type="button" data-refresh data-focus-id="refresh">Refresh</button></section>`;
+  if (state.kind === "incomplete") return `<section class="incomplete-state" role="status"><h2 data-graph-heading tabindex="-1">Graph search incomplete</h2><p>${escapeHtml(state.resolution?.incompleteReason ?? state.incompleteReason ?? state.message ?? "The graph search reached its budget.")}</p><button type="button" data-refresh data-focus-id="refresh">Refresh</button></section>`;
+  return renderReadyState(state);
+}
 
+function renderReadyState(state: ElementState): string {
   const resolution = state.resolution;
   if (resolution?.status !== "ready" || resolution.link === undefined || resolution.text === undefined) return "";
   const link = resolution.link;

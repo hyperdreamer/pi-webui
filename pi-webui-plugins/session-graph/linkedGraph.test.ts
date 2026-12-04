@@ -11,8 +11,10 @@ import type {
   PluginSessionGraphResolution,
   PluginSessionLink,
   PluginSessionLinkSnapshot,
+  PluginSessionLinks,
   PluginSessionProbeResult,
 } from "@hyperdreamer/pi-webui/plugin-api";
+import { createSessionGraphAvailabilityController } from "../../src/client/src/controllers/sessionGraphAvailabilityController";
 import { defineSessionLinkedGraphElement } from "./linkedGraphElement.js";
 import { createCachedGraphResolver, resolveLatestGraph } from "./graphResolver.js";
 
@@ -135,9 +137,143 @@ async function settleGraphElement(): Promise<void> {
   await Promise.resolve();
 }
 
+function createAvailabilityLinks(initial: PluginSessionLinkSnapshot): PluginSessionLinks & { publish(next: PluginSessionLinkSnapshot): void } {
+  let current = initial;
+  const listeners = new Set<() => void>();
+  return {
+    snapshot: () => current,
+    subscribe: (listener) => {
+      listeners.add(listener);
+      return () => { listeners.delete(listener); };
+    },
+    refresh: async () => undefined,
+    probe: probeText,
+    read: readGraph,
+    publish(next) {
+      current = next;
+      for (const listener of listeners) listener();
+    },
+  };
+}
+
+const graphControllerTarget = {
+  machineId: "local",
+  projectId: "project-1",
+  workspaceId: "workspace-1",
+  workspacePath: "/repo",
+  sessionId: "session-1",
+  archived: false,
+};
+
+async function waitForGraphController(): Promise<void> {
+  for (let index = 0; index < 8; index += 1) await Promise.resolve();
+}
+
 describe("session-linked-graph host projection", () => {
   afterEach(() => {
     document.body.replaceChildren();
+  });
+
+  it("preserves focus and scroll across timestamp-only artifact revalidation", () => {
+    const first = readyGraphResolution();
+    const artifact = first.artifact;
+    if (artifact?.ok !== true) throw new Error("Expected a ready artifact");
+    const { element } = mountProjectedGraph({ status: "ready", resolution: first });
+    const frame = element.shadowRoot?.querySelector<HTMLElement>(".graph-frame");
+    const copy = element.shadowRoot?.querySelector<HTMLButtonElement>("[data-copy-path]");
+    if (frame === null || frame === undefined || copy === null || copy === undefined) throw new Error("Expected graph controls");
+    frame.scrollLeft = 47;
+    copy.focus();
+
+    element.context = {
+      state: { selectedSession: { id: "session-1" } },
+      host: { refreshSessionGraph: vi.fn(async () => undefined) },
+      sessionGraphResolution: {
+        status: "ready",
+        resolution: { ...first, artifact: { ...artifact, fetchedAt: "2026-11-22T00:00:30.000Z" } },
+      },
+    } as unknown as ActivityRailContext;
+
+    expect(element.shadowRoot?.querySelector(".graph-frame")).toBe(frame);
+    expect(frame.scrollLeft).toBe(47);
+    expect(element.shadowRoot?.activeElement).toBe(copy);
+  });
+
+  it.each(["scan-budget", "journal-overflow"] as const)("keeps graphless incomplete source state visible for %s", async (reason) => {
+    const source = { ...snapshotWith([]), status: "incomplete" as const, incompleteReason: reason };
+    const links = createAvailabilityLinks(source);
+    const controller = createSessionGraphAvailabilityController();
+    controller.setTarget(graphControllerTarget, links);
+    controller.setOwners({ railVisible: true, dialogVisible: false, documentVisible: true });
+    await waitForGraphController();
+
+    const host = { refreshSessionGraph: vi.fn(async () => undefined) };
+    const { element } = mountProjectedGraph(controller.snapshot(), host);
+    expect(element.shadowRoot?.textContent).toContain("Graph search incomplete");
+    expect(element.shadowRoot?.textContent).toContain(reason);
+    const refresh = element.shadowRoot?.querySelector<HTMLButtonElement>("[data-refresh]");
+    expect(refresh).not.toBeNull();
+    refresh?.click();
+    await settleGraphElement();
+    expect(host.refreshSessionGraph).toHaveBeenCalledOnce();
+    controller.dispose();
+  });
+
+  it("shows a source error while retaining the last resolved graph", async () => {
+    const links = createAvailabilityLinks(snapshotFor(pmFullRenderTarget));
+    const elementHolder: { current?: SessionLinkedGraphTestElement } = {};
+    const controllerHolder: { current?: ReturnType<typeof createSessionGraphAvailabilityController> } = {};
+    const host = {
+      refreshSessionGraph: () => controllerHolder.current?.refresh() ?? Promise.resolve(),
+    };
+    const controller = createSessionGraphAvailabilityController({
+      onChange: (projection) => {
+        const element = elementHolder.current;
+        if (element !== undefined) {
+          element.context = {
+            state: { selectedSession: { id: "session-1" } },
+            host,
+            sessionGraphResolution: projection,
+          } as unknown as ActivityRailContext;
+        }
+      },
+    });
+    controllerHolder.current = controller;
+    controller.setTarget(graphControllerTarget, links);
+    controller.setOwners({ railVisible: true, dialogVisible: false, documentVisible: true });
+    await waitForGraphController();
+    expect(controller.snapshot()).toMatchObject({ status: "ready", resolution: { status: "ready" } });
+
+    const { element } = mountProjectedGraph(controller.snapshot(), host);
+    elementHolder.current = element;
+    links.publish({ ...snapshotFor(pmFullRenderTarget), status: "error", revision: 2, error: "Session links unavailable." });
+
+    expect(controller.snapshot()).toMatchObject({ status: "error", resolution: { status: "ready" } });
+    expect(element.shadowRoot?.querySelector('[role="alert"]')?.textContent).toContain("Progress graph unavailable");
+    expect(element.shadowRoot?.querySelector("pre")?.textContent).toContain("PROGRESS done: 3/4");
+    controller.dispose();
+  });
+
+  it.each([
+    ["empty", { status: "empty", resolution: { status: "empty" } }],
+    ["error", { status: "error", resolution: { status: "error", error: { code: "unavailable", message: "unavailable" } } }],
+    ["incomplete", { status: "incomplete", resolution: { status: "incomplete", incompleteReason: "read-budget" } }],
+  ] as const)("moves focus to a stable heading when a ready graph becomes %s", (_name, projection) => {
+    const { element } = mountProjectedGraph({ status: "ready", resolution: readyGraphResolution(linkFor(urlGraphTarget, 2, "url")) });
+    const open = element.shadowRoot?.querySelector<HTMLButtonElement>("[data-open-url]");
+    if (open === null || open === undefined) throw new Error("Expected URL action");
+    open.focus();
+
+    element.context = {
+      state: { selectedSession: { id: "session-1" } },
+      host: { refreshSessionGraph: vi.fn(async () => undefined) },
+      sessionGraphResolution: projection as PluginSessionGraphAvailability,
+    } as unknown as ActivityRailContext;
+
+    const heading = element.shadowRoot?.querySelector<HTMLElement>("[data-graph-heading]");
+    expect(heading).not.toBeNull();
+    expect(heading?.getAttribute("tabindex")).toBe("-1");
+    expect(element.shadowRoot?.activeElement).toBe(heading);
   });
 
   it("renders every shared resolution state and delegates Refresh to the host", async () => {
