@@ -108,7 +108,7 @@ export async function proxySessionDaemonRequest(
       options.onSessionDaemonUnavailable?.();
       throw error;
     });
-    await options.onSessionDaemonConnected?.();
+    void options.onSessionDaemonConnected?.();
     if (catalogRead !== undefined) await options.catalogReadGate?.verify(catalogReadSnapshot);
     if (isDisconnected(signal, reply)) return await reply;
     reply.code(upstream.statusCode);

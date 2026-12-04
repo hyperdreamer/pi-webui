@@ -65,7 +65,7 @@ import type { HostSpeech } from "./tts/hostSpeech.js";
 import type { Project, Workspace } from "./types.js";
 import { piWebUiDataDir } from "../config.js";
 import type { ActiveAgentProfileDescriptor, SkillCatalogInvalidationRequest, SkillCatalogInvalidationResponse } from "../shared/apiTypes.js";
-import { CheckedSettingsAdapter } from "./skills/checkedSettingsAdapter.js";
+import { CheckedSettingsAdapter, type CheckedSettingsAdapterContract } from "./skills/checkedSettingsAdapter.js";
 import { FileCatalogGenerationStore, type CatalogGenerationStore } from "./skills/skillCatalogGenerationStore.js";
 import {
   SkillCatalogInvalidationOutbox,
@@ -87,7 +87,7 @@ export interface AppDependencies {
   skillCatalogInvalidationOutbox?: SkillCatalogInvalidationOutboxContract;
   /** Shared profile-scoped generation authority backed by PI WEBUI-managed state. */
   catalogGenerationStore?: CatalogGenerationStore;
-  checkedSettingsAdapter?: CheckedSettingsAdapter;
+  checkedSettingsAdapter?: CheckedSettingsAdapterContract;
   piWebUiStatusCache?: PiWebUiStatusCache;
   config?: PiWebUiConfigService;
   /** Shared cross-process config mutation authority; defaults to one shared lazy instance. */
@@ -105,6 +105,8 @@ export interface AppDependencies {
   /** Gateway host speech service for manual text-to-speech playback. */
   hostSpeech?: HostSpeech;
 }
+
+const CATALOG_RECOVERY_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000] as const;
 
 interface CatalogReadSnapshot {
   profile: ActiveAgentProfileDescriptor;
@@ -357,6 +359,10 @@ function createCatalogReadGate(
         throw new SkillCatalogReadBlockedError(undefined, false, "The skill catalog changed while the catalog was loading.");
       }
       await assertNoApplicableInvalidations(value.profile, value.cwd, outbox);
+      const finalGeneration = await generations.current(value.profile);
+      if (finalGeneration !== value.generation) {
+        throw new SkillCatalogReadBlockedError(undefined, false, "The skill catalog changed while the catalog was loading.");
+      }
     },
   };
 }
@@ -606,6 +612,47 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
     },
   });
   const catalogReadGate = createCatalogReadGate(catalogProfileProvider, catalogOutbox, catalogGenerationStore);
+  let catalogRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
+  let catalogRecoveryAttempt = 0;
+  let catalogRecoveryRunning = false;
+  let catalogRecoveryDisposed = false;
+  const clearCatalogRecoveryTimer = (): void => {
+    if (catalogRecoveryTimer === undefined) return;
+    clearTimeout(catalogRecoveryTimer);
+    catalogRecoveryTimer = undefined;
+  };
+  const scheduleCatalogRecovery = (): void => {
+    if (catalogRecoveryDisposed || catalogRecoveryTimer !== undefined) return;
+    const attempt = Math.min(catalogRecoveryAttempt, CATALOG_RECOVERY_RETRY_DELAYS_MS.length - 1);
+    const delayMs = CATALOG_RECOVERY_RETRY_DELAYS_MS[attempt] ?? 30_000;
+    catalogRecoveryAttempt = Math.min(attempt + 1, CATALOG_RECOVERY_RETRY_DELAYS_MS.length - 1);
+    const timer = setTimeout(() => {
+      catalogRecoveryTimer = undefined;
+      void runCatalogRecovery();
+    }, delayMs);
+    timer.unref();
+    catalogRecoveryTimer = timer;
+  };
+  const runCatalogRecovery = async (): Promise<void> => {
+    if (catalogRecoveryDisposed || catalogRecoveryRunning) return;
+    catalogRecoveryRunning = true;
+    try {
+      if (!await catalogOutbox.hasUnresolvedMutations()) {
+        catalogRecoveryAttempt = 0;
+        clearCatalogRecoveryTimer();
+        return;
+      }
+      const recoveryProfile = await requireActiveAgentProfile(agentProfileProvider);
+      await catalogOutbox.drain(recoveryProfile);
+      catalogRecoveryAttempt = 0;
+      clearCatalogRecoveryTimer();
+    } catch (error) {
+      app.log.warn({ err: error }, "failed to recover skill catalog invalidations");
+      scheduleCatalogRecovery();
+    } finally {
+      catalogRecoveryRunning = false;
+    }
+  };
   let packageMutationTail: Promise<void> = Promise.resolve();
   const packageMutationCoordinator: PiPackageMutationCoordinator = {
     executeMutation: async ({ identity, prepare, mutate }) => {
@@ -624,13 +671,7 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
       }
     },
   };
-  void catalogOutbox.hasUnresolvedMutations()
-    .then(async (hasUnresolved) => {
-      if (!hasUnresolved) return;
-      const profile = await requireActiveAgentProfile(agentProfileProvider);
-      await catalogOutbox.drain(profile);
-    })
-    .catch(() => undefined);
+  void runCatalogRecovery();
   const piWebUiPlugins = deps.piWebUiPlugins ?? new PiWebUiPluginService({
     configProvider: readConfig,
     agentDirProvider: async () => (await requireActiveAgentProfile(agentProfileProvider)).dir,
@@ -711,17 +752,10 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   registerLocalProjectRoutes(app, projects, workspaces, "/api", { config: configService });
   registerLocalProjectRoutes(app, projects, workspaces, "/api/machines/local", { config: configService });
 
-  const onSessionDaemonConnected = async (): Promise<void> => {
+  const onSessionDaemonConnected = (): void => {
     if (sessionDaemonConnected) return;
     sessionDaemonConnected = true;
-    try {
-      if (!await catalogOutbox.hasUnresolvedMutations()) return;
-      const profile = await requireActiveAgentProfile(agentProfileProvider);
-      await catalogOutbox.drain(profile);
-    } catch (error) {
-      sessionDaemonConnected = false;
-      app.log.warn({ err: error }, "failed to drain skill catalog invalidations after session daemon connection");
-    }
+    void runCatalogRecovery();
   };
   const sessionProxyOptions = {
     catalogReadGate,
@@ -750,6 +784,8 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
 
   registerTtsRoutes(app, hostSpeech);
   app.addHook("onClose", () => {
+    catalogRecoveryDisposed = true;
+    clearCatalogRecoveryTimer();
     catalogOutbox.dispose();
     return hostSpeech.close();
   });

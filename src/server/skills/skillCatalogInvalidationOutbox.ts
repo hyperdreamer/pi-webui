@@ -337,8 +337,11 @@ export class SkillCatalogInvalidationOutbox implements SkillCatalogInvalidationO
 
   async drain(profile: ActiveAgentProfileDescriptor, filter?: SkillCatalogInvalidationDrainFilter): Promise<void> {
     this.assertActive();
-    if (this.mutationExecutions > 0) return;
     const validProfile = requireProfile(profile);
+    if (filter !== undefined && this.mutationExecutions > 0) {
+      this.scheduleWorker(validProfile, 0);
+      return;
+    }
     let retryPending = false;
     try {
       retryPending = await this.exclusive(async () => {

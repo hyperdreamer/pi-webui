@@ -24,6 +24,12 @@ const profile: ActiveAgentProfileDescriptor = {
   sessionDirEnvKeys: ["PI_WEBUI_AGENT_SESSION_DIR"],
 };
 
+const otherProfile: ActiveAgentProfileDescriptor = {
+  ...profile,
+  revision: `sha256:${"c".repeat(64)}`,
+  dir: "/other-agent-state",
+};
+
 function identity(mutationId = "mutation-1"): SkillCatalogMutationIdentity {
   return {
     mutationId,
@@ -714,6 +720,69 @@ describe("SkillCatalogInvalidationOutbox", () => {
     releaseMutation.resolve();
     await expect(execution).resolves.toBe("done");
     outbox.dispose();
+  });
+
+  it("keeps an unfiltered retry worker alive when another profile mutation is active", async () => {
+    const dataDir = await createDataDir();
+    const delays: number[] = [];
+    const callbacks: (() => void)[] = [];
+    const timers: ReturnType<typeof setTimeout>[] = [];
+    let acknowledgementAvailable = false;
+    const acknowledgementCalls: string[] = [];
+    const outbox = new SkillCatalogInvalidationOutbox({
+      dataDir,
+      checkedSettingsAdapter: checkedSettings(),
+      acknowledge: (request) => {
+        acknowledgementCalls.push(request.mutationId);
+        if (request.mutationId === "profile-a" && !acknowledgementAvailable) {
+          return Promise.reject(new Error("sessiond unavailable"));
+        }
+        return Promise.resolve(acknowledged(request.mutationId));
+      },
+      scheduleRetry: (callback, delayMs) => {
+        delays.push(delayMs);
+        callbacks.push(callback);
+        const timer = setTimeout(() => undefined, 60_000);
+        timers.push(timer);
+        return timer;
+      },
+    });
+    const profileAMutation = vi.fn(() => Promise.resolve("profile-a-result"));
+    const profileBStarted = deferred();
+    const releaseProfileB = deferred();
+    const profileBMutation = vi.fn(async () => {
+      profileBStarted.resolve();
+      await releaseProfileB.promise;
+      return "profile-b-result";
+    });
+
+    try {
+      await expect(outbox.executeMutation({ identity: identity("profile-a"), mutate: profileAMutation })).resolves.toBe("profile-a-result");
+      expect(delays).toEqual([1_000]);
+
+      const profileBIdentity = { ...identity("profile-b"), profileIdentity: otherProfile };
+      const profileBExecution = outbox.executeMutation({ identity: profileBIdentity, mutate: profileBMutation });
+      await profileBStarted.promise;
+      acknowledgementAvailable = true;
+
+      const retryCallback = callbacks[0];
+      if (retryCallback === undefined) throw new Error("profile A retry callback was not scheduled");
+      const retryTimer = timers[0];
+      if (retryTimer !== undefined) clearTimeout(retryTimer);
+      retryCallback();
+
+      releaseProfileB.resolve();
+      await expect(profileBExecution).resolves.toBe("profile-b-result");
+      await vi.waitFor(() => {
+        expect(acknowledgementCalls).toEqual(["profile-a", "profile-b", "profile-a"]);
+      }, { timeout: 500, interval: 10 });
+      expect(profileAMutation).toHaveBeenCalledOnce();
+      expect(profileBMutation).toHaveBeenCalledOnce();
+      await expect(outbox.listMutations(profile)).resolves.toEqual([]);
+    } finally {
+      outbox.dispose();
+      for (const timer of timers) clearTimeout(timer);
+    }
   });
 
   it("preserves a retryable pending record across disposal", async () => {

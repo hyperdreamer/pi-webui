@@ -322,6 +322,51 @@ describe("gateway skill catalog invalidation composition", () => {
     }
   });
 
+  it.each(["skills", "pi-packages", "package-plugins"] as const)(
+    "rechecks the generation after the final invalidation inspection for %s",
+    async (route) => {
+      let generation = 0;
+      let listMutationsCalls = 0;
+      const outbox = outboxStore(() => [], () => Promise.resolve());
+      const racingOutbox: SkillCatalogInvalidationOutboxContract = {
+        ...outbox,
+        listMutations: () => {
+          listMutationsCalls += 1;
+          if (listMutationsCalls === 2) generation += 1;
+          return Promise.resolve([]);
+        },
+      };
+      const app = await createApp({
+        daemon: sessionDaemon(() => Promise.resolve({
+          statusCode: 200,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ skills: [] }),
+        })),
+        outbox: racingOutbox,
+        generation: generationStore(() => generation),
+        packages: packagesService(() => Promise.resolve({ packages: [] })),
+        plugins: pluginsService(() => Promise.resolve({
+          packages: [],
+          totals: { extensions: 0, skills: 0, prompts: 0, themes: 0 },
+          diagnostics: [],
+        })),
+      });
+
+      try {
+        const routeUrl = route === "skills"
+          ? `/api/skills?cwd=${encodeURIComponent(cwd)}`
+          : `/api/${route}?cwd=${encodeURIComponent(cwd)}`;
+        const response = await app.inject({ method: "GET", url: routeUrl });
+
+        expect(response.statusCode).toBe(503);
+        expect(response.json()).toMatchObject({ code: "SKILLS_CATALOG_MUTATION_PENDING", retryable: true });
+        expect(listMutationsCalls).toBe(2);
+      } finally {
+        await app.close();
+      }
+    },
+  );
+
   it("drains unresolved records at startup and again after a daemon reconnect", async () => {
     const drain = vi.fn<() => Promise<undefined>>()
       .mockRejectedValueOnce(new Error("sessiond unavailable during startup"))
@@ -345,6 +390,110 @@ describe("gateway skill catalog invalidation composition", () => {
       expect(drain).toHaveBeenCalledTimes(2);
       expect(daemonRequest).toHaveBeenCalledWith("GET", "/health", undefined, undefined);
     } finally {
+      await app.close();
+    }
+  });
+
+  it("retries startup recovery after the initial active-profile lookup fails", async () => {
+    const dataDir = await createDataDir();
+    vi.stubEnv("PI_WEBUI_DATA_DIR", dataDir);
+    const gatewayDigest = "b".repeat(64);
+    let settingsOwnerDigest = "c".repeat(64);
+    const gatewaySettings = checkedSettings(() => gatewayDigest);
+    const sessiondSettings = checkedSettings(() => settingsOwnerDigest);
+    const generations = new FileCatalogGenerationStore({ dataDir, checkedSettingsAdapter: sessiondSettings });
+    const acknowledgements: SkillCatalogInvalidationRequest[] = [];
+    const initialGateway = new SkillCatalogInvalidationOutbox({
+      dataDir,
+      checkedSettingsAdapter: gatewaySettings,
+      acknowledge: () => Promise.reject(new Error("sessiond unavailable")),
+      scheduleRetry: (callback) => setTimeout(callback, 60_000),
+    });
+    const mutate = vi.fn(() => Promise.resolve("installed"));
+    await expect(initialGateway.executeMutation({ identity: packageIdentity("startup-recovery"), mutate })).resolves.toBe("installed");
+    initialGateway.dispose();
+
+    let profileLookups = 0;
+    const provider: ActiveAgentProfileProvider = {
+      getActiveAgentProfile: () => {
+        profileLookups += 1;
+        if (profileLookups === 1) return Promise.resolve({ status: "unavailable", error: "sessiond is starting" });
+        settingsOwnerDigest = gatewayDigest;
+        return Promise.resolve({ status: "available", profile });
+      },
+    };
+    const daemon = sessionDaemon(() => Promise.resolve({ statusCode: 200, headers: {}, body: "{}" }));
+    daemon.acknowledgeSkillCatalogMutation = async (request) => {
+      acknowledgements.push(structuredClone(request));
+      return await generations.acknowledge(request);
+    };
+
+    const app = await buildApp({
+      sessionDaemon: daemon,
+      agentProfileProvider: provider,
+      checkedSettingsAdapter: gatewaySettings,
+      catalogGenerationStore: generations,
+      config: configService(),
+      speechInputSettings: createFakeSpeechInputSettingsService(),
+      clientDist: false,
+      logger: false,
+      hostSpeech: hostSpeech(),
+    });
+
+    try {
+      await vi.waitFor(() => { expect(acknowledgements).toHaveLength(1); }, { timeout: 2_500, interval: 25 });
+      expect(profileLookups).toBeGreaterThanOrEqual(2);
+      expect(mutate).toHaveBeenCalledOnce();
+      expect(await generations.current(profile)).toBe(1);
+      await expect(readStoredRecords(dataDir)).resolves.toEqual([]);
+    } finally {
+      await app.close();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("does not hold unrelated catalog or session responses behind reconnect recovery", async () => {
+    const records = [
+      { ...mutation("FLUSHED"), cwd: "/other-workspace" },
+    ];
+    const recoveryStarted = deferred<undefined>();
+    const releaseRecovery = deferred<undefined>();
+    let allowRecovery = false;
+    const drain = vi.fn(() => {
+      recoveryStarted.resolve(undefined);
+      return releaseRecovery.promise;
+    });
+    const baseOutbox = outboxStore(() => records, drain);
+    const outbox: SkillCatalogInvalidationOutboxContract = {
+      ...baseOutbox,
+      hasUnresolvedMutations: () => Promise.resolve(allowRecovery),
+    };
+    const daemonRequest = vi.fn<SessionProxyDaemon["request"]>(() => Promise.resolve({
+      statusCode: 200,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ok: true }),
+    }));
+    const app = await createApp({
+      daemon: sessionDaemon(daemonRequest),
+      outbox,
+      generation: generationStore(() => 1),
+    });
+
+    try {
+      allowRecovery = true;
+      const catalog = app.inject({ method: "GET", url: `/api/skills?cwd=${encodeURIComponent(cwd)}` });
+      const sessions = app.inject({ method: "GET", url: `/api/sessions?cwd=${encodeURIComponent(cwd)}` });
+      await recoveryStarted.promise;
+      const completed = await Promise.race([
+        Promise.all([catalog, sessions]).then(() => true),
+        new Promise<boolean>((resolve) => { setTimeout(() => { resolve(false); }, 100); }),
+      ]);
+
+      expect(completed).toBe(true);
+      expect((await catalog).statusCode).toBe(200);
+      expect((await sessions).statusCode).toBe(200);
+    } finally {
+      releaseRecovery.resolve(undefined);
       await app.close();
     }
   });
