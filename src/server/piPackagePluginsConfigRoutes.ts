@@ -2,6 +2,9 @@ import type { FastifyInstance, FastifyReply } from "fastify";
 import type { PiPackagePluginAction, PiPackagePluginMutationRequest, PiPackagePluginScope } from "../shared/apiTypes.js";
 import { ActiveAgentProfileAccessError } from "./activeAgentProfileProvider.js";
 import type { PiPackagePluginsConfigService } from "./piPackagePluginsConfigService.js";
+import { PiPackageMutationUncoordinatedError } from "./piPackageService.js";
+import { SkillCatalogMutationUnknownError } from "./skills/skillCatalogInvalidationOutbox.js";
+import { normalizeRequestCwd } from "./workingDirectory.js";
 
 class PiPackagePluginsRequestError extends Error {}
 
@@ -49,8 +52,11 @@ function parseMutationRequest(value: unknown): PiPackagePluginMutationRequest {
 }
 
 function requiredCwd(value: unknown): string {
-  if (typeof value !== "string" || value.trim() === "") throw new PiPackagePluginsRequestError("cwd is required");
-  return value;
+  try {
+    return normalizeRequestCwd(value);
+  } catch (error) {
+    throw new PiPackagePluginsRequestError(errorMessage(error));
+  }
 }
 
 function optionalSource(value: unknown): string | undefined {
@@ -79,6 +85,12 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function sendError(reply: FastifyReply, error: unknown): FastifyReply {
+  if (error instanceof SkillCatalogMutationUnknownError) {
+    return reply.code(503).send({ error: error.message, code: error.code, mutationId: error.mutationId, retryable: error.retryable });
+  }
+  if (error instanceof PiPackageMutationUncoordinatedError) {
+    return reply.code(503).send({ error: error.message, code: error.code, retryable: error.retryable });
+  }
   const status = error instanceof PiPackagePluginsRequestError
     ? 400
     : error instanceof ActiveAgentProfileAccessError

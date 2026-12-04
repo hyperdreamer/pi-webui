@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { basename, dirname, extname, join, relative } from "node:path";
-import { DefaultPackageManager, SettingsManager, type PackageSource } from "@earendil-works/pi-coding-agent";
+import type { PackageSource } from "@earendil-works/pi-coding-agent";
 import type {
   PiPackagePluginDiagnostic,
   PiPackagePluginInfo,
@@ -12,6 +12,9 @@ import type {
   PiPackagePluginsResponse,
 } from "../shared/apiTypes.js";
 import { requireActiveAgentProfile, type ActiveAgentProfileProvider } from "./activeAgentProfileProvider.js";
+import { createPiPackageRuntime, requirePackageMutationContext, type PiPackageMutationContext, type PiPackageMutationCoordinator } from "./piPackageService.js";
+import { CheckedSettingsAdapter } from "./skills/checkedSettingsAdapter.js";
+import { normalizeRequestCwd } from "./workingDirectory.js";
 
 interface ResolvedPackageResource {
   path: string;
@@ -52,6 +55,8 @@ export interface PiPackagePluginsSettingsManager {
   setPackages(packages: PackageSource[]): void;
   setProjectPackages(packages: PackageSource[]): void;
   flush(): Promise<void>;
+  reload(): Promise<void>;
+  drainErrors(): { scope: string; error: Error }[];
 }
 
 export interface PiPackagePluginsRuntime {
@@ -74,92 +79,96 @@ export class DefaultPiPackagePluginsConfigService implements PiPackagePluginsCon
   constructor(
     private readonly agentDir: string,
     private readonly createRuntime: PiPackagePluginsRuntimeFactory = createPiPackagePluginsRuntime,
+    private readonly context?: PiPackageMutationContext,
   ) {}
 
   async list(cwd: string): Promise<PiPackagePluginsResponse> {
-    return await readPlugins(this.createRuntime(requireCwd(cwd), this.agentDir));
+    return await readPlugins(this.createRuntime(normalizeRequestCwd(cwd), this.agentDir));
   }
 
   async mutate(request: PiPackagePluginMutationRequest): Promise<PiPackagePluginsResponse> {
-    const cwd = requireCwd(request.cwd);
-    const runtime = this.createRuntime(cwd, this.agentDir);
+    const cwd = normalizeRequestCwd(request.cwd);
     const scope = request.scope ?? "global";
-
-    switch (request.action) {
-      case "install": {
-        const source = requiredSource(request.source);
-        await runtime.packageManager.installAndPersist(source, scope === "project" ? { local: true } : undefined);
-        break;
-      }
-      case "remove": {
-        const source = requiredSource(request.source);
-        await runtime.packageManager.removeAndPersist(source, scope === "project" ? { local: true } : undefined);
-        break;
-      }
-      case "update": {
-        const source = optionalSource(request.source);
-        await runtime.packageManager.update(source);
-        break;
-      }
-      case "disable":
-        setPackageDisabled(runtime.settingsManager, requiredSource(request.source), scope, true);
-        break;
-      case "enable":
-        setPackageDisabled(runtime.settingsManager, requiredSource(request.source), scope, false);
-        break;
-    }
-
-    // Package-manager setters queue persistence. Flush before resolving again
-    // so the returned workspace state is durable and immediately coherent.
-    await runtime.settingsManager.flush();
+    const action = request.action;
+    const source = action === "update" ? optionalSource(request.source) : requiredSource(request.source);
+    const { coordinator, profileIdentity } = requirePackageMutationContext(this.context);
+    const runtime = await coordinator.executeMutation({
+      identity: {
+        profileIdentity: structuredClone(profileIdentity), cwd,
+        operation: `pi-package-${action}`,
+        packageIdentity: { kind: "pi-package", id: source ?? "*", scope },
+        configurationScope: scope,
+      },
+      mutate: async () => {
+        const runtime = this.createRuntime(cwd, this.agentDir);
+        switch (action) {
+          case "install":
+            await runtime.packageManager.installAndPersist(requiredSource(source), scope === "project" ? { local: true } : undefined);
+            break;
+          case "remove":
+            await runtime.packageManager.removeAndPersist(requiredSource(source), scope === "project" ? { local: true } : undefined);
+            break;
+          case "update":
+            await runtime.packageManager.update(source);
+            break;
+          case "disable":
+            setPackageDisabled(runtime.settingsManager, requiredSource(source), scope, true);
+            break;
+          case "enable":
+            setPackageDisabled(runtime.settingsManager, requiredSource(source), scope, false);
+            break;
+        }
+        await new CheckedSettingsAdapter({ settingsManager: runtime.settingsManager }).flushChecked();
+        return runtime;
+      },
+    });
     return await readPlugins(runtime);
   }
 }
 
-/** Resolves the daemon-selected profile at each operation boundary. */
+/** Resolves and captures the daemon-selected profile at admission. */
 export class ActiveProfilePiPackagePluginsConfigService implements PiPackagePluginsConfigService {
-  private mutationQueue: Promise<void> = Promise.resolve();
-
   constructor(
     private readonly activeAgentProfile: ActiveAgentProfileProvider,
-    private readonly serviceForAgentDir: (agentDir: string) => PiPackagePluginsConfigService,
+    private readonly serviceForAgentDir: (agentDir: string, context: PiPackageMutationContext) => PiPackagePluginsConfigService,
+    private readonly coordinator?: PiPackageMutationCoordinator,
   ) {}
 
   async list(cwd: string): Promise<PiPackagePluginsResponse> {
-    return await this.withActiveService((service) => service.list(cwd));
+    const workspace = normalizeRequestCwd(cwd);
+    const profileIdentity = structuredClone(await requireActiveAgentProfile(this.activeAgentProfile));
+    return await this.serviceForAgentDir(profileIdentity.dir, { profileIdentity, coordinator: this.coordinator }).list(workspace);
   }
 
-  mutate(request: PiPackagePluginMutationRequest): Promise<PiPackagePluginsResponse> {
-    const queuedMutation = this.mutationQueue.then(() => this.withActiveService((service) => service.mutate(request)));
-    this.mutationQueue = queuedMutation.then(
-      () => undefined,
-      () => undefined,
-    );
-    return queuedMutation;
-  }
-
-  private async withActiveService<T>(operation: (service: PiPackagePluginsConfigService) => Promise<T>): Promise<T> {
-    const profile = await requireActiveAgentProfile(this.activeAgentProfile);
-    return await operation(this.serviceForAgentDir(profile.dir));
+  async mutate(request: PiPackagePluginMutationRequest): Promise<PiPackagePluginsResponse> {
+    const captured = { ...request, cwd: normalizeRequestCwd(request.cwd) };
+    const profileIdentity = structuredClone(await requireActiveAgentProfile(this.activeAgentProfile));
+    const context = { profileIdentity, coordinator: this.coordinator };
+    requirePackageMutationContext(context);
+    return await this.serviceForAgentDir(profileIdentity.dir, context).mutate(captured);
   }
 }
 
-export function createActiveProfilePiPackagePluginsConfigService(activeAgentProfile: ActiveAgentProfileProvider): PiPackagePluginsConfigService {
+export function createActiveProfilePiPackagePluginsConfigService(activeAgentProfile: ActiveAgentProfileProvider, coordinator?: PiPackageMutationCoordinator): PiPackagePluginsConfigService {
   return new ActiveProfilePiPackagePluginsConfigService(
     activeAgentProfile,
-    (agentDir) => new DefaultPiPackagePluginsConfigService(agentDir),
+    (agentDir, context) => new DefaultPiPackagePluginsConfigService(agentDir, createPiPackagePluginsRuntime, context),
+    coordinator,
   );
 }
 
 function createPiPackagePluginsRuntime(cwd: string, agentDir: string): PiPackagePluginsRuntime {
-  const settingsManager = SettingsManager.create(cwd, agentDir);
-  const packageManager = new DefaultPackageManager({ cwd, agentDir, settingsManager });
-  return { packageManager, settingsManager };
-}
-
-function requireCwd(cwd: string): string {
-  if (cwd.trim() === "") throw new Error("cwd is required");
-  return cwd;
+  const runtime = createPiPackageRuntime(cwd, agentDir);
+  return {
+    settingsManager: runtime.settingsManager,
+    packageManager: {
+      resolve: (onMissing) => runtime.packageManager.resolve(onMissing),
+      listConfiguredPackages: () => runtime.packageManager.listConfiguredPackages(),
+      installAndPersist: (source, options) => runtime.packageManager.installAndPersist(source, options),
+      removeAndPersist: (source, options) => runtime.packageManager.removeAndPersist(source, options),
+      update: (source) => runtime.update(source),
+    },
+  };
 }
 
 function requiredSource(source: string | undefined): string {

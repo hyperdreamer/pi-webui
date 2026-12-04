@@ -266,6 +266,7 @@ export interface CapturedSessionDaemonRequest {
 
 interface CapturedPiPackageRequest {
   action: "list" | "install" | "remove" | "update";
+  cwd: string;
   source?: string;
   scope?: "user" | "project";
 }
@@ -403,20 +404,20 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 function fakePiPackageService(): PiPackageService {
   const packages: PiPackageInfo[] = [{ source: "npm:@acme/tools", scope: "user", filtered: false, installedPath: "/tmp/pi-tools" }];
   return {
-    list: () => {
-      piPackageRequests.push({ action: "list" });
+    list: (cwd) => {
+      piPackageRequests.push({ action: "list", cwd });
       return Promise.resolve({ packages });
     },
-    install: (source) => {
-      piPackageRequests.push({ action: "install", source });
+    install: (cwd, source) => {
+      piPackageRequests.push({ action: "install", cwd, source });
       return Promise.resolve({ action: "install", source, packages });
     },
-    remove: (source, scope = "user") => {
-      piPackageRequests.push({ action: "remove", source, scope });
+    remove: (cwd, source, scope = "user") => {
+      piPackageRequests.push({ action: "remove", cwd, source, scope });
       return Promise.resolve({ action: "remove", source, scope, removed: true, packages });
     },
-    update: (source) => {
-      piPackageRequests.push({ action: "update", ...(source === undefined ? {} : { source }) });
+    update: (cwd, source) => {
+      piPackageRequests.push({ action: "update", cwd, ...(source === undefined ? {} : { source }) });
       return Promise.resolve({ action: "update", ...(source === undefined ? {} : { source }), packages });
     },
   };

@@ -44,7 +44,7 @@ describe("buildApp active profile composition", () => {
     });
 
     try {
-      const firstPackages = await app.inject({ method: "GET", url: "/api/pi-packages" });
+      const firstPackages = await app.inject({ method: "GET", url: `/api/pi-packages?cwd=${encodeURIComponent(tempDir)}` });
       const firstPlugins = await app.inject({ method: "GET", url: "/api/plugins" });
       expect(firstPackages.statusCode).toBe(200);
       expect(packageSources(firstPackages.json())).toContain(firstPackageDir);
@@ -53,7 +53,7 @@ describe("buildApp active profile composition", () => {
 
       result = { status: "available", profile: activeProfile("b", "second-agent", secondAgentDir) };
 
-      const secondPackages = await app.inject({ method: "GET", url: "/api/pi-packages" });
+      const secondPackages = await app.inject({ method: "GET", url: `/api/pi-packages?cwd=${encodeURIComponent(tempDir)}` });
       const secondPlugins = await app.inject({ method: "GET", url: "/api/plugins" });
       expect(secondPackages.statusCode).toBe(200);
       expect(packageSources(secondPackages.json())).toContain(secondPackageDir);
@@ -80,7 +80,7 @@ describe("buildApp active profile composition", () => {
     });
 
     try {
-      const packages = await app.inject({ method: "GET", url: "/api/pi-packages" });
+      const packages = await app.inject({ method: "GET", url: `/api/pi-packages?cwd=${encodeURIComponent(tempDir)}` });
       const plugins = await app.inject({ method: "GET", url: "/api/plugins" });
       const manifest = await app.inject({ method: "GET", url: "/pi-webui-plugins/manifest.json" });
 
