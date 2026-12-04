@@ -46,7 +46,7 @@ export interface PiPackagePluginsPackageManager {
   listConfiguredPackages(): ConfiguredPackage[];
   installAndPersist(source: string, options?: { local?: boolean }): Promise<void>;
   removeAndPersist(source: string, options?: { local?: boolean }): Promise<boolean>;
-  update(source?: string): Promise<void>;
+  update(source?: string, scope?: PiPackagePluginScope): Promise<void>;
 }
 
 export interface PiPackagePluginsSettingsManager {
@@ -62,6 +62,7 @@ export interface PiPackagePluginsSettingsManager {
 export interface PiPackagePluginsRuntime {
   packageManager: PiPackagePluginsPackageManager;
   settingsManager: PiPackagePluginsSettingsManager;
+  prepareUpdate?(source: string | undefined, scope: PiPackagePluginScope): Promise<() => Promise<void>>;
 }
 
 export type PiPackagePluginsRuntimeFactory = (cwd: string, agentDir: string) => PiPackagePluginsRuntime;
@@ -99,8 +100,15 @@ export class DefaultPiPackagePluginsConfigService implements PiPackagePluginsCon
         packageIdentity: { kind: "pi-package", id: source ?? "*", scope },
         configurationScope: scope,
       },
-      mutate: async () => {
+      prepare: async () => {
         const runtime = this.createRuntime(cwd, this.agentDir);
+        const update = action === "update" ? await runtime.prepareUpdate?.(source, scope) : undefined;
+        const toggle = action === "enable" || action === "disable"
+          ? preparePackageDisabled(runtime.settingsManager, requiredSource(source), scope, action === "disable")
+          : undefined;
+        return { runtime, update, toggle };
+      },
+      mutate: async ({ runtime, update, toggle }) => {
         switch (action) {
           case "install":
             await runtime.packageManager.installAndPersist(requiredSource(source), scope === "project" ? { local: true } : undefined);
@@ -109,13 +117,12 @@ export class DefaultPiPackagePluginsConfigService implements PiPackagePluginsCon
             await runtime.packageManager.removeAndPersist(requiredSource(source), scope === "project" ? { local: true } : undefined);
             break;
           case "update":
-            await runtime.packageManager.update(source);
+            if (update === undefined) await runtime.packageManager.update(source, scope);
+            else await update();
             break;
           case "disable":
-            setPackageDisabled(runtime.settingsManager, requiredSource(source), scope, true);
-            break;
           case "enable":
-            setPackageDisabled(runtime.settingsManager, requiredSource(source), scope, false);
+            toggle?.();
             break;
         }
         await new CheckedSettingsAdapter({ settingsManager: runtime.settingsManager }).flushChecked();
@@ -161,12 +168,16 @@ function createPiPackagePluginsRuntime(cwd: string, agentDir: string): PiPackage
   const runtime = createPiPackageRuntime(cwd, agentDir);
   return {
     settingsManager: runtime.settingsManager,
+    prepareUpdate: (source, scope) => runtime.prepareUpdate(source, scope),
     packageManager: {
       resolve: (onMissing) => runtime.packageManager.resolve(onMissing),
       listConfiguredPackages: () => runtime.packageManager.listConfiguredPackages(),
       installAndPersist: (source, options) => runtime.packageManager.installAndPersist(source, options),
       removeAndPersist: (source, options) => runtime.packageManager.removeAndPersist(source, options),
-      update: (source) => runtime.update(source),
+      update: async (source, scope) => {
+        const update = await runtime.prepareUpdate(source, scope);
+        await update();
+      },
     },
   };
 }
@@ -220,17 +231,17 @@ function disabledPackages(settingsManager: PiPackagePluginsSettingsManager): Map
   return disabled;
 }
 
-function setPackageDisabled(
+function preparePackageDisabled(
   settingsManager: PiPackagePluginsSettingsManager,
   source: string,
   scope: PiPackagePluginScope,
   disabled: boolean,
-): boolean {
+): () => boolean {
   const current = scope === "project"
     ? settingsManager.getProjectSettings().packages ?? []
     : settingsManager.getGlobalSettings().packages ?? [];
   const hasMatchingSource = current.some((entry) => packageSource(entry) === source);
-  if (!hasMatchingSource) return false;
+  if (!hasMatchingSource) return () => false;
   const next = current.map((entry): PackageSource => {
     if (packageSource(entry) !== source) return entry;
     if (disabled) {
@@ -244,9 +255,11 @@ function setPackageDisabled(
     }
     return packageSource(entry);
   });
-  if (scope === "project") settingsManager.setProjectPackages(next);
-  else settingsManager.setPackages(next);
-  return true;
+  return () => {
+    if (scope === "project") settingsManager.setProjectPackages(next);
+    else settingsManager.setPackages(next);
+    return true;
+  };
 }
 
 function addCount(counts: PiPackagePluginResourceCounts, kind: keyof PiPackagePluginResourceCounts): void {

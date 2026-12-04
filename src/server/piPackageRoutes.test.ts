@@ -1,5 +1,6 @@
 import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { piPackagesApi } from "../client/src/api/clients.js";
 import { ActiveAgentProfileAccessError } from "./activeAgentProfileProvider.js";
 import { PiPackageMutationUncoordinatedError, type PiPackageService } from "./piPackageService.js";
 import { SkillCatalogMutationUnknownError } from "./skills/skillCatalogInvalidationOutbox.js";
@@ -20,11 +21,35 @@ beforeEach(async () => {
   app = Fastify({ logger: false });
   registerPiPackageRoutes(app, service);
   registerPiPackageRoutes(app, service, "/api/machines/local");
+  registerPiPackageRoutes(app, service, "/api/machines/:machineId");
   await app.ready();
 });
-afterEach(async () => { await app.close(); });
+afterEach(async () => { vi.unstubAllGlobals(); await app.close(); });
 
 describe("registerPiPackageRoutes", () => {
+  it.each([undefined, "local", "remote a"])("carries the browser workspace through every request for machine %s", async (machineId) => {
+    const cwd = "/workspace with spaces/雪";
+    vi.stubGlobal("document", { baseURI: "https://pi.example.test/nested/" });
+    vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+      const request = new URL(url);
+      const response = await app.inject({
+        method: init?.method === "POST" ? "POST" : "GET",
+        url: request.pathname.replace("/nested", "") + request.search,
+        ...(typeof init?.body === "string" ? { payload: init.body, headers: { "content-type": "application/json" } } : {}),
+      });
+      return new Response(response.payload, { status: response.statusCode, headers: { "content-type": "application/json" } });
+    });
+    await piPackagesApi.packages(cwd, machineId);
+    await piPackagesApi.install(cwd, "npm:tools", machineId);
+    await piPackagesApi.remove(cwd, "npm:tools", "project", machineId);
+    await piPackagesApi.update(cwd, "npm:tools", machineId);
+    await piPackagesApi.update(cwd, undefined, machineId);
+    expect(service.list).toHaveBeenCalledExactlyOnceWith(cwd);
+    expect(service.install).toHaveBeenCalledExactlyOnceWith(cwd, "npm:tools");
+    expect(service.remove).toHaveBeenCalledExactlyOnceWith(cwd, "npm:tools", "project");
+    expect(service.update.mock.calls).toEqual([[cwd, "npm:tools"], [cwd]]);
+  });
+
   it.each(["/api", "/api/machines/local"])("normalizes the workspace across all package routes at %s", async (prefix) => {
     const listed = await app.inject({ method: "GET", url: `${prefix}/pi-packages?cwd=%2Fworkspace%2Fchild%2F..` });
     const installed = await app.inject({ method: "POST", url: `${prefix}/pi-packages/install`, payload: { cwd: "/workspace/child/..", source: " npm:tools " } });

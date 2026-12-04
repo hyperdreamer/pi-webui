@@ -40,9 +40,10 @@ function manager() {
 }
 function coordination(events: string[] = []) {
   const coordinator: PiPackageMutationCoordinator = {
-    async executeMutation({ mutate }) {
+    async executeMutation({ prepare, mutate }) {
+      const prepared = await prepare();
       events.push("persist");
-      const value = await mutate();
+      const value = await mutate(prepared);
       events.push("ack");
       return value;
     },
@@ -67,7 +68,8 @@ async function durableCoordination(events: string[]) {
   outboxes.push(outbox);
   let nextId = 0;
   const coordinator: PiPackageMutationCoordinator = {
-    executeMutation: ({ identity, mutate }) => {
+    executeMutation: async ({ identity, prepare, mutate }) => {
+      const prepared = await prepare();
       nextId += 1;
       const mutationId = `mapping-${String(nextId)}`;
       return outbox.executeMutation({
@@ -76,7 +78,7 @@ async function durableCoordination(events: string[]) {
           const persisted: unknown = JSON.parse(await readFile(path, "utf8"));
           expect(persisted).toMatchObject({ records: [{ identity: { ...identity, mutationId }, state: { kind: "PREPARED", invocationState: "INVOKING" } }] });
           events.push("persist");
-          return await mutate();
+          return await mutate(prepared);
         },
       });
     },
@@ -219,7 +221,10 @@ describe("Pi package mutation coordination", () => {
       expect(stored).toMatchObject({ records: [{ state: { kind: "PREPARED", invocationState: "INVOKING" }, identity: { cwd: "/workspace" } }] });
       throw original;
     });
-    const coordinator: PiPackageMutationCoordinator = { executeMutation: (input) => outbox.executeMutation({ ...input, identity: { ...input.identity, mutationId: "mutation-1" } }) };
+    const coordinator: PiPackageMutationCoordinator = { executeMutation: async ({ identity, prepare, mutate }) => {
+      const prepared = await prepare();
+      return await outbox.executeMutation({ identity: { ...identity, mutationId: "mutation-1" }, mutate: () => mutate(prepared) });
+    } };
     try {
       const result = new DefaultPiPackageService(fake, { profileIdentity: runtimeProfile, coordinator }).update("/workspace", "owner/pkg");
       if (acknowledged) await expect(result).rejects.toBe(original);
@@ -234,6 +239,50 @@ describe("Pi package mutation coordination", () => {
 });
 
 describe("checked package runtime and quiescent updates", () => {
+  it.each(["construction", "initialization", "reload", "global-layer", "project-layer", "view-construction"] as const)("keeps transient %s failures outside durable mutation evidence", async (phase) => {
+    const root = await directory();
+    const agentDir = join(root, "agent");
+    const runtimeProfile = { ...profile, dir: agentDir };
+    const original = new Error(`${phase} failed`);
+    const path = join(root, "outbox.json");
+    const observeChecked = vi.fn((configurationScope: "global" | "project", cwd: string) => Promise.resolve({ configurationScope, cwd, configurationDigest: "a".repeat(64), observedAt: new Date().toISOString() }));
+    const acknowledge = vi.fn(({ mutationId }: { mutationId: string }) => Promise.resolve({ acknowledged: true as const, mutationId, catalogGeneration: 1 }));
+    const outbox = new SkillCatalogInvalidationOutbox({ filePath: path, checkedSettingsAdapter: { flushChecked: () => Promise.resolve(), observeChecked }, acknowledge });
+    outboxes.push(outbox);
+    const coordinator: PiPackageMutationCoordinator = {
+      async executeMutation(input) {
+        const prepared = await input.prepare();
+        return await outbox.executeMutation({ identity: { ...input.identity, mutationId: "setup-failure" }, mutate: () => input.mutate(prepared) });
+      },
+    };
+    const install = vi.spyOn(DefaultPackageManager.prototype, "installAndPersist").mockResolvedValue(undefined);
+    const update = vi.spyOn(DefaultPackageManager.prototype, "update").mockResolvedValue(undefined);
+    if (phase === "construction") vi.spyOn(SettingsManager, "create").mockImplementationOnce(() => { throw original; });
+    if (phase === "initialization") vi.spyOn(SettingsManager.prototype, "drainErrors").mockReturnValueOnce([{ scope: "global", error: original }]);
+    if (phase === "reload") vi.spyOn(SettingsManager.prototype, "reload").mockRejectedValueOnce(original);
+    if (phase === "global-layer") vi.spyOn(SettingsManager.prototype, "getGlobalSettings").mockImplementationOnce(() => { throw original; });
+    if (phase === "project-layer") vi.spyOn(SettingsManager.prototype, "getProjectSettings").mockImplementationOnce(() => { throw original; });
+    if (phase === "view-construction") {
+      await mkdir(agentDir);
+      await writeFile(join(agentDir, "settings.json"), JSON.stringify({ packages: ["npm:tools"] }));
+      vi.spyOn(SettingsManager, "fromStorage").mockImplementationOnce(() => { throw original; });
+    }
+    const service = createDefaultPiPackageService(root, agentDir, { profileIdentity: runtimeProfile, coordinator });
+    const pending = phase === "construction" || phase === "initialization" ? service.install(root, "npm:tools") : service.update(root);
+    await expect(pending).rejects.toThrow(original.message);
+    await outbox.drain(runtimeProfile);
+    expect(install).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(observeChecked).not.toHaveBeenCalled();
+    expect(acknowledge).not.toHaveBeenCalled();
+    expect(outbox.hasPending(runtimeProfile)).toBe(false);
+    const stored: unknown = await readFile(path, "utf8").then((text): unknown => JSON.parse(text)).catch((error: unknown) => {
+      if (error instanceof Error && Reflect.get(error, "code") === "ENOENT") return { records: [] };
+      throw error;
+    });
+    expect(stored).toMatchObject({ records: [] });
+  });
+
   it("drains buffered persistence errors after a resolved flush", async () => {
     const root = await directory();
     const { context } = coordination();
@@ -277,7 +326,10 @@ describe("checked package runtime and quiescent updates", () => {
     const outboxPath = join(root, "outbox.json");
     const acknowledge = vi.fn((request: { mutationId: string }) => Promise.resolve({ acknowledged: true as const, mutationId: request.mutationId, catalogGeneration: 1 }));
     const outbox = new SkillCatalogInvalidationOutbox({ filePath: outboxPath, checkedSettingsAdapter: new CheckedSettingsAdapter(), acknowledge });
-    const coordinator: PiPackageMutationCoordinator = { executeMutation: (input) => outbox.executeMutation({ ...input, identity: { ...input.identity, mutationId: "update-1" } }) };
+    const coordinator: PiPackageMutationCoordinator = { executeMutation: async ({ identity, prepare, mutate }) => {
+      const prepared = await prepare();
+      return await outbox.executeMutation({ identity: { ...identity, mutationId: "update-1" }, mutate: () => mutate(prepared) });
+    } };
     const executeMutation = vi.spyOn(coordinator, "executeMutation");
     let completed = false;
     const pending = createDefaultPiPackageService(root, agentDir, { profileIdentity: runtimeProfile, coordinator }).update(root).finally(() => { completed = true; });

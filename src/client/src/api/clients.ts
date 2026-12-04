@@ -373,18 +373,18 @@ function piPackagePath(endpoint = "", machineId?: string): string {
 }
 
 export const piPackagesApi = {
-  packages: (machineId?: string) => request(piPackagePath("", machineId), parsePiPackagesResponse),
-  install: (source: string, machineId?: string) => {
-    const body: PiPackageInstallRequest = { source };
+  packages: (cwd: string, machineId?: string, signal?: AbortSignal) => request(`${piPackagePath("", machineId)}?${new URLSearchParams({ cwd }).toString()}`, parsePiPackagesResponse, abortable(signal)),
+  install: (cwd: string, source: string, machineId?: string) => {
+    const body: PiPackageInstallRequest = { cwd, source };
     return request(piPackagePath("install", machineId), parsePiPackageMutationResponse, { method: "POST", body: JSON.stringify(body) });
   },
-  remove: (source: string, scope?: PiPackageScope, machineId?: string) => {
-    const body: PiPackageRemoveRequest = scope === undefined ? { source } : { source, scope };
+  remove: (cwd: string, source: string, scope?: PiPackageScope, machineId?: string) => {
+    const body: PiPackageRemoveRequest = scope === undefined ? { cwd, source } : { cwd, source, scope };
     return request(piPackagePath("remove", machineId), parsePiPackageMutationResponse, { method: "POST", body: JSON.stringify(body) });
   },
-  update: (source?: string, machineId?: string) => {
-    const body: PiPackageUpdateRequest | undefined = source === undefined ? undefined : { source };
-    return request(piPackagePath("update", machineId), parsePiPackageMutationResponse, { method: "POST", ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+  update: (cwd: string, source?: string, machineId?: string) => {
+    const body: PiPackageUpdateRequest = source === undefined ? { cwd } : { cwd, source };
+    return request(piPackagePath("update", machineId), parsePiPackageMutationResponse, { method: "POST", body: JSON.stringify(body) });
   },
 };
 

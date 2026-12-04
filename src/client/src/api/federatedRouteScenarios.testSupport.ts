@@ -786,22 +786,22 @@ const piPackagesScenarios = {
   packages: [{
     kind: "machine",
     route: { method: "GET", path: "/pi-packages" },
-    args: (m: string) => [m],
+    args: (m: string) => ["/repo", m],
   }],
   install: [{
     kind: "machine",
     route: { method: "POST", path: "/pi-packages/install" },
-    args: (m: string) => ["npm:@acme/tools", m],
+    args: (m: string) => ["/repo", "npm:@acme/tools", m],
   }],
   remove: [{
     kind: "machine",
     route: { method: "POST", path: "/pi-packages/remove" },
-    args: (m: string) => ["npm:@acme/tools", "user", m],
+    args: (m: string) => ["/repo", "npm:@acme/tools", "user", m],
   }],
   update: [{
     kind: "machine",
     route: { method: "POST", path: "/pi-packages/update" },
-    args: (m: string) => ["npm:@acme/tools", m],
+    args: (m: string) => ["/repo", "npm:@acme/tools", m],
   }],
 } as const satisfies ScenarioTable<typeof piPackagesApi>;
 

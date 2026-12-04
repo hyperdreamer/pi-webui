@@ -1,3 +1,5 @@
+// @vitest-environment jsdom
+import { render } from "lit";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { piPackagesApi, pluginsApi, type PiPackageMutationResponse } from "../api";
 import { SettingsDialog } from "./SettingsDialog";
@@ -9,6 +11,54 @@ afterEach(() => {
 });
 
 describe("settings-dialog Pi package orchestration", () => {
+  it("shows workspace selection guidance and sends no package requests without a workspace", async () => {
+    const packages = vi.spyOn(piPackagesApi, "packages").mockResolvedValue({ packages: [] });
+    const install = vi.spyOn(piPackagesApi, "install").mockRejectedValue(new Error("Unexpected package install"));
+    const dialog = new SettingsDialog();
+    dialog.section = "packages";
+    await callDialogPromise(dialog, "loadPackagesForTarget");
+    expect(packages).not.toHaveBeenCalled();
+    await expect(callDialogPromise(dialog, "installPiPackage", "npm:tools")).rejects.toThrow("Select a workspace");
+    expect(install).not.toHaveBeenCalled();
+    const host = document.createElement("div");
+    render(dialog.render(), host);
+    expect(host.textContent).toContain("Select a workspace");
+  });
+
+  it.each(["/second", undefined])("retires package loads after workspace becomes %s", async (cwd) => {
+    const pending = deferred<{ packages: [] }>();
+    const packages = vi.spyOn(piPackagesApi, "packages").mockReturnValue(pending.promise);
+    const dialog = new SettingsDialog();
+    Reflect.set(dialog, "cwd", "/first");
+    const load = callDialogPromise(dialog, "loadPackagesForTarget");
+    const signal = packages.mock.calls[0]?.[2];
+    Reflect.set(dialog, "cwd", cwd);
+    callDialogUpdated(dialog, new Map([["cwd", "/first"]]));
+    pending.resolve({ packages: [] });
+    await load;
+    expect(signal?.aborted).toBe(true);
+    expect(getDialogProperty(dialog, "packagesResponse")).toBeUndefined();
+    expect(getDialogProperty(dialog, "packageLoading")).toBe(false);
+  });
+
+  it("retires a mutation response after a same-machine workspace switch", async () => {
+    const pending = deferred<PiPackageMutationResponse>();
+    const remove = vi.spyOn(piPackagesApi, "remove").mockReturnValue(pending.promise);
+    const plugins = vi.spyOn(pluginsApi, "plugins");
+    const dialog = new SettingsDialog();
+    Reflect.set(dialog, "cwd", "/first");
+    const mutation = callDialogPromise(dialog, "removePiPackage", "npm:tools", "project");
+    Reflect.set(dialog, "cwd", "/second");
+    callDialogUpdated(dialog, new Map([["cwd", "/first"]]));
+    pending.resolve(packageMutationResponse("remove", [packageInfo("old-workspace")], "npm:tools"));
+    await mutation;
+    expect(remove).toHaveBeenCalledExactlyOnceWith("/first", "npm:tools", "project", "local");
+    expect(plugins).not.toHaveBeenCalled();
+    expect(getDialogProperty(dialog, "packagesResponse")).toBeUndefined();
+    expect(getDialogProperty(dialog, "packageMessage")).toBe("");
+    expect(getDialogProperty(dialog, "saving")).toBe(false);
+  });
+
   it("loads package data from the selected machine and ignores stale target responses", async () => {
     const remotePackages = { packages: [packageInfo("npm:@acme/tools")] };
     const staleLoad = deferred<typeof remotePackages>();
@@ -16,9 +66,10 @@ describe("settings-dialog Pi package orchestration", () => {
     const dialog = new SettingsDialog();
     dialog.machine = remoteMachine;
     dialog.machineRuntime = runtimeWithPackageManagement;
+    Reflect.set(dialog, "cwd", "/remote/workspace");
 
     const loadPromise = callDialogPromise(dialog, "loadPackagesForTarget");
-    expect(packagesSpy.mock.calls).toEqual([["remote-a"]]);
+    expect(packagesSpy.mock.calls[0]?.slice(0, 2)).toEqual(["/remote/workspace", "remote-a"]);
     expect(getDialogProperty(dialog, "packageLoading")).toBe(true);
 
     dialog.machine = secondRemoteMachine;
@@ -40,10 +91,11 @@ describe("settings-dialog Pi package orchestration", () => {
     const dialog = new SettingsDialog();
     dialog.machine = remoteMachine;
     dialog.machineRuntime = runtimeWithPackageManagement;
+    Reflect.set(dialog, "cwd", "/remote/workspace");
 
     const installPromise = callDialogPromise(dialog, "installPiPackage", "npm:@acme/new-tools");
 
-    expect(installSpy.mock.calls).toEqual([["npm:@acme/new-tools", "remote-a"]]);
+    expect(installSpy.mock.calls).toEqual([["/remote/workspace", "npm:@acme/new-tools", "remote-a"]]);
     expect(getDialogProperty(dialog, "saving")).toBe(true);
     expect(getDialogProperty(dialog, "packageOperation")).toEqual({ kind: "install", source: "npm:@acme/new-tools" });
 
@@ -65,10 +117,11 @@ describe("settings-dialog Pi package orchestration", () => {
     const updateSpy = vi.spyOn(piPackagesApi, "update").mockResolvedValue(packageMutationResponse("update", updatedPackages));
     const pluginsSpy = vi.spyOn(pluginsApi, "plugins").mockResolvedValue(refreshedPlugins);
     const dialog = new SettingsDialog();
+    Reflect.set(dialog, "cwd", "/local/workspace");
 
     await callDialogPromise(dialog, "updatePiPackage");
 
-    expect(updateSpy.mock.calls).toEqual([[undefined, "local"]]);
+    expect(updateSpy.mock.calls).toEqual([["/local/workspace", undefined, "local"]]);
     expect(pluginsSpy.mock.calls).toEqual([[]]);
     expect(getDialogProperty(dialog, "packagesResponse")).toEqual({ packages: updatedPackages });
     expect(getDialogProperty(dialog, "pluginsResponse")).toBe(refreshedPlugins);

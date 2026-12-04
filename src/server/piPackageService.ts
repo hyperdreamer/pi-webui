@@ -9,9 +9,11 @@ import { normalizeRequestCwd } from "./workingDirectory.js";
 
 /** The gateway coordinator allocates mutationId and delegates to the durable outbox. */
 export interface PiPackageMutationCoordinator {
-  executeMutation<T>(input: {
+  executeMutation<T, Prepared>(input: {
     identity: Omit<SkillCatalogMutationIdentity, "mutationId">;
-    mutate: () => Promise<T>;
+    /** Run checked setup under shared serialization, before entering the outbox invocation fence. */
+    prepare: () => Promise<Prepared>;
+    mutate: (prepared: Prepared) => Promise<T>;
   }): Promise<T>;
 }
 
@@ -41,6 +43,7 @@ export interface PiPackageManagerPort {
   installAndPersist(source: string, options?: { local?: boolean }): Promise<void>;
   removeAndPersist(source: string, options?: { local?: boolean }): Promise<boolean>;
   update(source?: string): Promise<void>;
+  prepareMutation?(action: PiPackageMutationAction, source?: string): Promise<void>;
   flushChecked(): Promise<void>;
 }
 
@@ -113,19 +116,20 @@ export class DefaultPiPackageService implements PiPackageService {
   }
 
   async update(cwd: string, source?: string): Promise<PiPackageMutationResponse> {
-    await this.execute(cwd, "update", source ?? "*", "user", async () => { await this.manager.update(source); });
+    await this.execute(cwd, "update", source, "user", async () => { await this.manager.update(source); });
     return this.mutationResponse("update", source === undefined ? {} : { source });
   }
 
-  private async execute<T>(cwd: string, action: PiPackageMutationAction, source: string, scope: PiPackageScope, mutate: () => Promise<T>): Promise<T> {
+  private async execute<T>(cwd: string, action: PiPackageMutationAction, source: string | undefined, scope: PiPackageScope, mutate: () => Promise<T>): Promise<T> {
     const workspace = normalizeRequestCwd(cwd);
     const { coordinator, profileIdentity } = requirePackageMutationContext(this.context);
     return await coordinator.executeMutation({
       identity: {
         profileIdentity: structuredClone(profileIdentity),
-        operation: `pi-package-${action}`, packageIdentity: { kind: "pi-package", id: source, scope },
+        operation: `pi-package-${action}`, packageIdentity: { kind: "pi-package", id: source ?? "*", scope },
         cwd: workspace, configurationScope: scope === "project" ? "project" : "global",
       },
+      prepare: async () => { await this.manager.prepareMutation?.(action, source); },
       mutate: async () => {
         const result = await mutate();
         await this.manager.flushChecked();
@@ -153,14 +157,22 @@ export function createActiveProfilePiPackageService(activeAgentProfile: ActiveAg
 export function createDefaultPiPackageService(cwd: string, agentDir: string, context?: PiPackageMutationContext): PiPackageService {
   const workspace = normalizeRequestCwd(cwd);
   let runtime: ReturnType<typeof createPiPackageRuntime> | undefined;
-  // Read settings only after the coordinator admits this request. A queued
-  // request must observe package configuration persisted by its predecessor.
+  let preparedUpdate: (() => Promise<void>) | undefined;
+  // The coordinator serializes preparation with earlier mutations, before the
+  // outbox persists INVOKING. Setup failures cannot authenticate an invocation.
   const getRuntime = () => runtime ??= createPiPackageRuntime(workspace, agentDir);
   return new DefaultPiPackageService({
     listConfiguredPackages: () => getRuntime().packageManager.listConfiguredPackages(),
     installAndPersist: (source, options) => getRuntime().packageManager.installAndPersist(source, options),
     removeAndPersist: (source, options) => getRuntime().packageManager.removeAndPersist(source, options),
-    update: (source) => getRuntime().update(source),
+    prepareMutation: async (action, source) => {
+      const runtime = getRuntime();
+      if (action === "update") preparedUpdate = await runtime.prepareUpdate(source);
+    },
+    update: async () => {
+      if (preparedUpdate === undefined) throw new Error("Pi package update was not prepared");
+      await preparedUpdate();
+    },
     flushChecked: () => getRuntime().checkedSettings.flushChecked(),
   }, context);
 }
@@ -173,7 +185,7 @@ export function createPiPackageRuntime(cwd: string, agentDir: string) {
   const packageManager = new DefaultPackageManager({ cwd, agentDir, settingsManager });
   return {
     packageManager, settingsManager, checkedSettings,
-    update: async (source?: string) => {
+    prepareUpdate: async (source?: string, selectedScope?: "global" | "project") => {
       await settingsManager.reload();
       checkPackageSettingsErrors(settingsManager);
       // Reject unreadable or malformed layers before using their SDK default values.
@@ -184,19 +196,16 @@ export function createPiPackageRuntime(cwd: string, agentDir: string) {
       const projectSettings = settingsManager.getProjectSettings();
       checkPackageSettingsErrors(settingsManager);
       const entries = [
-        ...(globalSettings.packages ?? []).map((entry) => ({ entry, scope: "user" as const })),
-        ...(projectSettings.packages ?? []).map((entry) => ({ entry, scope: "project" as const })),
+        ...(selectedScope === "project" ? [] : (globalSettings.packages ?? []).map((entry) => ({ entry, scope: "user" as const }))),
+        ...(selectedScope === "global" ? [] : (projectSettings.packages ?? []).map((entry) => ({ entry, scope: "project" as const }))),
       ];
-      let matched = false;
+      const updates: { worker: DefaultPackageManager; source: string; checkedView: CheckedSettingsAdapter }[] = [];
       for (const { entry, scope } of entries) {
         // A storage-backed view retains project scope while prohibiting writes.
-        const view = SettingsManager.fromStorage({ withLock: (layer, read) => {
-          const layerSettings = layer === "global" ? globalSettings : projectSettings;
-          const packages = (scope === "user" ? "global" : "project") === layer ? [entry] : [];
-          const serialized = JSON.stringify({ ...layerSettings, packages });
-          const write = read(serialized);
-          if (write !== undefined) throw new Error("Package update settings view is read-only");
-        } });
+        const view = readOnlyPackageSettings(
+          { ...globalSettings, packages: scope === "user" ? [entry] : [] },
+          { ...projectSettings, packages: scope === "project" ? [entry] : [] },
+        );
         const worker = new DefaultPackageManager({ cwd, agentDir, settingsManager: view });
         const configuredSource = packageSource(entry);
         const configuredIdentity = sdkPackageIdentity(worker, configuredSource, scope);
@@ -204,24 +213,40 @@ export function createPiPackageRuntime(cwd: string, agentDir: string) {
         // relative source belongs to its original settings layer.
         const updateSource = source ?? (configuredIdentity.startsWith("local:") ? configuredIdentity.slice(6) : configuredSource);
         if (source !== undefined && sdkPackageIdentity(worker, source) !== configuredIdentity) continue;
-        matched = true;
-        const checkedView = new CheckedSettingsAdapter({ settingsManager: view });
-        try {
-          await worker.update(updateSource);
-        } catch (error) {
-          // Settle buffered view writes while preserving the first worker error.
-          await checkedView.flushChecked().catch(() => undefined);
-          throw error;
+        updates.push({ worker, source: updateSource, checkedView: new CheckedSettingsAdapter({ settingsManager: view }) });
+      }
+      // Keep the SDK diagnostic scoped too, so a missing source in the selected
+      // layer cannot fall through to a worker in another layer.
+      const diagnosticSettings = readOnlyPackageSettings(
+        { ...globalSettings, packages: selectedScope === "project" ? [] : globalSettings.packages ?? [] },
+        { ...projectSettings, packages: selectedScope === "global" ? [] : projectSettings.packages ?? [] },
+      );
+      const diagnosticManager = new DefaultPackageManager({ cwd, agentDir, settingsManager: diagnosticSettings });
+      return async () => {
+        for (const { worker, source: updateSource, checkedView } of updates) {
+          try {
+            await worker.update(updateSource);
+          } catch (error) {
+            // Settle buffered view writes while preserving the first worker error.
+            await checkedView.flushChecked().catch(() => undefined);
+            throw error;
+          }
+          await checkedView.flushChecked();
         }
-        await checkedView.flushChecked();
-      }
-      if (source !== undefined && !matched) {
-        // Identity checks proved there are no workers to start. Let Pi produce
-        // its original missing-source diagnostic, including source suggestions.
-        await packageManager.update(source);
-      }
+        if (source !== undefined && updates.length === 0) await diagnosticManager.update(source);
+      };
     },
   };
+}
+
+function readOnlyPackageSettings(globalSettings: ReturnType<SettingsManager["getGlobalSettings"]>, projectSettings: ReturnType<SettingsManager["getProjectSettings"]>): SettingsManager {
+  const view = SettingsManager.fromStorage({ withLock: (layer, read) => {
+    const serialized = JSON.stringify(layer === "global" ? globalSettings : projectSettings);
+    const write = read(serialized);
+    if (write !== undefined) throw new Error("Package update settings view is read-only");
+  } });
+  checkPackageSettingsErrors(view);
+  return view;
 }
 
 function packageSource(entry: PackageSource): string {

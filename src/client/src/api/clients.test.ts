@@ -665,24 +665,24 @@ describe("Pi package API", () => {
       jsonResponse({ action: "update", packages }),
     ]);
 
-    await expect(piPackagesApi.packages()).resolves.toEqual({ packages });
-    await piPackagesApi.install("npm:@acme/new-tools");
-    await piPackagesApi.remove("../project-tools", "project");
-    await piPackagesApi.update("npm:@acme/tools");
-    await piPackagesApi.update();
+    await expect(piPackagesApi.packages("/repo with spaces")).resolves.toEqual({ packages });
+    await piPackagesApi.install("/repo with spaces", "npm:@acme/new-tools");
+    await piPackagesApi.remove("/repo with spaces", "../project-tools", "project");
+    await piPackagesApi.update("/repo with spaces", "npm:@acme/tools");
+    await piPackagesApi.update("/repo with spaces");
 
     expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([
-      "https://pi.example.test/api/pi-packages",
+      "https://pi.example.test/api/pi-packages?cwd=%2Frepo+with+spaces",
       "https://pi.example.test/api/pi-packages/install",
       "https://pi.example.test/api/pi-packages/remove",
       "https://pi.example.test/api/pi-packages/update",
       "https://pi.example.test/api/pi-packages/update",
     ]);
     expect(fetchCall(fetchMock, 1)[1]?.method).toBe("POST");
-    expect(JSON.parse(requestBody(fetchCall(fetchMock, 1)[1]))).toEqual({ source: "npm:@acme/new-tools" });
-    expect(JSON.parse(requestBody(fetchCall(fetchMock, 2)[1]))).toEqual({ source: "../project-tools", scope: "project" });
-    expect(JSON.parse(requestBody(fetchCall(fetchMock, 3)[1]))).toEqual({ source: "npm:@acme/tools" });
-    expect(fetchCall(fetchMock, 4)[1]?.body).toBeUndefined();
+    expect(JSON.parse(requestBody(fetchCall(fetchMock, 1)[1]))).toEqual({ cwd: "/repo with spaces", source: "npm:@acme/new-tools" });
+    expect(JSON.parse(requestBody(fetchCall(fetchMock, 2)[1]))).toEqual({ cwd: "/repo with spaces", source: "../project-tools", scope: "project" });
+    expect(JSON.parse(requestBody(fetchCall(fetchMock, 3)[1]))).toEqual({ cwd: "/repo with spaces", source: "npm:@acme/tools" });
+    expect(JSON.parse(requestBody(fetchCall(fetchMock, 4)[1]))).toEqual({ cwd: "/repo with spaces" });
   });
 
   it("uses machine-scoped Pi package-management routes when a machine id is provided", async () => {
@@ -695,22 +695,22 @@ describe("Pi package API", () => {
       jsonResponse({ action: "update", packages }),
     ]);
 
-    await expect(piPackagesApi.packages("local")).resolves.toEqual({ packages });
-    await expect(piPackagesApi.packages("remote a")).resolves.toEqual({ packages });
-    await piPackagesApi.install("npm:@acme/new-tools", "remote a");
-    await piPackagesApi.remove("../project-tools", undefined, "remote a");
-    await piPackagesApi.update(undefined, "remote a");
+    await expect(piPackagesApi.packages("/repo", "local")).resolves.toEqual({ packages });
+    await expect(piPackagesApi.packages("/repo", "remote a")).resolves.toEqual({ packages });
+    await piPackagesApi.install("/repo", "npm:@acme/new-tools", "remote a");
+    await piPackagesApi.remove("/repo", "../project-tools", undefined, "remote a");
+    await piPackagesApi.update("/repo", undefined, "remote a");
 
     expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([
-      "https://pi.example.test/api/machines/local/pi-packages",
-      "https://pi.example.test/api/machines/remote%20a/pi-packages",
+      "https://pi.example.test/api/machines/local/pi-packages?cwd=%2Frepo",
+      "https://pi.example.test/api/machines/remote%20a/pi-packages?cwd=%2Frepo",
       "https://pi.example.test/api/machines/remote%20a/pi-packages/install",
       "https://pi.example.test/api/machines/remote%20a/pi-packages/remove",
       "https://pi.example.test/api/machines/remote%20a/pi-packages/update",
     ]);
-    expect(JSON.parse(requestBody(fetchCall(fetchMock, 2)[1]))).toEqual({ source: "npm:@acme/new-tools" });
-    expect(JSON.parse(requestBody(fetchCall(fetchMock, 3)[1]))).toEqual({ source: "../project-tools" });
-    expect(fetchCall(fetchMock, 4)[1]?.body).toBeUndefined();
+    expect(JSON.parse(requestBody(fetchCall(fetchMock, 2)[1]))).toEqual({ cwd: "/repo", source: "npm:@acme/new-tools" });
+    expect(JSON.parse(requestBody(fetchCall(fetchMock, 3)[1]))).toEqual({ cwd: "/repo", source: "../project-tools" });
+    expect(JSON.parse(requestBody(fetchCall(fetchMock, 4)[1]))).toEqual({ cwd: "/repo" });
   });
 });
 

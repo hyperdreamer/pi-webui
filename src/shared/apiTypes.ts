@@ -551,16 +551,19 @@ export interface PiPackagesResponse {
 }
 
 export interface PiPackageInstallRequest {
+  cwd: string;
   source: string;
 }
 
 export interface PiPackageRemoveRequest {
+  cwd: string;
   source: string;
   /** Optional known scope from a listed package; not an install-location picker. */
   scope?: PiPackageScope;
 }
 
 export interface PiPackageUpdateRequest {
+  cwd: string;
   /** Omit to update all configured Pi packages. */
   source?: string;
 }
