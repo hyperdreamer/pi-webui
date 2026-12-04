@@ -90,6 +90,40 @@ describe("plugins-config-dialog machine and workspace targeting", () => {
     expect(Reflect.get(dialog, "actionError")).toBe("Cannot reload while the session is active.");
   });
 
+  it.each(["enable", "disable"] as const)("notifies the host after an acknowledged package %s", async (action) => {
+    const response = { packages: [plugin], totals: plugin.counts, diagnostics: [] };
+    const onPackageMutationAcknowledged = vi.fn().mockResolvedValue(undefined);
+    const dialog = new PluginsConfigDialog();
+    dialog.cwd = cwd;
+    dialog.pluginsApi = {
+      list: vi.fn().mockResolvedValue(response),
+      mutate: vi.fn().mockResolvedValue(response),
+    };
+    Reflect.set(dialog, "onPackageMutationAcknowledged", onPackageMutationAcknowledged);
+
+    await callDialogPromise(dialog, "runAction", action, plugin);
+
+    expect(onPackageMutationAcknowledged).toHaveBeenCalledOnce();
+  });
+
+  it("does not notify the host after a rejected or non-toggle package mutation", async () => {
+    const onPackageMutationAcknowledged = vi.fn();
+    const dialog = new PluginsConfigDialog();
+    dialog.cwd = cwd;
+    dialog.pluginsApi = {
+      list: vi.fn(),
+      mutate: vi.fn().mockRejectedValue(new Error("gateway did not acknowledge")),
+    };
+    Reflect.set(dialog, "onPackageMutationAcknowledged", onPackageMutationAcknowledged);
+
+    await callDialogPromise(dialog, "runAction", "disable", plugin);
+    expect(onPackageMutationAcknowledged).not.toHaveBeenCalled();
+
+    dialog.pluginsApi.mutate = vi.fn().mockResolvedValue({ packages: [plugin], totals: plugin.counts, diagnostics: [] });
+    await callDialogPromise(dialog, "runAction", "update", plugin);
+    expect(onPackageMutationAcknowledged).not.toHaveBeenCalled();
+  });
+
   it("selects a locally normalized package by its installed path after installation", async () => {
     const localSource = "/work/project-a/local-tools";
     const locallyConfigured = { ...plugin, source: "../local-tools", installedPath: localSource };

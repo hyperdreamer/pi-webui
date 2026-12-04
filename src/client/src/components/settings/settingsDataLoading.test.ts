@@ -74,35 +74,41 @@ describe("settings data loading helpers", () => {
     expect(result.error).toBe("Failed to load settings: PI WEBUI plugins: plugin scan failed");
   });
 
-  it("loads Pi packages for the selected target with package-scoped errors", async () => {
-    const requestedTargets: string[] = [];
-    const success = await loadPiPackagesData(remoteTarget, (targetId) => {
-      requestedTargets.push(targetId);
+  it("loads Pi packages with the selected canonical workspace and machine identity", async () => {
+    const requestedTargets: { cwd: string; targetId: string }[] = [];
+    const cwd = "/remote workspace";
+    const loadPackages = (workspacePath: string, targetId: string): Promise<PiPackagesResponse> => {
+      requestedTargets.push({ cwd: workspacePath, targetId });
       return Promise.resolve(packagesResponse);
-    });
-    const failure = await loadPiPackagesData(remoteTarget, (targetId) => {
-      requestedTargets.push(targetId);
+    };
+    const success = await loadPiPackagesData(remoteTarget, cwd, loadPackages);
+    const failure = await loadPiPackagesData(remoteTarget, cwd, (workspacePath, targetId) => {
+      requestedTargets.push({ cwd: workspacePath, targetId });
       return Promise.reject(new Error("Remote machine unavailable"));
     });
 
-    expect(requestedTargets).toEqual(["remote-a", "remote-a"]);
+    expect(requestedTargets).toEqual([
+      { cwd, targetId: "remote-a" },
+      { cwd, targetId: "remote-a" },
+    ]);
     expect(success).toEqual({ packagesResponse, error: "" });
     expect(failure.packagesResponse).toBeUndefined();
     expect(failure.error).toBe("Failed to load Pi packages from Lab Mac (remote machine): Could not reach Lab Mac for Pi package management. Check the machine connection and try again.");
   });
 
   it("skips package listing only when runtime data confirms package management is unsupported", async () => {
-    const requestedTargets: string[] = [];
-    const loadPackages = vi.fn((targetId: string) => {
-      requestedTargets.push(targetId);
+    const requestedTargets: { cwd: string; targetId: string }[] = [];
+    const cwd = "/remote workspace";
+    const loadPackages = vi.fn((workspacePath: string, targetId: string) => {
+      requestedTargets.push({ cwd: workspacePath, targetId });
       return Promise.resolve(packagesResponse);
     });
 
-    const blocked = await loadPiPackagesData(remoteTarget, loadPackages, unsupportedPackageManagement);
-    const unknown = await loadPiPackagesData(remoteTarget, loadPackages, { state: "unknown" });
+    const blocked = await loadPiPackagesData(remoteTarget, cwd, loadPackages, unsupportedPackageManagement);
+    const unknown = await loadPiPackagesData(remoteTarget, cwd, loadPackages, { state: "unknown" });
 
     expect(blocked).toEqual({ error: unsupportedPackageManagement.message, skipped: true });
     expect(unknown).toEqual({ packagesResponse, error: "" });
-    expect(requestedTargets).toEqual(["remote-a"]);
+    expect(requestedTargets).toEqual([{ cwd, targetId: "remote-a" }]);
   });
 });

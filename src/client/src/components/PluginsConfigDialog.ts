@@ -38,6 +38,7 @@ export class PluginsConfigDialog extends LitElement {
   @property({ attribute: false }) sessionsApi: SessionsApi = sessionsApi;
   @property({ attribute: false }) onClose?: () => void;
   @property({ attribute: false }) onReloaded?: () => void | Promise<void>;
+  @property({ attribute: false }) onPackageMutationAcknowledged?: () => void | Promise<void>;
 
   @state() private data: PiPackagePluginsResponse | undefined;
   @state() private loading = true;
@@ -341,6 +342,7 @@ export class PluginsConfigDialog extends LitElement {
       } else {
         this.actionMessage = actionMessage(action);
       }
+      if (action === "enable" || action === "disable") await this.onPackageMutationAcknowledged?.();
     } catch (error) {
       if (this.isCurrentTarget(target)) this.actionError = errorMessage(error);
     } finally {

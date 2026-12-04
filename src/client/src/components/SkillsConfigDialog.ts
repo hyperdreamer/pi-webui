@@ -32,6 +32,7 @@ export class SkillsConfigDialog extends LitElement {
   @property({ type: String }) cwd = "";
   @property({ attribute: false }) skillsApi: SkillsConfigApi = skillsConfigApi;
   @property({ attribute: false }) onClose?: () => void;
+  @property({ attribute: false }) onSkillsChanged?: () => void | Promise<void>;
 
   @state() private skills: SkillInfo[] = [];
   @state() private loading = true;
@@ -352,6 +353,7 @@ export class SkillsConfigDialog extends LitElement {
       await this.skillsApi.toggle({ cwd: target.cwd, filePath: skill.filePath, disableModelInvocation }, target.machineId);
       if (!this.isCurrentTarget(target)) return;
       this.skills = this.skills.map((item) => item.filePath === skill.filePath ? { ...item, disableModelInvocation } : item);
+      await this.onSkillsChanged?.();
     } catch (error) {
       if (this.isCurrentTarget(target)) this.saveError = errorMessage(error);
     } finally {
@@ -389,6 +391,8 @@ export class SkillsConfigDialog extends LitElement {
       if (!this.isCurrentTarget(target)) return;
       this.newlyInstalledKeys = setWith(this.newlyInstalledKeys, installKey(scope, packageName));
       await this.loadSkills();
+      if (!this.isCurrentTarget(target)) return;
+      await this.onSkillsChanged?.();
     } catch (error) {
       if (this.isCurrentTarget(target)) this.installError = errorMessage(error);
     } finally {
@@ -458,6 +462,7 @@ export class SkillsConfigDialog extends LitElement {
           ...(versionHash === undefined ? {} : { currentVersion: versionHash, latestVersion: versionHash }),
         },
       };
+      await this.onSkillsChanged?.();
     } catch (error) {
       if (this.isCurrentTarget(target)) this.updateError = errorMessage(error);
     } finally {

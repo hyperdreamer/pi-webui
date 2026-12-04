@@ -1,12 +1,13 @@
 import { html, type TemplateResult } from "lit";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { sessionsApi, type Machine, type Project, type Workspace } from "../api";
+import { sessionsApi, skillsConfigApi, type Machine, type Project, type SessionInfo, type Workspace } from "../api";
 import { SessionLinksController } from "../controllers/sessionLinksController";
+import { SkillsConfigDialog } from "./SkillsConfigDialog";
 import { initialAppState, type AppState } from "../appState";
 import type { ActivityRailDisplayItem } from "../plugins/activityRail";
 import { PluginRegistry } from "../plugins/registry";
 import type { ActivityRailContext, PluginRuntimeContext, PluginSessionLink, QualifiedActivityRailContribution, QualifiedContributionId } from "../plugins/types";
-import { isTemplateResult, templateValueAfterMarker } from "../templateInspection.testSupport";
+import { isTemplateResult, templateValueAfterMarker, templateValuesAfterMarker } from "../templateInspection.testSupport";
 import { PiWebUiApp } from "./PiWebUiApp";
 
 const project: Project = { id: "project-a", name: "Project A", path: "/work/project-a", createdAt: "now" };
@@ -34,6 +35,85 @@ afterEach(() => {
 });
 
 describe("PiWebUiApp activity rail orchestration", () => {
+  it("wires the skill and package mutation callbacks to the current Project Manager controller", () => {
+    const app = createApp();
+    Reflect.set(app, "getBoundingClientRect", () => ({ width: 1200 }));
+    setAppState(app, selectedActivityState());
+    Reflect.set(app, "skillsConfigDialogOpen", true);
+    Reflect.set(app, "pluginsConfigDialogOpen", true);
+    Reflect.set(app, "settingsSection", "packages");
+    const staleRefresh = vi.fn().mockResolvedValue(undefined);
+    Reflect.set(app, "projectManagerSkill", { refresh: staleRefresh });
+
+    const template = app.render();
+    const skillsChanged = templateValueAfterMarker(template, ".onSkillsChanged=");
+    const packageMutationCallbacks = templateValuesAfterMarker(template, ".onPackageMutationAcknowledged=");
+    if (!isVoidCallback(skillsChanged) || packageMutationCallbacks.length !== 2 || !packageMutationCallbacks.every(isVoidCallback)) {
+      throw new Error("PiWebUiApp did not render all skill-catalog mutation callbacks");
+    }
+
+    const currentRefresh = vi.fn().mockResolvedValue(undefined);
+    Reflect.set(app, "projectManagerSkill", { refresh: currentRefresh });
+    skillsChanged();
+    for (const callback of packageMutationCallbacks) callback();
+
+    expect(staleRefresh).not.toHaveBeenCalled();
+    expect(currentRefresh).toHaveBeenCalledTimes(3);
+  });
+
+  it("performs one trailing Project Manager catalog read after a successful skills install", async () => {
+    vi.stubGlobal("document", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    const listSkills = vi.spyOn(skillsConfigApi, "list").mockResolvedValue({ skills: [] });
+    let resolveInstall: ((value: Awaited<ReturnType<typeof skillsConfigApi.install>>) => void) | undefined;
+    const pendingInstall = new Promise<Awaited<ReturnType<typeof skillsConfigApi.install>>>((resolve) => { resolveInstall = resolve; });
+    const install = vi.spyOn(skillsConfigApi, "install").mockReturnValue(pendingInstall);
+    const app = createApp();
+    Reflect.set(app, "getBoundingClientRect", () => ({ width: 1200 }));
+    const selectedSession: SessionInfo = {
+      id: "session-a",
+      cwd: workspace.path,
+      path: "/sessions/session-a.jsonl",
+      created: "now",
+      modified: "now",
+      messageCount: 0,
+      firstMessage: "",
+    };
+    setAppState(app, { ...selectedActivityState(), selectedSession });
+    Reflect.set(app, "skillsConfigDialogOpen", true);
+    const connectSelectedFeatures: unknown = Reflect.get(app, "connectSelectedFeatures");
+    if (typeof connectSelectedFeatures !== "function") throw new Error("PiWebUiApp selected-feature connection is unavailable");
+    connectSelectedFeatures.call(app);
+
+    const controller: unknown = Reflect.get(app, "projectManagerSkill");
+    if (!isProjectManagerSkillController(controller)) throw new Error("PiWebUiApp Project Manager controller is unavailable");
+    const refresh = vi.spyOn(controller, "refresh");
+    await refresh();
+    refresh.mockClear();
+    const listStart = listSkills.mock.calls.length;
+
+    const callback = templateValueAfterMarker(app.render(), ".onSkillsChanged=");
+    if (!isVoidCallback(callback)) throw new Error("PiWebUiApp did not wire the skills mutation callback");
+    const dialog = new SkillsConfigDialog();
+    dialog.machine = remoteMachine;
+    dialog.cwd = workspace.path;
+    dialog.skillsApi = skillsConfigApi;
+    Reflect.set(dialog, "onSkillsChanged", callback);
+    const mutation = callSkillsDialogPromise(dialog, "installSkill", "owner/repo@testing");
+
+    expect(install).toHaveBeenCalledExactlyOnceWith({ cwd: workspace.path, package: "owner/repo@testing", scope: "global" }, remoteMachine.id);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(listSkills.mock.calls.slice(listStart)).toEqual([]);
+
+    if (resolveInstall === undefined) throw new Error("Skills install response resolver was unavailable");
+    resolveInstall({ success: true });
+    await mutation;
+
+    expect(refresh).toHaveBeenCalledOnce();
+    const trailingCatalogReads = listSkills.mock.calls.slice(listStart).filter(([, , signal]) => signal instanceof AbortSignal);
+    expect(trailingCatalogReads).toHaveLength(1);
+    expect(trailingCatalogReads[0]).toEqual([workspace.path, remoteMachine.id, expect.any(AbortSignal)]);
+  });
+
   it("opens a visible plugin activity and restores its origin focus after closing", async () => {
     const app = createApp();
     registerActivityPlugin(app);
@@ -546,6 +626,19 @@ function renderActiveActivity(app: PiWebUiApp): void {
   const active = activeActivityRailItem(app);
   active.activity.render(active.context);
 }
+
+async function callSkillsDialogPromise(dialog: SkillsConfigDialog, methodName: string, ...args: readonly unknown[]): Promise<void> {
+  const method: unknown = Reflect.get(dialog, methodName);
+  if (typeof method !== "function") throw new Error(`SkillsConfigDialog.${methodName} is not callable`);
+  const result: unknown = method.call(dialog, ...args);
+  if (!(result instanceof Promise)) throw new Error(`SkillsConfigDialog.${methodName} did not return a promise`);
+  await result;
+}
+
+function isProjectManagerSkillController(value: unknown): value is { refresh: () => Promise<void> } {
+  return typeof value === "object" && value !== null && typeof Reflect.get(value, "refresh") === "function";
+}
+
 function isRuntimeContextFactory(value: unknown): value is (this: PiWebUiApp, origin: string, machineId: string) => PluginRuntimeContext {
   return typeof value === "function";
 }

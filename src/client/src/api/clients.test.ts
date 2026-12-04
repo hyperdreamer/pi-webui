@@ -685,6 +685,25 @@ describe("Pi package API", () => {
     expect(JSON.parse(requestBody(fetchCall(fetchMock, 4)[1]))).toEqual({ cwd: "/repo with spaces" });
   });
 
+  it("preserves unknown package mutation identity and retryability on the rejected API error", async () => {
+    const fetchMock = stubSequenceFetch([new Response(JSON.stringify({
+      error: "The package mutation outcome is unknown.",
+      code: "PI_PACKAGE_MUTATION_UNKNOWN",
+      mutationId: "mutation-a",
+      retryable: true,
+    }), { status: 503, headers: { "content-type": "application/json" } })]);
+
+    await expect(piPackagesApi.install("/repo", "npm:@acme/tools", "remote-a")).rejects.toMatchObject({
+      name: "HttpRequestError",
+      status: 503,
+      code: "PI_PACKAGE_MUTATION_UNKNOWN",
+      mutationId: "mutation-a",
+      retryable: true,
+    });
+    expect(fetchMock.mock.calls[0]?.[0]).toBe("https://pi.example.test/api/machines/remote-a/pi-packages/install");
+    expect(JSON.parse(requestBody(fetchCall(fetchMock, 0)[1]))).toEqual({ cwd: "/repo", source: "npm:@acme/tools" });
+  });
+
   it("uses machine-scoped Pi package-management routes when a machine id is provided", async () => {
     const packages = [{ source: "npm:@acme/tools", scope: "user", filtered: false, installedPath: "/home/test/.pi/packages/tools" }];
     const fetchMock = stubSequenceFetch([

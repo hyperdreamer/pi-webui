@@ -480,16 +480,25 @@ describe("buildApp remote machine proxy routes", () => {
     }));
     appTestContext.remoteClient = fakeRemoteClient({ request });
 
+    const cwd = "/remote workspace";
     const listResponse = await appTestContext.app.inject({ method: "GET", url: `/api/machines/${remote.id}/pi-packages?cwd=%2Fremote%20workspace` });
-    const installBody = { cwd: "/remote workspace", source: "npm:@acme/new-tools" };
+    const installBody = { cwd, source: "npm:@acme/new-tools" };
     const installResponse = await appTestContext.app.inject({ method: "POST", url: `/api/machines/${remote.id}/pi-packages/install`, payload: installBody });
+    const removeBody = { cwd, source: "npm:@acme/old-tools", scope: "project" };
+    const removeResponse = await appTestContext.app.inject({ method: "POST", url: `/api/machines/${remote.id}/pi-packages/remove`, payload: removeBody });
+    const updateBody = { cwd, source: "npm:@acme/tools" };
+    const updateResponse = await appTestContext.app.inject({ method: "POST", url: `/api/machines/${remote.id}/pi-packages/update`, payload: updateBody });
 
     expect(listResponse.statusCode).toBe(200);
     expect(listResponse.json()).toEqual({ method: "GET", path: "/api/pi-packages?cwd=%2Fremote%20workspace" });
     expect(installResponse.statusCode).toBe(200);
     expect(installResponse.json()).toEqual({ method: "POST", path: "/api/pi-packages/install", body: installBody });
+    expect(removeResponse.json()).toEqual({ method: "POST", path: "/api/pi-packages/remove", body: removeBody });
+    expect(updateResponse.json()).toEqual({ method: "POST", path: "/api/pi-packages/update", body: updateBody });
     expect(request).toHaveBeenNthCalledWith(1, "GET", "/api/pi-packages?cwd=%2Fremote%20workspace", undefined, REPLY_OWNED_SIGNAL);
     expect(request).toHaveBeenNthCalledWith(2, "POST", "/api/pi-packages/install", installBody, { timeoutMs: PI_PACKAGE_MUTATION_PROXY_TIMEOUT_MS });
+    expect(request).toHaveBeenNthCalledWith(3, "POST", "/api/pi-packages/remove", removeBody, { timeoutMs: PI_PACKAGE_MUTATION_PROXY_TIMEOUT_MS });
+    expect(request).toHaveBeenNthCalledWith(4, "POST", "/api/pi-packages/update", updateBody, { timeoutMs: PI_PACKAGE_MUTATION_PROXY_TIMEOUT_MS });
   });
 
   it("proxies remote workspace package Plugins routes with a long package-operation timeout", async () => {

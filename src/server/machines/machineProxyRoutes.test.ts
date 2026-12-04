@@ -424,7 +424,7 @@ async function proxyEachRouteWithStoredTimeout(storedTimeoutMs: number): Promise
 
   await invoke(routeSpec("POST", "/skills/search"), `/api/machines/${REMOTE_MACHINE_ID}/skills/search`, { query: "remote" });
   await invoke(routeSpec("POST", "/package-plugins"), `/api/machines/${REMOTE_MACHINE_ID}/package-plugins`, { cwd: "/repo", source: "npm:@acme/tools", action: "disable" });
-  await invoke(routeSpec("POST", "/pi-packages/install"), `/api/machines/${REMOTE_MACHINE_ID}/pi-packages/install`, { source: "npm:@acme/tools" });
+  await invoke(routeSpec("POST", "/pi-packages/install"), `/api/machines/${REMOTE_MACHINE_ID}/pi-packages/install`, { cwd: "/repo", source: "npm:@acme/tools" });
   await invoke(routeSpec("POST", "/sessions/:sessionId/tree/navigate"), `/api/machines/${REMOTE_MACHINE_ID}/sessions/session-1/tree/navigate`, { cwd: "/repo", targetId: "entry-1" });
   await invoke(routeSpec("GET", "/sessions/:sessionId/skill-resources"), `/api/machines/${REMOTE_MACHINE_ID}/sessions/session-1/skill-resources?cwd=%2Frepo`, undefined);
   await invoke(WORKSPACE_TASKS_FEDERATED_HTTP_ROUTES[2], `/api/machines/${REMOTE_MACHINE_ID}/projects/project-1/workspaces/workspace-1/workspace-tasks/move`, moveTaskRequest());
