@@ -9,6 +9,7 @@ import type {
   SessionNotificationInboxSnapshot,
   SessionLocatorResponse,
   SessionLinksResponse,
+  SessionSkillResourcesResponse,
   SessionModelPolicyResponse,
   SessionModelPolicyUpdate,
   SessionStartOptions,
@@ -87,6 +88,7 @@ export interface SessionRouteService {
   setThinkingLevel(ref: SessionRouteLookup, level: string): Promise<ClientSessionStatus>;
   cycleThinkingLevel(ref: SessionRouteLookup): Promise<ClientSessionStatus>;
   commands(ref: SessionRouteLookup): Promise<ClientCommand[]>;
+  skillResources(ref: SessionRouteLookup): Promise<SessionSkillResourcesResponse>;
   prompt(ref: SessionRouteLookup, text: unknown, streamingBehavior?: unknown, attachments?: unknown): Promise<void>;
   saveAttachments(ref: SessionRouteLookup, attachments: unknown, folder?: string): Promise<SavedPromptAttachment[]>;
   cleanupPreview(request: NormalizedSessionCleanupRequest): Promise<ClientSessionCleanupPreviewResponse>;

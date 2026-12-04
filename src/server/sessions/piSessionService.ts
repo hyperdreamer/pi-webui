@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { statSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { loadPiWebUiConfig } from "../../config.js";
 import { open, readFile, writeFile } from "node:fs/promises";
 import type { ImageContent } from "@earendil-works/pi-ai";
@@ -12,6 +12,7 @@ import {
   createEditToolDefinition,
   defineTool,
   readStoredCredential,
+  loadSkills,
   SessionManager,
   type AgentSessionRuntimeDiagnostic,
   type AgentSessionServices,
@@ -106,6 +107,8 @@ import type {
   SessionNotificationDismissAllRequest,
   SessionNotificationDismissRequest,
   SessionNotificationInboxSnapshot,
+  SessionSkillResource,
+  SessionSkillResourcesResponse,
   SessionCreationSource,
   SessionLinkOrdinal,
   SessionLinkRecord,
@@ -661,7 +664,14 @@ export interface PiAgentSession {
   };
   promptTemplates: readonly { name: string; description?: string }[];
   resourceLoader: {
-    getSkills(): { skills: readonly { name: string; description?: string }[] };
+    getSkills(): {
+      skills: readonly {
+        name: string;
+        description?: string;
+        filePath?: string;
+        sourceInfo?: { source?: string; scope?: string };
+      }[];
+    };
   };
   subscribe(listener: (event: unknown) => void): () => void;
   bindExtensions(bindings: PiExtensionBindings): Promise<void>;
@@ -761,6 +771,7 @@ export interface PiSessionRuntime {
   setRebindSession(
     rebindSession?: (session: PiAgentSession) => Promise<void>
   ): void;
+  setBeforeSessionInvalidate?(beforeSessionInvalidate?: () => void): void;
   fork(
     entryId: string,
     options?: { position?: "before" | "at" }
@@ -1255,6 +1266,83 @@ export interface PiSessionServiceDependencies {
   clearParentSession?: (sessionFile: string) => Promise<void>;
 }
 
+export interface SessionResourceReadiness {
+  readonly generation: number;
+  readonly ready: boolean;
+}
+
+type SessionSkill = ReturnType<PiAgentSession["resourceLoader"]["getSkills"]>["skills"][number];
+
+export function canPublishSkillResources(input: {
+  requestedSessionId: string;
+  requestedCwd: string;
+  activeSession: ActiveSession<PiSessionRuntime> | undefined;
+  capturedSession: PiAgentSession | undefined;
+  capturedGeneration: number;
+  currentGeneration: number;
+  capturedReady: boolean;
+  currentReady: boolean;
+}): boolean {
+  const { activeSession, capturedSession } = input;
+  return (
+    activeSession !== undefined &&
+    capturedSession !== undefined &&
+    activeSession.runtime.session === capturedSession &&
+    capturedSession.sessionId === input.requestedSessionId &&
+    cwdPathsEqual(activeSession.runtime.cwd, input.requestedCwd) &&
+    input.capturedGeneration > 0 &&
+    input.capturedGeneration === input.currentGeneration &&
+    input.capturedReady &&
+    input.currentReady
+  );
+}
+
+function skillResourceFromCurrentMetadata(
+  skill: SessionSkill
+): SessionSkillResource | undefined {
+  if (
+    skill.name.trim() === "" ||
+    skill.filePath === undefined ||
+    skill.filePath.trim() === "" ||
+    skill.sourceInfo === undefined
+  )
+    return undefined;
+  const { source, scope } = skill.sourceInfo;
+  if (source?.trim() === "" || scope?.trim() === "") return undefined;
+  return {
+    name: skill.name,
+    filePath: skill.filePath,
+    sourceInfo: {
+      ...(source === undefined ? {} : { source }),
+      ...(scope === undefined ? {} : { scope }),
+    },
+  };
+}
+
+async function verifyCurrentSkillResource(
+  skill: SessionSkill,
+  cwd: string,
+  agentDir: string
+): Promise<SessionSkillResource | undefined> {
+  const metadata = skillResourceFromCurrentMetadata(skill);
+  if (metadata === undefined || basename(metadata.filePath) !== "SKILL.md")
+    return undefined;
+  try {
+    // Confirm the current file is readable before validating its identity with Pi.
+    await readFile(metadata.filePath, "utf8");
+    const parsedSkill = loadSkills({
+      cwd,
+      agentDir,
+      skillPaths: [metadata.filePath],
+      includeDefaults: false,
+    }).skills.find((candidate) => candidate.filePath === metadata.filePath);
+    if (parsedSkill?.name !== metadata.name) return undefined;
+    return { ...metadata, name: parsedSkill.name, filePath: parsedSkill.filePath };
+  } catch {
+    return undefined;
+  }
+}
+
 interface ModelPolicyRuntimeBlock {
   cause: SessionRuntimeBlockCause;
   reason: string;
@@ -1265,6 +1353,11 @@ export class PiSessionService implements SessionRouteService {
   private readonly retiredSessions = new WeakSet<PiAgentSession>();
   private readonly archivingSessionIds = new Map<string, number>();
   private readonly closingSessionIds = new Map<string, number>();
+  private readonly resourceReadinessBySession = new WeakMap<
+    PiAgentSession,
+    SessionResourceReadiness
+  >();
+  private readonly highestResourceGenerationBySessionId = new Map<string, number>();
   private readonly registeredSessionsById = new Map<string, Set<PiAgentSession>>();
   private serviceDisposing = false;
   private readonly archivedSessionManagers = new WeakSet<PiSessionManager>();
@@ -1686,8 +1779,18 @@ export class PiSessionService implements SessionRouteService {
     decrementMapCount(this.closingSessionIds, sessionId);
   }
 
+  private retireResourceGeneration(session: PiAgentSession): void {
+    const readiness = this.resourceReadinessBySession.get(session);
+    if (readiness !== undefined)
+      this.resourceReadinessBySession.set(session, {
+        generation: readiness.generation,
+        ready: false,
+      });
+  }
+
   private retireSession(session: PiAgentSession): void {
     this.retiredSessions.add(session);
+    this.retireResourceGeneration(session);
     const registered = this.registeredSessionsById.get(session.sessionId);
     registered?.delete(session);
     if (registered?.size === 0) this.registeredSessionsById.delete(session.sessionId);
@@ -3559,12 +3662,14 @@ export class PiSessionService implements SessionRouteService {
       });
     }
     for (const skill of session.resourceLoader.getSkills().skills) {
+      const skillResource = skillResourceFromCurrentMetadata(skill);
       commands.push({
         name: `skill:${skill.name}`,
         ...(skill.description === undefined
           ? {}
           : { description: skill.description }),
         source: "skill",
+        ...(skillResource === undefined ? {} : { skillResource }),
       });
     }
     return commands.sort((a, b) => a.name.localeCompare(b.name));
@@ -4015,6 +4120,7 @@ export class PiSessionService implements SessionRouteService {
       [{ sessionId: session.sessionId, session }],
       "Stop current session activity before reloading",
       async () => {
+        const discoveryReadiness = this.allocateResourceGeneration(session);
         this.publishActivity(session, "reloading resources", "active");
         const priorGeneration =
           this.notificationGenerationBySession.get(session);
@@ -4046,6 +4152,7 @@ export class PiSessionService implements SessionRouteService {
               this.notificationStore.commitReplacement(candidateGeneration)
             );
           }
+          this.completeResourceDiscovery(session, discoveryReadiness);
           this.publishActivity(session, "resources reloaded", "idle");
           this.publishStatus(session);
         } catch (error: unknown) {
@@ -5392,6 +5499,120 @@ export class PiSessionService implements SessionRouteService {
     return archived;
   }
 
+  async skillResources(
+    ref: PiSessionLookup
+  ): Promise<SessionSkillResourcesResponse> {
+    const requestedSessionId = sessionIdFromLookup(ref);
+    const absent: SessionSkillResourcesResponse = {
+      sessionId: requestedSessionId,
+      runtimeGeneration: 0,
+      runtimeStatus: "absent",
+      ready: false,
+      skills: [],
+    };
+    if (this.archiveTransitionActive(requestedSessionId)) return absent;
+
+    const capturedActive = this.activeForLookup(ref);
+    if (capturedActive === undefined) return absent;
+    const capturedRuntime = capturedActive.runtime;
+    const capturedSession = capturedRuntime.session;
+    if (
+      this.archiveTransitionActive(capturedSession.sessionId) ||
+      this.archivedSessionManagers.has(capturedSession.sessionManager)
+    )
+      return absent;
+    if (capturedSession.sessionId !== requestedSessionId)
+      throw new SessionIdentityMismatchError();
+
+    const requestedCwd = isPiSessionRef(ref) ? ref.cwd : capturedRuntime.cwd;
+    const capturedReadiness = this.resourceReadinessBySession.get(capturedSession);
+    if (capturedReadiness === undefined) return absent;
+    if (!capturedReadiness.ready) {
+      return {
+        sessionId: requestedSessionId,
+        runtimeGeneration: capturedReadiness.generation,
+        runtimeStatus: "discovering",
+        ready: false,
+        skills: [],
+      };
+    }
+
+    const candidates = capturedSession.resourceLoader.getSkills().skills;
+    const skills = (await Promise.all(candidates.map((skill) =>
+      verifyCurrentSkillResource(skill, capturedRuntime.cwd, this.agentDir)
+    ))).filter((skill): skill is SessionSkillResource => skill !== undefined);
+
+    if (this.archiveTransitionActive(capturedSession.sessionId)) return absent;
+    const currentActive = this.activeForLookup(ref);
+    if (currentActive === undefined) return absent;
+    const currentSession = currentActive.runtime.session;
+    if (this.archivedSessionManagers.has(currentSession.sessionManager))
+      return absent;
+    const currentReadiness = this.resourceReadinessBySession.get(currentSession);
+    if (
+      currentActive !== capturedActive ||
+      currentActive.runtime !== capturedRuntime ||
+      !canPublishSkillResources({
+        requestedSessionId,
+        requestedCwd,
+        activeSession: currentActive,
+        capturedSession,
+        capturedGeneration: capturedReadiness.generation,
+        currentGeneration: currentReadiness?.generation ?? 0,
+        capturedReady: capturedReadiness.ready,
+        currentReady: currentReadiness?.ready ?? false,
+      })
+    ) {
+      return {
+        sessionId: requestedSessionId,
+        runtimeGeneration: currentReadiness?.generation ?? capturedReadiness.generation,
+        runtimeStatus: "discovering",
+        ready: false,
+        skills: [],
+      };
+    }
+
+    return {
+      sessionId: requestedSessionId,
+      runtimeGeneration: capturedReadiness.generation,
+      runtimeStatus: "ready",
+      ready: true,
+      skills,
+    };
+  }
+
+  private archiveTransitionActive(sessionId: string): boolean {
+    for (const archivingSessionId of this.archivingSessionIds.keys()) {
+      if (archivingSessionId === sessionId || archivingSessionId.startsWith(sessionId))
+        return true;
+    }
+    return false;
+  }
+
+  private allocateResourceGeneration(session: PiAgentSession): SessionResourceReadiness {
+    const generation = (this.highestResourceGenerationBySessionId.get(session.sessionId) ?? 0) + 1;
+    this.highestResourceGenerationBySessionId.set(session.sessionId, generation);
+    const readiness = { generation, ready: false } as const;
+    this.resourceReadinessBySession.set(session, readiness);
+    return readiness;
+  }
+
+  private completeResourceDiscovery(
+    session: PiAgentSession,
+    readiness: SessionResourceReadiness
+  ): void {
+    if (
+      this.resourceReadinessBySession.get(session) === readiness &&
+      this.isCurrentActiveSession(session) &&
+      !this.retiredSessions.has(session)
+    ) {
+      this.resourceReadinessBySession.set(session, {
+        generation: readiness.generation,
+        ready: true,
+      });
+    }
+  }
+
   private isCurrentActiveSession(session: PiAgentSession): boolean {
     return this.active.get(session.sessionId)?.runtime.session === session;
   }
@@ -5445,11 +5666,15 @@ export class PiSessionService implements SessionRouteService {
     }
     this.sessionManagerWriteLifecycle.decorate(runtime.session.sessionManager);
     this.sessionManagerWriteLifecycle.register(runtime.session);
+    const discoveryReadiness = this.allocateResourceGeneration(runtime.session);
     const active: ActiveSession<PiSessionRuntime> = {
       runtime,
       unsubscribe: noop,
     };
     let boundSession = runtime.session;
+    runtime.setBeforeSessionInvalidate?.(() => {
+      this.retireResourceGeneration(boundSession);
+    });
     let notificationGeneration = options.notificationGeneration;
     let notificationOwnership:
       | "disabled"
@@ -5508,6 +5733,7 @@ export class PiSessionService implements SessionRouteService {
       runtime.setRebindSession(async (session) => {
         const priorGeneration = notificationGeneration;
         if (session !== boundSession) this.retireSession(boundSession);
+        const discoveryReadiness = this.allocateResourceGeneration(session);
         this.sessionManagerWriteLifecycle.decorate(session.sessionManager);
         this.sessionManagerWriteLifecycle.register(session);
         this.assertSessionWritable(session);
@@ -5529,6 +5755,7 @@ export class PiSessionService implements SessionRouteService {
           this.bindRuntime(active, session);
           boundSession = session;
           await this.bindSessionExtensions(session, candidateGeneration);
+          this.completeResourceDiscovery(session, discoveryReadiness);
           if (candidateGeneration !== undefined) {
             this.publishNotificationMutations(
               this.notificationStore.commitReplacement(candidateGeneration)
@@ -5580,6 +5807,7 @@ export class PiSessionService implements SessionRouteService {
         );
       this.assertSessionCreationAllowed(runtime.session, admission);
       this.bindRuntime(active, undefined, admission);
+      this.completeResourceDiscovery(runtime.session, discoveryReadiness);
       if (
         notificationOwnership === "replacement" &&
         notificationGeneration !== undefined
@@ -5927,6 +6155,9 @@ export class PiSessionService implements SessionRouteService {
       this.publishStatus(session);
       this.updateSubsessionTracking(session);
     });
+    const previous = this.active.get(session.sessionId);
+    if (previous !== undefined && previous !== active)
+      this.retireResourceGeneration(previous.runtime.session);
     this.active.set(session.sessionId, active);
   }
 

@@ -485,6 +485,100 @@ describe("PiSessionService lifecycle, listing, and reload", () => {
     await service.dispose();
   });
 
+  it("retires skill resources before SDK invalidation and fences a same-id replacement until discovery completes", async () => {
+    const first = fakeRuntime("resource-rebind");
+    const replacement = fakeRuntime("resource-rebind");
+    const bindStarted = deferred();
+    const finishBinding = deferred();
+    replacement.session.bindExtensions = async () => {
+      bindStarted.resolve();
+      await finishBinding.promise;
+    };
+    let beforeInvalidate: (() => void) | undefined;
+    const runtime = Object.assign(first.runtime, {
+      setBeforeSessionInvalidate(callback?: () => void) { beforeInvalidate = callback; },
+    });
+    let rebindSession: ((session: PiAgentSession) => Promise<void>) | undefined;
+    runtime.setRebindSession = (callback) => { rebindSession = callback; };
+    const service = new PiSessionService(new CapturingSessionEventHub(), {
+      agentDir: TEST_AGENT_DIR,
+      modelRuntime: testModelRuntime,
+      createAgentRuntime: runtimeCreator(runtime),
+      sessionManager: sessionGateway([sessionRecord("resource-rebind")]),
+      archiveStore: emptyArchiveStore(),
+      heartbeatIntervalMs: 60_000,
+    });
+
+    try {
+      await service.status(sessionRef("resource-rebind"));
+      const firstRead = await service.skillResources(sessionRef("resource-rebind"));
+      expect(firstRead).toMatchObject({ runtimeStatus: "ready", ready: true });
+      expect(beforeInvalidate).toBeTypeOf("function");
+      beforeInvalidate?.();
+      await expect(service.skillResources(sessionRef("resource-rebind"))).resolves.toMatchObject({
+        runtimeGeneration: firstRead.runtimeGeneration,
+        runtimeStatus: "discovering",
+        ready: false,
+        skills: [],
+      });
+
+      Object.defineProperty(runtime, "session", { configurable: true, value: replacement.session });
+      const rebinding = rebindSession?.(replacement.session);
+      await bindStarted.promise;
+      const duringBinding = await service.skillResources(sessionRef("resource-rebind"));
+      expect(duringBinding.runtimeGeneration).toBeGreaterThan(firstRead.runtimeGeneration);
+      expect(duringBinding).toMatchObject({ runtimeStatus: "discovering", ready: false, skills: [] });
+      finishBinding.resolve();
+      await rebinding;
+      await expect(service.skillResources(sessionRef("resource-rebind"))).resolves.toMatchObject({
+        runtimeGeneration: duringBinding.runtimeGeneration,
+        runtimeStatus: "ready",
+        ready: true,
+      });
+    } finally {
+      finishBinding.resolve();
+      await service.dispose();
+    }
+  });
+
+  it("retains the highest skill-resource generation across stop and reopen", async () => {
+    const runtimes = [fakeRuntime("reopened-resources"), fakeRuntime("reopened-resources"), fakeRuntime("reopened-resources")];
+    let createCalls = 0;
+    const service = new PiSessionService(new CapturingSessionEventHub(), {
+      agentDir: TEST_AGENT_DIR,
+      modelRuntime: testModelRuntime,
+      createAgentRuntime: async () => {
+        await Promise.resolve();
+        const runtime = runtimes[createCalls++]?.runtime;
+        if (runtime === undefined) throw new Error("unexpected runtime creation");
+        return runtime;
+      },
+      sessionManager: sessionGateway([sessionRecord("reopened-resources")]),
+      archiveStore: emptyArchiveStore(),
+      heartbeatIntervalMs: 60_000,
+    });
+
+    try {
+      let previousGeneration = 0;
+      for (const runtime of runtimes) {
+        await service.status(sessionRef("reopened-resources"));
+        const current = await service.skillResources(sessionRef("reopened-resources"));
+        expect(current).toMatchObject({ runtimeStatus: "ready", ready: true });
+        expect(current.runtimeGeneration).toBeGreaterThan(previousGeneration);
+        previousGeneration = current.runtimeGeneration;
+        await service.stop(sessionRef("reopened-resources"));
+        expect(runtime.calls.dispose).toBe(1);
+        await expect(service.skillResources(sessionRef("reopened-resources"))).resolves.toMatchObject({
+          runtimeGeneration: 0,
+          runtimeStatus: "absent",
+          ready: false,
+        });
+      }
+    } finally {
+      await service.dispose();
+    }
+  });
+
   it("publishes extension errors reported while binding session extensions", async () => {
     const hub = new CapturingSessionEventHub();
     const fake = fakeRuntime("extension-session", {
