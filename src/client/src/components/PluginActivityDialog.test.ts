@@ -245,6 +245,36 @@ describe("PluginActivityDialog", () => {
     expect(warn).toHaveBeenCalledWith("Plugin activity rail contribution failed", "render", "memory:memory", error);
   });
 
+  it("reopens the native modal and focuses its close control when reconnected", async () => {
+    const component = await attachDialog();
+    const dialog = nativeDialog(component);
+    component.remove();
+    expect(dialog.open).toBe(false);
+
+    document.body.append(component);
+    await component.updateComplete;
+
+    expect(showModal).toHaveBeenCalledTimes(2);
+    expect(dialog.open).toBe(true);
+    expect(component.shadowRoot?.activeElement).toBe(closeButton(component));
+  });
+
+  it("preserves the mounted body, native modal, and focused action through context publications", async () => {
+    const component = await attachDialog({ contribution: openShadowActivity });
+    const dialog = nativeDialog(component);
+    const control = openShadowControl(component);
+    control.focus();
+
+    component.context = createActivityRailContext();
+    await component.updateComplete;
+
+    expect(nativeDialog(component)).toBe(dialog);
+    expect(openShadowControl(component)).toBe(control);
+    expect(control.isConnected).toBe(true);
+    expect(control.getRootNode()).toHaveProperty("activeElement", control);
+    expect(showModal).toHaveBeenCalledOnce();
+  });
+
   it("cleans up an open native dialog without mapping native close events to app close", async () => {
     const onClose = vi.fn();
     const component = await attachDialog({ onClose });

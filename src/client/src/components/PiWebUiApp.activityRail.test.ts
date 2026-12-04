@@ -292,6 +292,35 @@ describe("PiWebUiApp activity rail orchestration", () => {
     expect(activeActivityId(app)).toBeUndefined();
   });
 
+  it("retains a captured same-target dialog without re-running its tray visibility predicate", () => {
+    const app = createApp();
+    const visible = vi.fn(() => true);
+    registerActivityPlugin(app, visible);
+    setAppState(app, selectedActivityState());
+    openActivityRailItem(app, dashboardId, vi.fn());
+    visible.mockReturnValue(false).mockClear();
+
+    renderActiveActivity(app);
+    reconcileActivityRailVisibility(app);
+
+    expect(activeActivityId(app)).toBe(dashboardId);
+    expect(visible).not.toHaveBeenCalled();
+    expect(activityRailItems(app)).toEqual([]);
+  });
+
+  it("closes a captured dialog when a registry entry reuses its ID with a different instance", () => {
+    const app = createApp();
+    registerActivityPlugin(app);
+    setAppState(app, selectedActivityState());
+    openActivityRailItem(app, dashboardId, vi.fn());
+    const entries = pluginRegistry(app).getActivityRailItems();
+    vi.spyOn(pluginRegistry(app), "getActivityRailItems").mockReturnValue(entries.map((entry) => ({ ...entry })));
+
+    reconcileActivityRailVisibility(app);
+
+    expect(activeActivityId(app)).toBeUndefined();
+  });
+
   it("closes an active contribution after its workspace-dependent visibility disappears", () => {
     const app = createApp();
     registerActivityPlugin(app, (context) => context.workspaceScope !== undefined);
