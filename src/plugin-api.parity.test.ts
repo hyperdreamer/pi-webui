@@ -45,6 +45,7 @@ const sharedDeclarations = [
   "PluginSessionProbeResult",
   "PluginSessionArtifactErrorCode",
   "PluginSessionArtifactResult",
+  "PluginSessionProbeOptions",
   "PluginSessionLinks",
 ];
 
