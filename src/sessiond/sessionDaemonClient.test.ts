@@ -4,11 +4,16 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import type {
+  ActiveAgentProfileDescriptor,
+  SkillCatalogInvalidationRequest,
+  SkillCatalogInvalidationResponse,
+} from "../shared/apiTypes.js";
 import { SessionDaemonClient } from "./sessionDaemonClient.js";
 
 const testConfigPath = join(tmpdir(), `pi-webui-sessiond-client-config-${String(process.pid)}-${String(Date.now())}.json`);
 
-const activeAgentProfile = {
+const activeAgentProfile: ActiveAgentProfileDescriptor = {
   schemaVersion: 1,
   revision: `sha256:${"a".repeat(64)}`,
   command: "acme-agent",
@@ -29,6 +34,67 @@ describe("SessionDaemonClient active agent profile protocol", () => {
       expect(Object.isFrozen(result.profile)).toBe(true);
       expect(Object.isFrozen(result.profile.sessionDirEnvKeys)).toBe(true);
     }
+  });
+
+  it("posts a typed skill catalog acknowledgement to the daemon", async () => {
+    const client = new SessionDaemonClient({ env: { PI_WEBUI_CONFIG: testConfigPath } });
+    const request = vi.spyOn(client, "request").mockResolvedValue({
+      statusCode: 200,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ acknowledged: true, mutationId: "mutation-1", catalogGeneration: 4 } satisfies SkillCatalogInvalidationResponse),
+    });
+    const mutation = invalidationRequest();
+
+    await expect(client.acknowledgeSkillCatalogMutation(mutation)).resolves.toEqual({
+      acknowledged: true,
+      mutationId: "mutation-1",
+      catalogGeneration: 4,
+    });
+    expect(request).toHaveBeenCalledWith("POST", "/skills/catalog-generation", mutation);
+  });
+
+  it("preserves typed retryable stale-evidence details from sessiond", async () => {
+    const client = new SessionDaemonClient({ env: { PI_WEBUI_CONFIG: testConfigPath } });
+    vi.spyOn(client, "request").mockResolvedValue({
+      statusCode: 409,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        error: "Commit evidence is stale",
+        code: "SKILLS_CATALOG_MUTATION_STALE_EVIDENCE",
+        mutationId: "mutation-1",
+        retryable: true,
+      }),
+    });
+
+    await expect(client.acknowledgeSkillCatalogMutation(invalidationRequest())).rejects.toMatchObject({
+      code: "SKILLS_CATALOG_MUTATION_STALE_EVIDENCE",
+      mutationId: "mutation-1",
+      retryable: true,
+      statusCode: 409,
+    });
+  });
+
+  it("returns pending catalog acknowledgements without treating them as transport errors", async () => {
+    const client = new SessionDaemonClient({ env: { PI_WEBUI_CONFIG: testConfigPath } });
+    vi.spyOn(client, "request").mockResolvedValue({
+      statusCode: 200,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        acknowledged: false,
+        mutationId: "mutation-1",
+        pending: true,
+        retryable: true,
+        code: "SKILLS_CATALOG_MUTATION_PENDING",
+      } satisfies SkillCatalogInvalidationResponse),
+    });
+
+    await expect(client.acknowledgeSkillCatalogMutation(invalidationRequest())).resolves.toMatchObject({
+      acknowledged: false,
+      mutationId: "mutation-1",
+      pending: true,
+      retryable: true,
+      code: "SKILLS_CATALOG_MUTATION_PENDING",
+    });
   });
 
   it("distinguishes invalid protocol responses from daemon unavailability", async () => {
@@ -247,6 +313,25 @@ describe("SessionDaemonClient active agent profile protocol", () => {
     }
   });
 });
+
+function invalidationRequest(): SkillCatalogInvalidationRequest {
+  return {
+    mutationId: "mutation-1",
+    profileIdentity: activeAgentProfile,
+    packageIdentity: { kind: "pi-package", id: "npm:@acme/tools", scope: "user" },
+    operation: "pi-package-install",
+    cwd: "/workspace",
+    configurationScope: "global",
+    state: "FLUSHED",
+    commitEvidence: {
+      kind: "profile-configuration",
+      evidenceRevision: 1,
+      invocationStartedAt: "2026-11-24T12:00:00.000Z",
+      observedAt: "2026-11-24T12:00:01.000Z",
+      configurationDigest: "b".repeat(64),
+    },
+  };
+}
 
 async function listenUnix(server: http.Server, socketPath: string): Promise<void> {
   await new Promise<void>((resolve, reject) => {

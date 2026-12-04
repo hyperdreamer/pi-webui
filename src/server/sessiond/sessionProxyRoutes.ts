@@ -1,11 +1,13 @@
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { WebSocket, type RawData } from "ws";
+import type { SkillCatalogInvalidationRequest, SkillCatalogInvalidationResponse } from "../../shared/apiTypes.js";
 import { SessionDaemonClient } from "../../sessiond/sessionDaemonClient.js";
 import { createReplyDisconnectScope } from "../http/replyDisconnect.js";
 import { SlowConsumerGuard } from "../realtime/slowConsumerGuard.js";
 
 export interface SessionProxyDaemon {
   request(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<{ statusCode: number; headers: Record<string, string>; body: string }>;
+  acknowledgeSkillCatalogMutation?(request: SkillCatalogInvalidationRequest): Promise<SkillCatalogInvalidationResponse>;
   connectWebSocket(path: string): WebSocket;
 }
 
@@ -13,6 +15,17 @@ export interface SessionProxyRequest {
   method: string;
   url: string;
   body?: unknown;
+}
+
+export interface SessionProxyCatalogReadGate {
+  prepare(cwd: string): Promise<unknown>;
+  verify(snapshot: unknown): Promise<void>;
+}
+
+export interface SessionProxyRouteOptions {
+  catalogReadGate?: SessionProxyCatalogReadGate;
+  onSessionDaemonConnected?: () => void | Promise<void>;
+  onSessionDaemonUnavailable?: () => void;
 }
 
 type CancellableSessionReadPath =
@@ -38,8 +51,8 @@ const FORWARDED_RESPONSE_HEADERS = [
   "x-content-type-options",
 ] as const;
 
-export function registerSessionProxyRoutes(app: FastifyInstance, daemon: SessionProxyDaemon = new SessionDaemonClient(), prefix = "/api"): void {
-  const proxy = (request: SessionProxyRequest, reply: FastifyReply) => proxySessionDaemonRequest(daemon, prefix, request, reply);
+export function registerSessionProxyRoutes(app: FastifyInstance, daemon: SessionProxyDaemon = new SessionDaemonClient(), prefix = "/api", options: SessionProxyRouteOptions = {}): void {
+  const proxy = (request: SessionProxyRequest, reply: FastifyReply) => proxySessionDaemonRequest(daemon, prefix, request, reply, options);
 
   app.get(`${prefix}/sessiond/health`, (_request, reply) => proxy({ method: "GET", url: `${prefix}/health` }, reply));
   app.get(`${prefix}/sessiond/runtime`, (_request, reply) => proxy({ method: "GET", url: `${prefix}/runtime` }, reply));
@@ -83,11 +96,20 @@ export async function proxySessionDaemonRequest(
   prefix: string,
   request: SessionProxyRequest,
   reply: FastifyReply,
+  options: SessionProxyRouteOptions = {},
 ): Promise<FastifyReply | undefined> {
   const disconnect = isCancellableRemoteSessionRead(prefix, request) ? createReplyDisconnectScope(reply) : undefined;
+  const catalogRead = prepareCatalogRead(options.catalogReadGate, prefix, request);
+  let catalogReadSnapshot: unknown;
   const signal = disconnect?.signal;
   try {
-    const upstream = await daemon.request(request.method, stripPrefix(request.url, prefix), request.body, signal);
+    if (catalogRead !== undefined) catalogReadSnapshot = await catalogRead;
+    const upstream = await daemon.request(request.method, stripPrefix(request.url, prefix), request.body, signal).catch((error: unknown) => {
+      options.onSessionDaemonUnavailable?.();
+      throw error;
+    });
+    await options.onSessionDaemonConnected?.();
+    if (catalogRead !== undefined) await options.catalogReadGate?.verify(catalogReadSnapshot);
     if (isDisconnected(signal, reply)) return await reply;
     reply.code(upstream.statusCode);
     forwardResponseHeaders(reply, upstream.headers);
@@ -105,6 +127,15 @@ export async function proxySessionDaemonRequest(
     // The daemon body is fully buffered by now, so the signal has no work left.
     disconnect?.dispose();
   }
+}
+
+function prepareCatalogRead(gate: SessionProxyCatalogReadGate | undefined, prefix: string, request: SessionProxyRequest): Promise<unknown> | undefined {
+  if (gate === undefined || request.method !== "GET") return undefined;
+  const target = new URL(stripPrefix(request.url, prefix), "http://sessiond.invalid");
+  if (target.pathname !== "/skills") return undefined;
+  const cwd = target.searchParams.get("cwd");
+  if (cwd === null || cwd === "") return undefined;
+  return gate.prepare(cwd);
 }
 
 function isCancellableRemoteSessionRead(prefix: string, request: SessionProxyRequest): boolean {
@@ -153,8 +184,31 @@ function parseJson(text: string): unknown {
   return value;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 function requestFailed(reply: FastifyReply, error: unknown): void {
-  reply.code(502).send({ error: `Session daemon unavailable: ${error instanceof Error ? error.message : String(error)}` });
+  if (isRecord(error) && typeof error["statusCode"] === "number" && error["statusCode"] >= 400 && error["statusCode"] < 500) {
+    reply.code(error["statusCode"]).send({ error: errorMessage(error) });
+    return;
+  }
+  if (isRecord(error) && error["statusCode"] === 503 && typeof error["code"] === "string") {
+    reply.code(503).send({
+      error: errorMessage(error),
+      code: error["code"],
+      ...(typeof error["mutationId"] === "string" ? { mutationId: error["mutationId"] } : {}),
+      retryable: error["retryable"] === true,
+    });
+    return;
+  }
+  reply.code(502).send({ error: `Session daemon unavailable: ${errorMessage(error)}` });
+}
+
+function errorMessage(error: unknown): string {
+  if (error instanceof Error) return error.message;
+  if (typeof error === "string") return error;
+  return "Unknown error";
 }
 
 function bridgeSockets(client: WebSocket, upstream: WebSocket): void {

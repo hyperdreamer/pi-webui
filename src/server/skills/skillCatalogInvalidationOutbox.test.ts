@@ -630,7 +630,93 @@ describe("SkillCatalogInvalidationOutbox", () => {
     recovered.dispose();
   });
 
-  it("preserves pending work across disposal", async () => {
+  it("lists durable mutations and drains only the active profile's global and matching-workspace records", async () => {
+    const dataDir = await createDataDir();
+    let acknowledgementAvailable = false;
+    const acknowledgedRequests: SkillCatalogInvalidationRequest[] = [];
+    const outbox = new SkillCatalogInvalidationOutbox({
+      dataDir,
+      checkedSettingsAdapter: checkedSettings({
+        observeChecked: (configurationScope, cwd) => Promise.resolve(observation({ configurationScope, cwd })),
+      }),
+      acknowledge: (request) => {
+        if (!acknowledgementAvailable) return Promise.reject(new Error("sessiond offline"));
+        acknowledgedRequests.push(request);
+        return Promise.resolve(acknowledged(request.mutationId));
+      },
+      scheduleRetry: (callback) => setTimeout(callback, 60_000),
+    });
+
+    const otherWorkspace = {
+      ...identity("other-workspace"),
+      cwd: "/other-project",
+    };
+    const globalMutation = {
+      ...identity("global-mutation"),
+      cwd: "/another-workspace",
+      configurationScope: "global" as const,
+      packageIdentity: { kind: "skill" as const, id: "global/skill", scope: "global" as const },
+    };
+    try {
+      await Promise.all([
+        outbox.executeMutation({ identity: identity("matching-workspace"), mutate: () => Promise.resolve("done") }),
+        outbox.executeMutation({ identity: otherWorkspace, mutate: () => Promise.resolve("done") }),
+        outbox.executeMutation({ identity: globalMutation, mutate: () => Promise.resolve("done") }),
+      ]);
+
+      const beforeDrain = await outbox.listMutations(profile);
+      expect(beforeDrain).toEqual(expect.arrayContaining([
+        expect.objectContaining({ mutationId: "matching-workspace", state: "FLUSHED", cwd: "/project", configurationScope: "project" }),
+        expect.objectContaining({ mutationId: "other-workspace", state: "FLUSHED", cwd: "/other-project", configurationScope: "project" }),
+        expect.objectContaining({ mutationId: "global-mutation", state: "FLUSHED", cwd: "/another-workspace", configurationScope: "global" }),
+      ]));
+
+      acknowledgementAvailable = true;
+      await outbox.drain(profile, { cwd: "/project" });
+
+      expect(acknowledgedRequests.map((request) => request.mutationId).sort()).toEqual(["global-mutation", "matching-workspace"]);
+      await expect(outbox.listMutations(profile)).resolves.toEqual([
+        expect.objectContaining({ mutationId: "other-workspace", state: "FLUSHED", cwd: "/other-project" }),
+      ]);
+    } finally {
+      outbox.dispose();
+    }
+  });
+
+  it("does not wait behind an in-flight package invocation when a catalog drain overlaps it", async () => {
+    const dataDir = await createDataDir();
+    const invocationStarted = deferred();
+    const releaseMutation = deferred();
+    const outbox = new SkillCatalogInvalidationOutbox({
+      dataDir,
+      checkedSettingsAdapter: checkedSettings(),
+      acknowledge: ({ mutationId }) => Promise.resolve(acknowledged(mutationId)),
+    });
+    const execution = outbox.executeMutation({
+      identity: identity("concurrent-list"),
+      mutate: async () => {
+        invocationStarted.resolve();
+        await releaseMutation.promise;
+        return "done";
+      },
+    });
+
+    await invocationStarted.promise;
+    let drainSettled = false;
+    const drain = outbox.drain(profile, { cwd: "/project" }).then(() => { drainSettled = true; });
+    await Promise.resolve();
+    expect(drainSettled).toBe(true);
+    await drain;
+    expect(await outbox.listMutations(profile)).toMatchObject([
+      { mutationId: "concurrent-list", state: "INVOKING", cwd: "/project" },
+    ]);
+
+    releaseMutation.resolve();
+    await expect(execution).resolves.toBe("done");
+    outbox.dispose();
+  });
+
+  it("preserves a retryable pending record across disposal", async () => {
     const dataDir = await createDataDir();
     const mutate = vi.fn(() => Promise.resolve("installed"));
     const outbox = new SkillCatalogInvalidationOutbox({
@@ -639,9 +725,22 @@ describe("SkillCatalogInvalidationOutbox", () => {
       acknowledge: () => Promise.reject(new Error("sessiond offline")),
     });
 
-    await expect(outbox.executeMutation({ identity: identity(), mutate })).resolves.toBe("installed");
-    expect(outbox.hasPending(profile)).toBe(true);
-    outbox.dispose();
-    expect(await readRecords(join(dataDir, "skill-catalog-invalidation-outbox.json"))).toHaveLength(1);
+    try {
+      await outbox.executeMutation({ identity: identity("persisted-pending"), mutate });
+    } finally {
+      outbox.dispose();
+    }
+    const restarted = new SkillCatalogInvalidationOutbox({
+      dataDir,
+      checkedSettingsAdapter: checkedSettings(),
+      acknowledge: () => Promise.reject(new Error("sessiond offline")),
+    });
+
+    const recovered = await restarted.listMutations(profile);
+    expect(recovered).toHaveLength(1);
+    expect(recovered[0]).toMatchObject({ mutationId: "persisted-pending", state: "FLUSHED" });
+    expect(recovered[0]?.invocationStartedAt).toEqual(expect.any(String));
+    expect(mutate).toHaveBeenCalledOnce();
+    restarted.dispose();
   });
 });

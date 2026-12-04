@@ -59,6 +59,26 @@ export interface SkillCatalogMutationExecution<T> {
   mutate: () => Promise<T>;
 }
 
+export type SkillCatalogInvalidationRecordState =
+  | "NOT_STARTED"
+  | "INVOKING"
+  | "FLUSHED"
+  | "UNKNOWN_COMMITTED"
+  | "ABANDONED_BEFORE_MUTATION";
+
+export interface SkillCatalogInvalidationRecordInspection {
+  mutationId: string;
+  state: SkillCatalogInvalidationRecordState;
+  configurationScope: "global" | "project";
+  cwd: string;
+  invocationStartedAt?: string;
+}
+
+export interface SkillCatalogInvalidationDrainFilter {
+  cwd?: string;
+  configurationScope?: "global" | "project";
+}
+
 export interface SkillCatalogInvalidationOutboxOptions {
   filePath?: string;
   dataDir?: string;
@@ -136,7 +156,29 @@ export class SkillCatalogMutationUnknownError extends Error {
   }
 }
 
-export class SkillCatalogInvalidationOutbox implements Disposable {
+export class SkillCatalogReadBlockedError extends Error {
+  readonly code: "SKILLS_CATALOG_MUTATION_PENDING" | "PI_PACKAGE_MUTATION_UNKNOWN";
+  readonly retryable = true;
+  readonly statusCode = 503;
+
+  constructor(readonly mutationId: string | undefined, unknownOutcome: boolean, message?: string) {
+    super(message ?? (unknownOutcome
+      ? `The outcome of package mutation ${mutationId ?? "the selected mutation"} is unknown; catalog reads will be retried.`
+      : `Skill catalog mutation ${mutationId ?? "the selected mutation"} is pending acknowledgement; catalog reads will be retried.`));
+    this.code = unknownOutcome ? "PI_PACKAGE_MUTATION_UNKNOWN" : "SKILLS_CATALOG_MUTATION_PENDING";
+    this.name = "SkillCatalogReadBlockedError";
+  }
+}
+
+export interface SkillCatalogInvalidationOutboxContract {
+  executeMutation<T>(input: SkillCatalogMutationExecution<T>): Promise<T>;
+  drain(profile: ActiveAgentProfileDescriptor, filter?: SkillCatalogInvalidationDrainFilter): Promise<void>;
+  listMutations(profile: ActiveAgentProfileDescriptor): Promise<SkillCatalogInvalidationRecordInspection[]>;
+  hasUnresolvedMutations(): Promise<boolean>;
+  dispose(): void;
+}
+
+export class SkillCatalogInvalidationOutbox implements SkillCatalogInvalidationOutboxContract, Disposable {
   private readonly filePath: string;
   private readonly lockPath: string;
   private readonly operations: SkillCatalogInvalidationFileOperations;
@@ -150,6 +192,7 @@ export class SkillCatalogInvalidationOutbox implements Disposable {
   private cachedEnvelope: OutboxEnvelope = emptyEnvelope();
   private isHydrated = false;
   private disposed = false;
+  private mutationExecutions = 0;
 
   constructor(private readonly options: SkillCatalogInvalidationOutboxOptions) {
     if (options.filePath !== undefined && options.dataDir !== undefined) {
@@ -177,6 +220,7 @@ export class SkillCatalogInvalidationOutbox implements Disposable {
   async executeMutation<T>(input: SkillCatalogMutationExecution<T>): Promise<T> {
     this.assertActive();
     const identity = validateIdentity(input.identity);
+    this.mutationExecutions += 1;
     let transaction: MutationTransactionResult<T>;
     try {
       transaction = await this.exclusive(async () => {
@@ -279,6 +323,8 @@ export class SkillCatalogInvalidationOutbox implements Disposable {
         this.scheduleWorker(identity.profileIdentity, 0);
       }
       throw error;
+    } finally {
+      this.mutationExecutions -= 1;
     }
 
     if (transaction.retryPending) this.scheduleWorker(identity.profileIdentity, 0);
@@ -289,15 +335,17 @@ export class SkillCatalogInvalidationOutbox implements Disposable {
     return transaction.outcome.value;
   }
 
-  async drain(profile: ActiveAgentProfileDescriptor): Promise<void> {
+  async drain(profile: ActiveAgentProfileDescriptor, filter?: SkillCatalogInvalidationDrainFilter): Promise<void> {
     this.assertActive();
+    if (this.mutationExecutions > 0) return;
     const validProfile = requireProfile(profile);
     let retryPending = false;
     try {
       retryPending = await this.exclusive(async () => {
         let envelope = await this.readEnvelope();
         envelope = await this.recover(envelope);
-        const matching = envelope.records.filter((record) => sameProfile(record.identity.profileIdentity, validProfile));
+        const matching = envelope.records.filter((record) => sameProfile(record.identity.profileIdentity, validProfile)
+          && matchesDrainFilter(record, filter));
         for (let record of matching) {
           if (isPrepared(record.state) || record.state === "ABANDONED_BEFORE_MUTATION") continue;
           try {
@@ -318,7 +366,8 @@ export class SkillCatalogInvalidationOutbox implements Disposable {
           }
         }
         this.updateCache(await this.readEnvelope());
-        return retryPending || this.hasPendingFromCache(validProfile);
+        return retryPending || this.cachedEnvelope.records.some((record) =>
+          this.isPendingFor(record, validProfile) && matchesDrainFilter(record, filter));
       });
     } catch (error) {
       this.scheduleWorker(validProfile, 0);
@@ -326,10 +375,34 @@ export class SkillCatalogInvalidationOutbox implements Disposable {
     }
 
     if (retryPending) this.scheduleWorker(validProfile, 0);
-    else this.cancelWorker(validProfile);
+    else if (!this.hasPendingFromCache(validProfile)) this.cancelWorker(validProfile);
   }
 
-  /** Conservative until the first durable read; startup callers should drain before allowing reads. */
+  async listMutations(profile: ActiveAgentProfileDescriptor): Promise<SkillCatalogInvalidationRecordInspection[]> {
+    this.assertActive();
+    const validProfile = requireProfile(profile);
+    // Atomic rename lets readers observe a complete published envelope without
+    // waiting behind the package-manager call guarded by the SQLite lock.
+    const envelope = await this.readEnvelope(false);
+    return envelope.records
+      .filter((record) => sameProfile(record.identity.profileIdentity, validProfile))
+      .map((record) => ({
+        mutationId: record.identity.mutationId,
+        state: inspectionState(record.state),
+        configurationScope: record.identity.configurationScope,
+        cwd: record.identity.cwd,
+        ...(record.invocationStartedAt === undefined ? {} : { invocationStartedAt: record.invocationStartedAt }),
+      }));
+  }
+
+  async hasUnresolvedMutations(): Promise<boolean> {
+    this.assertActive();
+    const envelope = await this.readEnvelope(false);
+    return envelope.records.some((record) => record.state === "FLUSHED"
+      || record.state === "UNKNOWN_COMMITTED"
+      || (isPrepared(record.state) && record.state.invocationState === "INVOKING"));
+  }
+
   hasPending(profile: ActiveAgentProfileDescriptor): boolean {
     const validProfile = requireProfile(profile);
     if (!this.isHydrated) return true;
@@ -509,14 +582,14 @@ export class SkillCatalogInvalidationOutbox implements Disposable {
     }
   }
 
-  private async readEnvelope(): Promise<OutboxEnvelope> {
+  private async readEnvelope(updateCache = true): Promise<OutboxEnvelope> {
     let serialized: string;
     try {
       serialized = await this.operations.readFile(this.filePath, "utf8");
     } catch (error) {
       if (isMissingFile(error)) {
         const empty = emptyEnvelope();
-        this.updateCache(empty);
+        if (updateCache) this.updateCache(empty);
         return empty;
       }
       throw new SkillCatalogInvalidationOutboxPersistenceError("Could not read skill catalog invalidation outbox", error);
@@ -529,7 +602,7 @@ export class SkillCatalogInvalidationOutbox implements Disposable {
       throw new SkillCatalogInvalidationOutboxPersistenceError("Skill catalog invalidation outbox is not valid JSON", error);
     }
     const envelope = parseEnvelope(parsed);
-    this.updateCache(envelope);
+    if (updateCache) this.updateCache(envelope);
     return envelope;
   }
 
@@ -850,6 +923,20 @@ function sameProfile(left: ActiveAgentProfileDescriptor, right: ActiveAgentProfi
 
 function keyForProfile(profile: ActiveAgentProfileDescriptor): string {
   return canonicalJson(profile);
+}
+
+function matchesDrainFilter(record: StoredMutationRecord, filter: SkillCatalogInvalidationDrainFilter | undefined): boolean {
+  if (filter === undefined) return true;
+  if (filter.configurationScope !== undefined && record.identity.configurationScope !== filter.configurationScope) return false;
+  if (filter.cwd !== undefined
+    && record.identity.configurationScope !== "global"
+    && record.identity.cwd !== filter.cwd) return false;
+  return true;
+}
+
+function inspectionState(state: StoredState): SkillCatalogInvalidationRecordState {
+  if (typeof state === "object") return state.invocationState;
+  return state;
 }
 
 function isPrepared(state: StoredState): state is PreparedState {

@@ -3,7 +3,7 @@ import type { PiPackagePluginAction, PiPackagePluginMutationRequest, PiPackagePl
 import { ActiveAgentProfileAccessError } from "./activeAgentProfileProvider.js";
 import type { PiPackagePluginsConfigService } from "./piPackagePluginsConfigService.js";
 import { PiPackageMutationUncoordinatedError } from "./piPackageService.js";
-import { SkillCatalogMutationUnknownError } from "./skills/skillCatalogInvalidationOutbox.js";
+import { SkillCatalogReadBlockedError, SkillCatalogMutationUnknownError } from "./skills/skillCatalogInvalidationOutbox.js";
 import { normalizeRequestCwd } from "./workingDirectory.js";
 
 class PiPackagePluginsRequestError extends Error {}
@@ -85,6 +85,14 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function sendError(reply: FastifyReply, error: unknown): FastifyReply {
+  if (error instanceof SkillCatalogReadBlockedError) {
+    return reply.code(error.statusCode).send({
+      error: error.message,
+      code: error.code,
+      ...(error.mutationId === undefined ? {} : { mutationId: error.mutationId }),
+      retryable: error.retryable,
+    });
+  }
   if (error instanceof SkillCatalogMutationUnknownError) {
     return reply.code(503).send({ error: error.message, code: error.code, mutationId: error.mutationId, retryable: error.retryable });
   }

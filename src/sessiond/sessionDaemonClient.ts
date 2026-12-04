@@ -1,7 +1,11 @@
 import http from "node:http";
 import { WebSocket } from "ws";
 import { isHostAbsoluteAgentDir, isSafeAgentCommandForHost, type LoadOptions } from "../config.js";
-import type { ActiveAgentProfileDescriptor } from "../shared/apiTypes.js";
+import type {
+  ActiveAgentProfileDescriptor,
+  SkillCatalogInvalidationRequest,
+  SkillCatalogInvalidationResponse,
+} from "../shared/apiTypes.js";
 import { parsePiWebUiRuntimeComponent } from "../shared/piWebUiStatusParsing.js";
 import { sessiondHttpUrl, sessiondSocketPath } from "./config.js";
 
@@ -12,6 +16,22 @@ export type SessionDaemonAgentProfileResult =
 
 export interface SessionDaemonRequestClient {
   request(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<{ statusCode: number; headers: Record<string, string>; body: string }>;
+}
+
+export class SessionDaemonCatalogInvalidationError extends Error {
+  readonly statusCode: number;
+  readonly code: string | undefined;
+  readonly mutationId: string | undefined;
+  readonly retryable: boolean | undefined;
+
+  constructor(message: string, details: { statusCode: number; code?: string; mutationId?: string; retryable?: boolean }) {
+    super(message);
+    this.name = "SessionDaemonCatalogInvalidationError";
+    this.statusCode = details.statusCode;
+    this.code = details.code;
+    this.mutationId = details.mutationId;
+    this.retryable = details.retryable;
+  }
 }
 
 export class SessionDaemonClient {
@@ -27,6 +47,31 @@ export class SessionDaemonClient {
     const payload = body === undefined ? undefined : JSON.stringify(body);
     if (this.baseUrl !== undefined && this.baseUrl !== "") return this.requestUrl(method, path, payload, signal);
     return this.requestSocket(method, path, payload, signal);
+  }
+
+  async acknowledgeSkillCatalogMutation(request: SkillCatalogInvalidationRequest): Promise<SkillCatalogInvalidationResponse> {
+    const response = await this.request("POST", "/skills/catalog-generation", request);
+    let value: unknown;
+    try {
+      value = response.body === "" ? undefined : JSON.parse(response.body);
+    } catch {
+      throw new SessionDaemonCatalogInvalidationError(
+        "session daemon catalog invalidation response was not valid JSON",
+        { statusCode: response.statusCode },
+      );
+    }
+
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      throw catalogInvalidationError(response.statusCode, value, request.mutationId);
+    }
+    const parsedResponse = parseCatalogInvalidationResponse(value, request.mutationId);
+    if (parsedResponse === undefined) {
+      throw new SessionDaemonCatalogInvalidationError(
+        "session daemon catalog invalidation response was invalid",
+        { statusCode: response.statusCode, mutationId: request.mutationId },
+      );
+    }
+    return parsedResponse;
   }
 
   getActiveAgentProfile(): Promise<SessionDaemonAgentProfileResult> {
@@ -190,6 +235,40 @@ function abortError(signal: AbortSignal): Error {
 
 function asError(error: unknown): Error {
   return error instanceof Error ? error : new Error(String(error));
+}
+
+function catalogInvalidationError(statusCode: number, value: unknown, fallbackMutationId: string): SessionDaemonCatalogInvalidationError {
+  const record = isRecord(value) ? value : {};
+  const code = typeof record["code"] === "string" ? record["code"] : undefined;
+  const mutationId = typeof record["mutationId"] === "string" ? record["mutationId"] : fallbackMutationId;
+  const retryable = typeof record["retryable"] === "boolean" ? record["retryable"] : undefined;
+  const message = typeof record["error"] === "string" ? record["error"] : `session daemon catalog invalidation request returned HTTP ${String(statusCode)}`;
+  return new SessionDaemonCatalogInvalidationError(message, {
+    statusCode,
+    ...(code === undefined ? {} : { code }),
+    mutationId,
+    ...(retryable === undefined ? {} : { retryable }),
+  });
+}
+
+function parseCatalogInvalidationResponse(value: unknown, mutationId: string): SkillCatalogInvalidationResponse | undefined {
+  if (!isRecord(value) || value["mutationId"] !== mutationId) return undefined;
+  if (value["acknowledged"] === true) {
+    const catalogGeneration = value["catalogGeneration"];
+    if (typeof catalogGeneration !== "number" || !Number.isSafeInteger(catalogGeneration) || catalogGeneration < 0) return undefined;
+    return { acknowledged: true, mutationId, catalogGeneration };
+  }
+  if (value["acknowledged"] === false
+    && value["pending"] === true
+    && value["retryable"] === true
+    && value["code"] === "SKILLS_CATALOG_MUTATION_PENDING") {
+    return { acknowledged: false, mutationId, pending: true, retryable: true, code: "SKILLS_CATALOG_MUTATION_PENDING" };
+  }
+  return undefined;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 export async function getSessionDaemonActiveAgentProfile(client: SessionDaemonRequestClient): Promise<SessionDaemonAgentProfileResult> {
