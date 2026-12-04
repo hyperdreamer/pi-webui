@@ -85,7 +85,7 @@ export class CheckedSettingsAdapter implements CheckedSettingsAdapterContract {
 
   async observeChecked(scope: "global" | "project", cwd: string, agentDir: string): Promise<CheckedSettingsObservation> {
     try {
-      await this.verifySettingsFilesReadable(cwd, agentDir);
+      await this.verifySettingsFiles(cwd, agentDir);
     } catch (error) {
       throw new CheckedSettingsError(`Could not read Pi settings files: ${errorMessage(error)}`, [asError(error)]);
     }
@@ -131,9 +131,12 @@ export class CheckedSettingsAdapter implements CheckedSettingsAdapterContract {
     };
   }
 
-  private async verifySettingsFilesReadable(cwd: string, agentDir: string): Promise<void> {
+  private async verifySettingsFiles(cwd: string, agentDir: string): Promise<void> {
     const paths = [join(resolve(agentDir), "settings.json"), join(resolve(cwd), ".pi", "settings.json")];
-    const results = await Promise.allSettled(paths.map((path) => this.readSettingsFile(path)));
+    const results = await Promise.allSettled(paths.map(async (path) => {
+      const content = await this.readSettingsFile(path);
+      JSON.parse(content.startsWith("\uFEFF") ? content.slice(1) : content);
+    }));
     const failures = results.flatMap((result) => {
       if (result.status === "fulfilled" || isMissingFile(result.reason)) return [];
       return [asError(result.reason)];
@@ -158,18 +161,17 @@ export function configurationScopeForPackageScope(scope: "global" | "project" | 
 
 /** Canonical compact JSON used by both gateway and sessiond evidence. */
 export function canonicalJson(value: unknown): string {
-  const json = JSON.stringify(sortJsonValue(value));
-  return json;
+  // Apply JSON's omission and scalar rules before emitting object keys in order.
+  const normalized: unknown = JSON.parse(JSON.stringify(value));
+  return serializeSortedJson(normalized);
 }
 
-function sortJsonValue(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map((item) => item === undefined ? null : sortJsonValue(item));
-  if (!isRecord(value)) return value;
+function serializeSortedJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(serializeSortedJson).join(",")}]`;
+  if (!isRecord(value)) return JSON.stringify(value);
 
-  const entries = Object.entries(value).sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0).flatMap(([key, member]): [string, unknown][] => {
-    return member === undefined ? [] : [[key, sortJsonValue(member)]];
-  });
-  return Object.fromEntries(entries);
+  const members = Object.keys(value).sort().map((key) => `${JSON.stringify(key)}:${serializeSortedJson(value[key])}`);
+  return `{${members.join(",")}}`;
 }
 
 function drainSettingsErrors(settings: CheckedSettingsManager): Error[] {

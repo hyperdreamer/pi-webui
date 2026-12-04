@@ -204,6 +204,36 @@ describe("skills config routes", () => {
     expect(conflict.json()).toMatchObject({ code: "SKILLS_CATALOG_MUTATION_ID_CONFLICT" });
   });
 
+  it.each(["global", "project"] as const)("rejects zero-byte %s settings without advancing the catalog generation", async (scope) => {
+    const { app, store, payload, settingsPath } = await createCatalogFixture(scope);
+    payload.state = "UNKNOWN_COMMITTED";
+    await writeFile(settingsPath, "");
+
+    const response = await app.inject({ method: "POST", url: "/skills/catalog-generation", payload });
+
+    expect(response.statusCode).toBe(503);
+    expect(response.json()).toMatchObject({ code: "SKILLS_CATALOG_SETTINGS_UNAVAILABLE", retryable: true });
+    await expect(store.current(payload.profileIdentity)).resolves.toBe(0);
+
+    await writeFile(settingsPath, "{}");
+    const recovered = await app.inject({ method: "POST", url: "/skills/catalog-generation", payload });
+    expect(recovered.statusCode).toBe(200);
+    expect(recovered.json()).toEqual({ acknowledged: true, mutationId: payload.mutationId, catalogGeneration: 1 });
+    await expect(store.current(payload.profileIdentity)).resolves.toBe(1);
+  });
+
+  it.each(["global", "project"] as const)("acknowledges the specified lexicographic digest of %s integer-like settings keys", async (scope) => {
+    const { app, store, payload, settingsPath } = await createCatalogFixture(scope);
+    await writeFile(settingsPath, '{"custom":{"2":"two","10":"ten"}}');
+    payload.commitEvidence.configurationDigest = "c0873b63df89a914c028d1967114ab538b84b46f4da6a9384c4f6a817a79f07f";
+
+    const response = await app.inject({ method: "POST", url: "/skills/catalog-generation", payload });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual({ acknowledged: true, mutationId: payload.mutationId, catalogGeneration: 1 });
+    await expect(store.current(payload.profileIdentity)).resolves.toBe(1);
+  });
+
   it("replays a durable acknowledgement after the settings file becomes unreadable", async () => {
     const { app, store, payload, settingsPath } = await createCatalogFixture();
     const accepted = await app.inject({ method: "POST", url: "/skills/catalog-generation", payload });

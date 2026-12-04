@@ -1,13 +1,22 @@
 import { createHash } from "node:crypto";
-import { describe, expect, it, vi } from "vitest";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   CheckedSettingsAdapter,
   CheckedSettingsError,
+  canonicalJson,
   configurationScopeForPackageScope,
   type CheckedSettingsManager,
 } from "./checkedSettingsAdapter.js";
 
 const OBSERVED_AT = new Date("2026-11-25T12:34:56.000Z");
+const temporaryDirectories: string[] = [];
+
+afterEach(async () => {
+  await Promise.all(temporaryDirectories.splice(0).map((path) => rm(path, { recursive: true, force: true })));
+});
 
 interface DrainedError {
   scope: string;
@@ -32,6 +41,17 @@ function manager(overrides: Partial<CheckedSettingsManager> = {}): CheckedSettin
 
 function digest(value: unknown): string {
   return createHash("sha256").update(JSON.stringify(value), "utf8").digest("hex");
+}
+
+async function settingsFixture(scope: "global" | "project") {
+  const root = await mkdtemp(join(tmpdir(), "pi-webui-checked-settings-"));
+  temporaryDirectories.push(root);
+  const cwd = join(root, "project");
+  const agentDir = join(root, "agent");
+  await Promise.all([mkdir(agentDir), mkdir(join(cwd, ".pi"), { recursive: true })]);
+  const settingsPath = scope === "global" ? join(agentDir, "settings.json") : join(cwd, ".pi", "settings.json");
+  const adapter = new CheckedSettingsAdapter({ now: () => OBSERVED_AT });
+  return { adapter, cwd, agentDir, settingsPath };
 }
 
 describe("CheckedSettingsAdapter", () => {
@@ -102,6 +122,22 @@ describe("CheckedSettingsAdapter", () => {
     });
   });
 
+  it("serializes integer-like keys lexicographically at every object depth", () => {
+    const settings = {
+      "2": "two",
+      "10": "ten",
+      custom: { "2": "nested two", "10": "nested ten" },
+      values: [{ "2": "second", "10": "first" }, undefined, null],
+      omitted: undefined,
+    };
+    const expectedJson = '{"10":"ten","2":"two","custom":{"10":"nested ten","2":"nested two"},"values":[{"10":"first","2":"second"},null,null]}';
+    const serialized = canonicalJson(settings);
+
+    expect(serialized).toBe(expectedJson);
+    expect(createHash("sha256").update(serialized, "utf8").digest("hex"))
+      .toBe(createHash("sha256").update(expectedJson, "utf8").digest("hex"));
+  });
+
   it("accepts an absent settings layer as empty but rejects malformed or failed reads", async () => {
     const missingFileAdapter = new CheckedSettingsAdapter({
       createSettingsManager: () => manager({ getProjectSettings: () => ({}) }),
@@ -147,5 +183,63 @@ describe("CheckedSettingsAdapter", () => {
     expect(configurationScopeForPackageScope("user")).toBe("global");
     expect(configurationScopeForPackageScope("global")).toBe("global");
     expect(configurationScopeForPackageScope("project")).toBe("project");
+  });
+});
+
+describe.each(["global", "project"] as const)("CheckedSettingsAdapter real SDK %s layer", (scope) => {
+  it("accepts a missing settings file as an empty layer", async () => {
+    const { adapter, cwd, agentDir } = await settingsFixture(scope);
+
+    await expect(adapter.observeChecked(scope, cwd, agentDir)).resolves.toEqual({
+      configurationScope: scope,
+      cwd,
+      configurationDigest: digest({}),
+      observedAt: OBSERVED_AT.toISOString(),
+    });
+  });
+
+  it("accepts an existing valid empty settings object", async () => {
+    const { adapter, cwd, agentDir, settingsPath } = await settingsFixture(scope);
+    await writeFile(settingsPath, "{}");
+
+    await expect(adapter.observeChecked(scope, cwd, agentDir)).resolves.toMatchObject({
+      configurationScope: scope,
+      configurationDigest: digest({}),
+    });
+  });
+
+  it.each([
+    ["zero-byte", ""],
+    ["whitespace-only", " \t\r\n"],
+    ["malformed", "{malformed"],
+  ])("rejects an existing %s settings file", async (_kind, content) => {
+    const { adapter, cwd, agentDir, settingsPath } = await settingsFixture(scope);
+    await writeFile(settingsPath, content);
+
+    await expect(adapter.observeChecked(scope, cwd, agentDir)).rejects.toMatchObject({
+      code: "SKILLS_CATALOG_SETTINGS_UNAVAILABLE",
+      statusCode: 503,
+      retryable: true,
+    });
+  });
+
+  it("preserves supported leading BOM handling and SDK settings migrations", async () => {
+    const { adapter, cwd, agentDir, settingsPath } = await settingsFixture(scope);
+    await writeFile(settingsPath, '\uFEFF{"queueMode":"one-at-a-time","skills":{"enableSkillCommands":false,"customDirectories":["/custom"]}}');
+
+    await expect(adapter.observeChecked(scope, cwd, agentDir)).resolves.toMatchObject({
+      configurationDigest: digest({ enableSkillCommands: false, skills: ["/custom"], steeringMode: "one-at-a-time" }),
+    });
+  });
+
+  it("hashes lexicographically ordered integer-like keys through real settings observations", async () => {
+    const { adapter, cwd, agentDir, settingsPath } = await settingsFixture(scope);
+    await writeFile(settingsPath, '{"2":"two","10":"ten","custom":{"2":"nested two","10":"nested ten"},"values":[{"2":"second","10":"first"},null,null]}');
+    const expectedJson = '{"10":"ten","2":"two","custom":{"10":"nested ten","2":"nested two"},"values":[{"10":"first","2":"second"},null,null]}';
+
+    await expect(adapter.observeChecked(scope, cwd, agentDir)).resolves.toMatchObject({
+      configurationScope: scope,
+      configurationDigest: createHash("sha256").update(expectedJson, "utf8").digest("hex"),
+    });
   });
 });
