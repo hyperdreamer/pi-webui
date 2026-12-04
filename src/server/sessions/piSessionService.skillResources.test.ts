@@ -434,19 +434,30 @@ describe("PiSessionService active skill resources", () => {
     }
   });
 
-  it("keeps workspace lookups isolated and rejects a session-id prefix", async () => {
+  it("keeps exact workspace lookups isolated and does not widen absent ids to prefixes", async () => {
     const fake = fakeRuntime("exact-skill-session");
     const createAgentRuntime = vi.fn(runtimeCreator(fake.runtime));
     const service = makeService(fake.runtime, createAgentRuntime);
 
     try {
       await service.status(sessionRef("exact-skill-session"));
-      await expect(service.skillResources(sessionRef("exact-skill-session", "/another-workspace"))).resolves.toMatchObject({
-        runtimeStatus: "absent",
+      const readSkills = vi.spyOn(fake.session.resourceLoader, "getSkills");
+      await expect(service.skillResources(sessionRef("exact-skill-session", "/another-workspace"))).rejects.toMatchObject({ code: "session-mismatch" });
+      expect(readSkills).not.toHaveBeenCalled();
+      await expect(service.skillResources(sessionRef("exact-skill"))).resolves.toEqual({
+        sessionId: "exact-skill",
         runtimeGeneration: 0,
+        runtimeStatus: "absent",
+        ready: false,
         skills: [],
       });
-      await expect(service.skillResources(sessionRef("exact-skill"))).rejects.toMatchObject({ code: "session-mismatch" });
+      await expect(service.skillResources(sessionRef("missing-skill", "/another-workspace"))).resolves.toEqual({
+        sessionId: "missing-skill",
+        runtimeGeneration: 0,
+        runtimeStatus: "absent",
+        ready: false,
+        skills: [],
+      });
       expect(createAgentRuntime).toHaveBeenCalledTimes(1);
     } finally {
       await service.dispose();

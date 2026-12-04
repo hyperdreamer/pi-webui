@@ -30,6 +30,35 @@ describe("machine-scoped session proxy routes", () => {
     expect(daemon.requests).toEqual([{ method: "GET", path: "/sessions?cwd=/repo", body: undefined }]);
   });
 
+  it("strips the local machine prefix when forwarding active session skill resources", async () => {
+    const cwd = "/repo with spaces";
+    const responseBody = {
+      sessionId: "session 1",
+      runtimeGeneration: 3,
+      runtimeStatus: "ready",
+      ready: true,
+      skills: [],
+    };
+    daemon.respondWith({
+      statusCode: 200,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(responseBody),
+    });
+
+    const response = await app.inject({
+      method: "GET",
+      url: `/api/machines/local/sessions/session%201/skill-resources?cwd=${encodeURIComponent(cwd)}`,
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual(responseBody);
+    expect(daemon.requests).toEqual([{
+      method: "GET",
+      path: `/sessions/session%201/skill-resources?cwd=${encodeURIComponent(cwd)}`,
+      body: undefined,
+    }]);
+  });
+
   it("forwards session-default reads and writes without a session id", async () => {
     const read = await app.inject({
       method: "GET",
@@ -345,8 +374,8 @@ interface FakeSessionDaemonResponse {
   body: string;
 }
 
-describe("receiving gateway session-list cancellation", () => {
-  it("forwards disconnect cancellation only to the remote session list read", async () => {
+describe("receiving gateway cancellable session reads", () => {
+  it("forwards disconnect cancellation only to selected session reads", async () => {
     const pending = pendingSessionDaemon();
     const listReply = makeObservedReply();
     const list = proxySessionDaemonRequest(pending.daemon, "/api", { method: "GET", url: "/sessions?cwd=%2Frepo" }, listReply.reply);
@@ -366,9 +395,11 @@ describe("receiving gateway session-list cancellation", () => {
       ["/api", "/api/sessions?cwd=%2Frepo"],
       ["/api", "/api/sessions/s1/links?cwd=%2Frepo"],
       ["/api", "/api/sessions/s1/locator?cwd=%2Frepo"],
+      ["/api", "/api/sessions/s1/skill-resources?cwd=%2Frepo"],
       ["/api/machines/local", "/api/machines/local/sessions?cwd=%2Frepo"],
       ["/api/machines/local", "/api/machines/local/sessions/s1/links?cwd=%2Frepo"],
       ["/api/machines/local", "/api/machines/local/sessions/s1/locator?cwd=%2Frepo"],
+      ["/api/machines/local", "/api/machines/local/sessions/s1/skill-resources?cwd=%2Frepo"],
     ] as const;
     for (const [prefix, url] of cancellable) {
       const reply = makeObservedReply();
@@ -382,6 +413,8 @@ describe("receiving gateway session-list cancellation", () => {
     const unsignalled: { prefix?: string; request: { method: string; url: string; body?: unknown } }[] = [
       { request: { method: "GET", url: "/sessions" } },
       { request: { method: "GET", url: "/sessions/s1/status?cwd=%2Frepo" } },
+      { request: { method: "GET", url: "/sessions/s1/skill-resources" } },
+      { request: { method: "GET", url: "/sessions/s1/skill-resources?cwd=" } },
       { request: { method: "POST", url: "/sessions/s1/prompt", body: { text: "hi" } } },
       { request: { method: "GET", url: "/sessions?cwd=" } },
       { request: { method: "GET", url: "/sessions/unread?cwd=%2Frepo" } },
@@ -397,6 +430,23 @@ describe("receiving gateway session-list cancellation", () => {
       pending.calls[0]?.resolve(okDaemonResponse("{\"ok\":true}"));
       await expect(run).resolves.toBe(reply.reply);
     }
+  });
+
+  it("aborts a skill-resource daemon read when the browser disconnects", async () => {
+    const pending = pendingSessionDaemon();
+    const reply = makeObservedReply();
+    const run = proxySessionDaemonRequest(pending.daemon, "/api/machines/local", {
+      method: "GET",
+      url: "/api/machines/local/sessions/session-1/skill-resources?cwd=%2Frepo",
+    }, reply.reply);
+
+    expect(pending.calls[0]?.path).toBe("/sessions/session-1/skill-resources?cwd=%2Frepo");
+    expect(pending.calls[0]?.signal).toBeInstanceOf(AbortSignal);
+    reply.raw.emit("close");
+
+    await expect(run).resolves.toBe(reply.reply);
+    expect(pending.calls[0]?.signal?.aborted).toBe(true);
+    expect(reply.writes).toEqual([]);
   });
 
   it("forwards the daemon locator call with its browser-owned cancellation signal", async () => {

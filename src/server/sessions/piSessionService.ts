@@ -5510,19 +5510,20 @@ export class PiSessionService implements SessionRouteService {
       ready: false,
       skills: [],
     };
-    if (this.archiveTransitionActive(requestedSessionId)) return absent;
-
-    const capturedActive = this.activeForLookup(ref);
+    const capturedActive = this.active.get(requestedSessionId);
     if (capturedActive === undefined) return absent;
+    if (isPiSessionRef(ref) && !lookupMatchesActiveSession(ref, capturedActive))
+      throw new SessionIdentityMismatchError();
+    if (this.archiveTransitionActive(requestedSessionId)) return absent;
     const capturedRuntime = capturedActive.runtime;
     const capturedSession = capturedRuntime.session;
+    if (capturedSession.sessionId !== requestedSessionId)
+      throw new SessionIdentityMismatchError();
     if (
       this.archiveTransitionActive(capturedSession.sessionId) ||
       this.archivedSessionManagers.has(capturedSession.sessionManager)
     )
       return absent;
-    if (capturedSession.sessionId !== requestedSessionId)
-      throw new SessionIdentityMismatchError();
 
     const requestedCwd = isPiSessionRef(ref) ? ref.cwd : capturedRuntime.cwd;
     const capturedReadiness = this.resourceReadinessBySession.get(capturedSession);
@@ -5543,7 +5544,7 @@ export class PiSessionService implements SessionRouteService {
     ))).filter((skill): skill is SessionSkillResource => skill !== undefined);
 
     if (this.archiveTransitionActive(capturedSession.sessionId)) return absent;
-    const currentActive = this.activeForLookup(ref);
+    const currentActive = this.active.get(requestedSessionId);
     if (currentActive === undefined) return absent;
     const currentSession = currentActive.runtime.session;
     if (this.archivedSessionManagers.has(currentSession.sessionManager))

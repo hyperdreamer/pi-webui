@@ -18,7 +18,8 @@ export interface SessionProxyRequest {
 type CancellableSessionReadPath =
   | "/sessions"
   | "/sessions/:sessionId/links"
-  | "/sessions/:sessionId/locator";
+  | "/sessions/:sessionId/locator"
+  | "/sessions/:sessionId/skill-resources";
 
 const CANCELLABLE_SESSION_PROXY_PREFIXES = new Set(["/api", "/api/machines/local"]);
 
@@ -26,6 +27,7 @@ const CANCELLABLE_SESSION_READ_ROUTES = [
   { method: "GET", path: "/sessions" },
   { method: "GET", path: "/sessions/:sessionId/links" },
   { method: "GET", path: "/sessions/:sessionId/locator" },
+  { method: "GET", path: "/sessions/:sessionId/skill-resources" },
 ] as const satisfies readonly { method: "GET"; path: CancellableSessionReadPath }[];
 
 const FORWARDED_RESPONSE_HEADERS = [
@@ -72,8 +74,8 @@ export function registerSessionProxyRoutes(app: FastifyInstance, daemon: Session
 
 /**
  * Forwards one browser request to the session daemon. The receiving gateway's
- * own session-list, link-index, and locator reads (each with a nonempty `cwd`)
- * take the browser's lifecycle signal, so a dropped browser stops the daemon
+ * own session-list, link-index, locator, and skill-resource reads (each with a nonempty
+ * `cwd`) take the browser's lifecycle signal, so a dropped browser stops the daemon
  * transport and its buffering without touching accepted mutations or enumeration.
  */
 export async function proxySessionDaemonRequest(

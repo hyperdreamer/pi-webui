@@ -226,6 +226,20 @@ export function registerSessionRoutes(app: FastifyInstance, sessions: SessionRou
     }
   });
 
+  app.get<{ Params: { sessionId: string }; Querystring: SessionQuery }>(`${prefix}/sessions/:sessionId/skill-resources`, async (request, reply) => {
+    let lookup: SessionLookup;
+    try {
+      lookup = skillResourcesLookup(request.params.sessionId, request.query);
+    } catch (error) {
+      return reply.code(400).send({ error: { code: "malformed", message: errorMessage(error) } });
+    }
+    try {
+      return await sessions.skillResources(lookup);
+    } catch (error) {
+      return reply.code(sessionLinkErrorStatus(error)).send({ error: sessionLinkErrorBody(error) });
+    }
+  });
+
   app.get<{ Params: { sessionId: string }; Querystring: SessionQuery }>(`${prefix}/sessions/:sessionId/links`, async (request, reply) => {
     let lookup: SessionLookup;
     try {
@@ -884,6 +898,13 @@ function rememberModelPolicyLookup(
     throw new Error("cwd query parameter must be a string");
   }
   return sessionLookupFromCwd(id, cwd);
+}
+
+function skillResourcesLookup(id: string, query: unknown): SessionLookup {
+  if (!isRecord(query) || Object.keys(query).length !== 1 || typeof query["cwd"] !== "string" || query["cwd"] === "") {
+    throw new Error("Exactly one non-empty cwd query parameter is required.");
+  }
+  return { id, cwd: normalizeRequestCwd(requireNonEmptyBoundedString(query["cwd"], "cwd", MAX_NOTIFICATION_CWD_LENGTH)) };
 }
 
 function sessionLinkLookup(id: string, query: unknown): SessionLookup {

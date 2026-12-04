@@ -14,6 +14,7 @@ import {
   type SessionLinksResponse,
   type SessionModelPolicyResponse,
   type SessionModelPolicyUpdate,
+  type SessionSkillResourcesResponse,
   type SessionStartOptions,
   type StarterModelPolicyPreference,
   type SessionReorderRequest,
@@ -47,6 +48,7 @@ import { testModelRuntime } from "./piSessionService.testSupport.js";
 import { SessionNotificationStore } from "./sessionNotificationStore.js";
 import { sessionRouteFastifyOptions } from "./sessionRouteFastifyOptions.js";
 import type { SessionRouteLookup, SessionRouteRef, SessionRouteService } from "./sessionService.js";
+import { SessionIdentityMismatchError } from "./sessionService.js";
 import { registerSessionRoutes } from "./sessionRoutes.js";
 import { RememberCurrentModelPolicyConflictError } from "./rememberCurrentModelPolicy.js";
 import type { NormalizedSessionCleanupRequest } from "./sessionCleanup.js";
@@ -733,6 +735,65 @@ describe("session routes", () => {
     }
   });
 
+  it("returns active session skill resources for a required normalized cwd", async () => {
+    const routeApp = Fastify({ logger: false });
+    await routeApp.register(fastifyWebsocket);
+    const eventHub = new SessionEventHub();
+    const routeService = new CapturingRouteSessionService();
+    routeService.skillResourcesResponse = {
+      sessionId: "session-1",
+      runtimeGeneration: 4,
+      runtimeStatus: "ready",
+      ready: true,
+      skills: [],
+    };
+    registerSessionRoutes(routeApp, routeService, eventHub);
+
+    try {
+      const response = await routeApp.inject({
+        method: "GET",
+        url: `/sessions/session-1/skill-resources?cwd=${encodeURIComponent("/repo/./")}`,
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual(routeService.skillResourcesResponse);
+      expect(routeService.skillResourcesCalls).toEqual([{ id: "session-1", cwd: resolve("/repo") }]);
+    } finally {
+      await routeService.dispose();
+      await routeApp.close();
+    }
+  });
+
+  it("requires one non-empty skill-resource cwd and maps service identity mismatches", async () => {
+    const routeApp = Fastify({ logger: false });
+    await routeApp.register(fastifyWebsocket);
+    const eventHub = new SessionEventHub();
+    const routeService = new CapturingRouteSessionService();
+    registerSessionRoutes(routeApp, routeService, eventHub);
+
+    try {
+      const missing = await routeApp.inject({ method: "GET", url: "/sessions/session-1/skill-resources" });
+      const empty = await routeApp.inject({ method: "GET", url: "/sessions/session-1/skill-resources?cwd=" });
+      const malformed = await routeApp.inject({ method: "GET", url: "/sessions/session-1/skill-resources?cwd=%2Frepo&cwd=%2Fother" });
+
+      expect([missing.statusCode, empty.statusCode, malformed.statusCode]).toEqual([400, 400, 400]);
+      expect(routeService.skillResourcesCalls).toEqual([]);
+
+      routeService.skillResourcesError = new SessionIdentityMismatchError();
+      const mismatch = await routeApp.inject({
+        method: "GET",
+        url: `/sessions/session-1/skill-resources?cwd=${encodeURIComponent("/other/./")}`,
+      });
+
+      expect(mismatch.statusCode).toBe(409);
+      expect(mismatch.json()).toEqual({ error: { code: "session-mismatch", message: "The requested session identity did not match." } });
+      expect(routeService.skillResourcesCalls).toEqual([{ id: "session-1", cwd: resolve("/other") }]);
+    } finally {
+      await routeService.dispose();
+      await routeApp.close();
+    }
+  });
+
   it("keeps legacy per-session routes usable without cwd", async () => {
     const routeApp = Fastify({ logger: false });
     await routeApp.register(fastifyWebsocket);
@@ -1310,6 +1371,21 @@ class CapturingRouteSessionService implements SessionRouteService {
   };
   sessionLinks(): Promise<SessionLinksResponse> { return Promise.resolve(this.sessionLinksResponse); }
   sessionLocator(): Promise<SessionLocatorResponse> { return Promise.resolve({ contractVersion: 1, sessionId: "full-session-id", cwd: "/canonical/session/root" }); }
+
+  readonly skillResourcesCalls: SessionRouteLookup[] = [];
+  skillResourcesResponse: SessionSkillResourcesResponse = {
+    sessionId: "session-1",
+    runtimeGeneration: 0,
+    runtimeStatus: "absent",
+    ready: false,
+    skills: [],
+  };
+  skillResourcesError: Error | undefined;
+  skillResources(lookup: SessionRouteLookup): Promise<SessionSkillResourcesResponse> {
+    this.skillResourcesCalls.push(lookup);
+    if (this.skillResourcesError !== undefined) return Promise.reject(this.skillResourcesError);
+    return Promise.resolve(this.skillResourcesResponse);
+  }
 
   extensionEntriesResponse: SessionExtensionEntry[] = [];
   readonly extensionEntriesCalls: SessionRouteLookup[] = [];

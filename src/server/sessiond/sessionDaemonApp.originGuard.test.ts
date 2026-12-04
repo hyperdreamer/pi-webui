@@ -51,6 +51,7 @@ async function daemonFixture(allowedOrigins: string[] = []) {
     cleanup: unused, forceCleanup: unused, archiveMany: unused, deleteArchivedMany: unused, shell: unused, runCommand: unused,
     respondToCommand: unused, navigateTree: unused, editFromHere: unused, forkFromHere: unused, abort: unused, stop: unused,
     archive: unused, archiveTree: unused, restore: unused, reload: unused, detachParent: unused, pin: unused, unpin: unused, reorder: unused,
+    skillResources: unused,
   };
   const terminalCalls: string[] = [];
   const terminals: TerminalRouteService = {

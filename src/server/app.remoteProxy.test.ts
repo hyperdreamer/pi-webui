@@ -33,6 +33,10 @@ const SESSION_LINK_ROUTE_SPECS = [
   { method: "GET", path: "/sessions/:sessionId/locator" },
 ];
 
+const SESSION_SKILL_RESOURCE_ROUTE_SPECS = [
+  { method: "GET", path: "/sessions/:sessionId/skill-resources" },
+];
+
 const SESSION_ARTIFACT_ROUTE_SPECS = [
   { method: "GET", path: "/session-artifacts/:sessionId" },
 ];
@@ -162,7 +166,7 @@ const REMOTE_SESSION_PROXY_CASES: readonly RemoteSessionProxyCase[] = [
 
 describe("buildApp remote machine proxy routes", () => {
   it("registers task handlers ahead of the generic proxy and translates encoded task paths", async () => {
-    expect(FEDERATED_HTTP_ROUTES).toEqual(expect.arrayContaining([...TASK_ROUTE_SPECS, ...SESSION_LINK_ROUTE_SPECS, ...SESSION_ARTIFACT_ROUTE_SPECS]));
+    expect(FEDERATED_HTTP_ROUTES).toEqual(expect.arrayContaining([...TASK_ROUTE_SPECS, ...SESSION_LINK_ROUTE_SPECS, ...SESSION_SKILL_RESOURCE_ROUTE_SPECS, ...SESSION_ARTIFACT_ROUTE_SPECS]));
     expect(REMOTE_HTTP_ROUTES).not.toEqual(expect.arrayContaining(TASK_ROUTE_SPECS));
 
     const machineId = "machine / id";
@@ -356,6 +360,44 @@ describe("buildApp remote machine proxy routes", () => {
     expect(response.headers["content-type"]).toContain("application/json");
     expect(response.json()).toEqual([{ id: "p1", name: "Remote Project", path: "/repo", createdAt: "now" }]);
     expect(request).toHaveBeenCalledWith("GET", "/api/projects?active=true", undefined, REPLY_OWNED_SIGNAL);
+  });
+
+  it("serves skill resources from the selected remote sessiond instead of the local runtime", async () => {
+    const sessionId = "remote session";
+    const cwd = "/remote workspace";
+    const skillResources = {
+      sessionId,
+      runtimeGeneration: 9,
+      runtimeStatus: "ready",
+      ready: true,
+      skills: [{ name: "project-manager", filePath: "/remote/.pi/skills/project-manager/SKILL.md", sourceInfo: { source: "extension:project-manager", scope: "temporary" } }],
+    };
+    const request = vi.fn<MachineClient["request"]>(() => Promise.resolve({
+      statusCode: 200,
+      headers: { "content-type": "application/json" },
+      body: Readable.from([JSON.stringify(skillResources)]),
+    }));
+    const machineId = await addRemoteMachine(request);
+
+    expect(FEDERATED_HTTP_ROUTES.filter((route) => route.path === "/sessions/:sessionId/skill-resources"))
+      .toEqual([{ method: "GET", path: "/sessions/:sessionId/skill-resources" }]);
+    expect(REMOTE_HTTP_ROUTES).toContainEqual({ method: "GET", path: "/sessions/:sessionId/skill-resources" });
+
+    const response = await appTestContext.app.inject({
+      method: "GET",
+      url: `/api/machines/${machineId}/sessions/${encodeURIComponent(sessionId)}/skill-resources?cwd=${encodeURIComponent(cwd)}`,
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual(skillResources);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenCalledWith(
+      "GET",
+      `/api/sessions/${encodeURIComponent(sessionId)}/skill-resources?cwd=${encodeURIComponent(cwd)}`,
+      undefined,
+      REPLY_OWNED_SIGNAL,
+    );
+    expect(appTestContext.sessionDaemonRequests).toHaveLength(0);
   });
 
   it("preserves the force-refresh query when proxying update checks", async () => {
