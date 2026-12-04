@@ -123,6 +123,42 @@ describe("PiWebUiApp activity rail orchestration", () => {
     expect(activeActivityId(app)).toBe("example:a");
   });
 
+  it.each([
+    { pluginId: "example", localId: "dashboard", sourcePluginId: undefined, hasGraphRefresh: false },
+    { pluginId: "example", localId: "session.graph", sourcePluginId: undefined, hasGraphRefresh: false },
+    { pluginId: "session-graph", localId: "other", sourcePluginId: undefined, hasGraphRefresh: false },
+    { pluginId: "session-graph", localId: "session.graph", sourcePluginId: "example", hasGraphRefresh: false },
+    { pluginId: "session-graph", localId: "session.graph", sourcePluginId: undefined, hasGraphRefresh: true },
+    { pluginId: "remote-session-graph", localId: "session.graph", sourcePluginId: "session-graph", hasGraphRefresh: true },
+  ])("scopes graph refresh for $pluginId:$localId with source $sourcePluginId", ({ pluginId, localId, sourcePluginId, hasGraphRefresh }) => {
+    const app = createApp();
+    let renderedContext: ActivityRailContext | undefined;
+    pluginRegistry(app).register({
+      id: pluginId,
+      ...(sourcePluginId === undefined ? {} : { sourcePluginId, machineId: remoteMachine.id }),
+      plugin: {
+        apiVersion: 1,
+        name: "Activity refresh scope",
+        activate: () => ({ contributions: { activityRailItems: [{
+          id: localId,
+          title: "Activity refresh scope",
+          icon: html`<span></span>`,
+          render: (context) => { renderedContext = context; return html`<p>Activity body</p>`; },
+        }] } }),
+      },
+    });
+    setAppState(app, selectedActivityState());
+    const contributionId: QualifiedContributionId = `${pluginId}:${localId}`;
+
+    expect("refreshSessionGraph" in createActivityRailContext(app, contributionId).host).toBe(hasGraphRefresh);
+    openActivityRailItem(app, contributionId, vi.fn());
+    renderActiveActivity(app);
+
+    expect(renderedContext).toBeDefined();
+    if (renderedContext === undefined) throw new Error("Expected a rendered activity context");
+    expect("refreshSessionGraph" in renderedContext.host).toBe(hasGraphRefresh);
+  });
+
   it("does not expose workspace scope when no workspace is selected", () => {
     const app = createApp();
     setAppState(app, {

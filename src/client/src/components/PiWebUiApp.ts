@@ -4251,6 +4251,8 @@ export class PiWebUiApp extends LitElement {
     const activityRailGeneration = this.activeActivityRailId === contributionId
       ? this.activeActivityRailGeneration
       : undefined;
+    const isSessionGraph = this.plugins.getActivityRailItems()
+      .some((activity) => activity.id === contributionId && this.isSessionGraphContribution(activity));
     const createContext = (origin: string): InternalActivityRailContext => installActivityRailScope({
       ...this.createPluginRuntimeContextForOrigin(origin, machine.id),
       machine,
@@ -4264,11 +4266,13 @@ export class PiWebUiApp extends LitElement {
       ...(this.state.sessionGraphResolution === undefined ? {} : { sessionGraphResolution: this.state.sessionGraphResolution }),
       host: {
         requestRender: () => { this.requestUpdate(); },
-        refreshSessionGraph: async () => {
-          if (activityRailGeneration !== undefined && this.activeActivityRailItem()?.generation === activityRailGeneration) {
-            await this.sessionGraphAvailability?.refresh();
-          }
-        },
+        ...(isSessionGraph ? {
+          refreshSessionGraph: async () => {
+            if (activityRailGeneration !== undefined && this.activeActivityRailItem()?.generation === activityRailGeneration) {
+              await this.sessionGraphAvailability?.refresh();
+            }
+          },
+        } : {}),
         close: () => {
           if (activityRailGeneration !== undefined) {
             this.closeActivityRailItem(contributionId, activityRailGeneration);
