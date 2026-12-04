@@ -156,6 +156,72 @@ describe("settings-dialog Pi package orchestration", () => {
     expect(getDialogProperty(dialog, "packageLoading")).toBe(false);
   });
 
+  it("does not let a retired package recovery load overwrite a newer workspace error", async () => {
+    const unknown = new HttpRequestError("The package operation may have completed.", 503, {
+      code: "PI_PACKAGE_MUTATION_UNKNOWN",
+      mutationId: "mutation-first",
+      retryable: true,
+    });
+    const callback = deferred<undefined>();
+    vi.spyOn(piPackagesApi, "install").mockRejectedValue(unknown);
+    vi.spyOn(piPackagesApi, "packages")
+      .mockResolvedValueOnce({ packages: [] })
+      .mockRejectedValueOnce(new Error("current workspace package list failed"));
+    const onPackageMutationAcknowledged = vi.fn(async () => { await callback.promise; });
+    const dialog = new SettingsDialog();
+    Reflect.set(dialog, "cwd", "/first");
+    Reflect.set(dialog, "onPackageMutationAcknowledged", onPackageMutationAcknowledged);
+    await expect(callDialogPromise(dialog, "installPiPackage", "npm:tools")).rejects.toBe(unknown);
+
+    const recovery = callDialogPromise(dialog, "loadPackagesForTarget");
+    await vi.waitFor(() => { expect(onPackageMutationAcknowledged).toHaveBeenCalledOnce(); });
+
+    Reflect.set(dialog, "cwd", "/second");
+    callDialogUpdated(dialog, new Map([["cwd", "/first"]]));
+    await callDialogPromise(dialog, "loadPackagesForTarget");
+    const currentError = getDialogProperty(dialog, "packageError");
+    expect(currentError).toContain("current workspace package list failed");
+
+    callback.resolve(undefined);
+    await recovery;
+
+    expect(getDialogProperty(dialog, "packageError")).toBe(currentError);
+  });
+
+  it("does not let a recovery callback overwrite a newer unknown mutation on the same workspace", async () => {
+    const firstUnknown = new HttpRequestError("The first package operation may have completed.", 503, {
+      code: "PI_PACKAGE_MUTATION_UNKNOWN",
+      mutationId: "mutation-first",
+      retryable: true,
+    });
+    const secondUnknown = new HttpRequestError("The second package operation may have completed.", 503, {
+      code: "PI_PACKAGE_MUTATION_UNKNOWN",
+      mutationId: "mutation-second",
+      retryable: false,
+    });
+    const callback = deferred<undefined>();
+    const install = vi.spyOn(piPackagesApi, "install").mockRejectedValueOnce(firstUnknown).mockRejectedValueOnce(secondUnknown);
+    vi.spyOn(piPackagesApi, "packages").mockResolvedValue({ packages: [] });
+    const onPackageMutationAcknowledged = vi.fn(async () => { await callback.promise; });
+    const dialog = new SettingsDialog();
+    Reflect.set(dialog, "cwd", "/workspace");
+    Reflect.set(dialog, "onPackageMutationAcknowledged", onPackageMutationAcknowledged);
+    await expect(callDialogPromise(dialog, "installPiPackage", "npm:first")).rejects.toBe(firstUnknown);
+
+    const recovery = callDialogPromise(dialog, "loadPackagesForTarget");
+    await vi.waitFor(() => { expect(onPackageMutationAcknowledged).toHaveBeenCalledOnce(); });
+    await expect(callDialogPromise(dialog, "installPiPackage", "npm:second")).rejects.toBe(secondUnknown);
+    const currentError = getDialogProperty(dialog, "packageError");
+    expect(currentError).toContain("mutation-second");
+    expect(install).toHaveBeenCalledTimes(2);
+
+    callback.resolve(undefined);
+    await recovery;
+
+    expect(getDialogProperty(dialog, "packageError")).toBe(currentError);
+    expect(getDialogProperty(dialog, "packageMutationUnknown")).toEqual({ mutationId: "mutation-second", retryable: false });
+  });
+
   it("retires a mutation response after a same-machine workspace switch", async () => {
     const pending = deferred<PiPackageMutationResponse>();
     const remove = vi.spyOn(piPackagesApi, "remove").mockReturnValue(pending.promise);

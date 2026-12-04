@@ -509,14 +509,15 @@ export class SettingsDialog extends LitElement {
       if (this.cwd !== cwd || !this.isCurrentPackageLoad(requestSeq, target)) return;
 
       this.packagesResponse = result.packagesResponse;
-      if (result.packagesResponse !== undefined && this.packageMutationUnknown !== undefined) {
-        // A successful package-list read has passed the outbox catalog fence, so recovery is acknowledged.
-        this.packageMutationUnknown = undefined;
-        await this.onPackageMutationAcknowledged?.();
-      }
+      const recoveredUnknown = result.packagesResponse === undefined ? undefined : this.packageMutationUnknown;
+      if (recoveredUnknown !== undefined) this.packageMutationUnknown = undefined;
       this.packageError = result.error === "" || this.packageMutationUnknown === undefined
         ? result.error
         : `${this.unknownPackageMutationMessage(target, this.packageMutationUnknown)} ${result.error}`;
+      if (recoveredUnknown !== undefined) {
+        // Publish this read's state before awaiting the host refresh so it cannot overwrite newer target state.
+        await this.onPackageMutationAcknowledged?.();
+      }
     } finally {
       if (this.isCurrentPackageLoad(requestSeq, target)) this.packageLoading = false;
     }

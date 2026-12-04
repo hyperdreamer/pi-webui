@@ -1,5 +1,6 @@
 import { LitElement, css, html, svg, type PropertyValues, type TemplateResult } from "lit";
 import { customElement, property, query, state } from "lit/decorators.js";
+import { HttpRequestError } from "../api/http";
 import {
   piPackagePluginsApi,
   sessionsApi,
@@ -22,6 +23,13 @@ interface PluginsTarget {
 interface PackageGroup {
   scope: PiPackagePluginScope;
   packages: PiPackagePluginInfo[];
+}
+
+interface UnknownPluginMutation {
+  target: PluginsTarget;
+  mutationId: string;
+  retryable: boolean;
+  message: string;
 }
 
 /**
@@ -50,6 +58,7 @@ export class PluginsConfigDialog extends LitElement {
   @state() private busyKey: string | undefined;
   @state() private actionError = "";
   @state() private actionMessage = "";
+  @state() private unknownMutation: UnknownPluginMutation | undefined;
 
   @query("#plugin-source") private pluginSourceInput?: HTMLInputElement;
 
@@ -83,6 +92,7 @@ export class PluginsConfigDialog extends LitElement {
             </button>
           </header>
 
+          ${this.renderUnknownMutation()}
           <div class="dialog-body">
             ${this.renderPackageList()}
             <main class="detail-pane">
@@ -160,7 +170,7 @@ export class PluginsConfigDialog extends LitElement {
               aria-checked=${String(enabled)}
               aria-label=${enabled ? "Disable package" : "Enable package"}
               title=${enabled ? "Disable package" : "Enable package"}
-              ?disabled=${busy || reloadBusy}
+              ?disabled=${this.unknownMutation !== undefined || busy || reloadBusy}
               @click=${() => { void this.runAction(pkg.disabled ? "enable" : "disable", pkg); }}
             ><span></span></button>
             <span class="scope-tag ${pkg.scope}">${pkg.scope}</span>
@@ -168,13 +178,13 @@ export class PluginsConfigDialog extends LitElement {
             <code title=${pkg.source}>${pkg.source}</code>
           </div>
           <div class="package-actions">
-            <button type="button" class="secondary" ?disabled=${busy || reloadBusy} @click=${() => { void this.runAction("update", pkg); }}>
+            <button type="button" class="secondary" ?disabled=${this.unknownMutation !== undefined || busy || reloadBusy} @click=${() => { void this.runAction("update", pkg); }}>
               ${this.busyKey === `update:${key}` ? "Updating..." : "Update"}
             </button>
             <button type="button" class="secondary" ?disabled=${this.session === undefined || busy || reloadBusy} title=${this.session === undefined ? "Open a session to reload" : "Reload current session"} @click=${() => { void this.reloadSession(); }}>
               ${reloadBusy ? "Reloading..." : "Reload session"}
             </button>
-            <button type="button" class="danger" ?disabled=${busy || reloadBusy} @click=${() => { void this.runAction("remove", pkg); }}>
+            <button type="button" class="danger" ?disabled=${this.unknownMutation !== undefined || busy || reloadBusy} @click=${() => { void this.runAction("remove", pkg); }}>
               ${this.busyKey === `remove:${key}` ? "Removing..." : "Remove"}
             </button>
           </div>
@@ -262,7 +272,7 @@ export class PluginsConfigDialog extends LitElement {
               <button type="button" class=${this.installScope === scope ? "selected" : ""} @click=${() => { this.installScope = scope; }}>${scope}</button>
             `)}
           </div>
-          <button type="button" class="primary" ?disabled=${busy || this.installSource.trim() === ""} @click=${() => { void this.installPlugin(); }}>
+          <button type="button" class="primary" ?disabled=${this.unknownMutation !== undefined || busy || this.installSource.trim() === ""} @click=${() => { void this.installPlugin(); }}>
             ${busy ? "Installing..." : "Install"}
           </button>
         </div>
@@ -315,6 +325,13 @@ export class PluginsConfigDialog extends LitElement {
       this.data = response;
       this.addMode = response.packages.length === 0 || this.addMode;
       this.selectedKey = selectedPackageKey(this.selectedKey, response.packages);
+      const unknown = this.unknownMutation;
+      if (unknown !== undefined && sameTarget(unknown.target, target)) {
+        this.unknownMutation = undefined;
+        this.actionError = "";
+        this.actionMessage = "Package list refreshed; the previous mutation outcome was reconciled.";
+        await this.onPackageMutationAcknowledged?.();
+      }
     } catch (error) {
       if (this.isCurrentTarget(target) && requestSequence === this.loadRequestSequence) {
         this.loadError = `Failed to load plugins: ${errorMessage(error)}`;
@@ -326,7 +343,7 @@ export class PluginsConfigDialog extends LitElement {
 
   private async runAction(action: PiPackagePluginAction, pkg: PiPackagePluginInfo): Promise<void> {
     const target = this.target();
-    if (target === undefined || this.busyKey !== undefined) return;
+    if (target === undefined || this.busyKey !== undefined || this.unknownMutation !== undefined) return;
     const key = packageKey(pkg);
     this.busyKey = `${action}:${key}`;
     this.actionError = "";
@@ -344,7 +361,11 @@ export class PluginsConfigDialog extends LitElement {
       }
       if (action === "enable" || action === "disable") await this.onPackageMutationAcknowledged?.();
     } catch (error) {
-      if (this.isCurrentTarget(target)) this.actionError = errorMessage(error);
+      if (this.isCurrentTarget(target)) {
+        const unknown = unknownPluginMutation(error, target);
+        if (unknown === undefined) this.actionError = errorMessage(error);
+        else this.unknownMutation = unknown;
+      }
     } finally {
       if (this.isCurrentTarget(target)) this.busyKey = undefined;
     }
@@ -353,7 +374,7 @@ export class PluginsConfigDialog extends LitElement {
   private async installPlugin(): Promise<void> {
     const target = this.target();
     const source = this.installSource.trim();
-    if (target === undefined || source === "" || this.busyKey !== undefined) return;
+    if (target === undefined || source === "" || this.busyKey !== undefined || this.unknownMutation !== undefined) return;
     const scope = this.installScope;
     const key = `${scope}\0${source}`;
     this.busyKey = `install:${key}`;
@@ -369,7 +390,11 @@ export class PluginsConfigDialog extends LitElement {
       this.installSource = "";
       this.actionMessage = "Package installed.";
     } catch (error) {
-      if (this.isCurrentTarget(target)) this.actionError = errorMessage(error);
+      if (this.isCurrentTarget(target)) {
+        const unknown = unknownPluginMutation(error, target);
+        if (unknown === undefined) this.actionError = errorMessage(error);
+        else this.unknownMutation = unknown;
+      }
     } finally {
       if (this.isCurrentTarget(target)) this.busyKey = undefined;
     }
@@ -397,6 +422,14 @@ export class PluginsConfigDialog extends LitElement {
     } finally {
       if (this.isCurrentTarget(target)) this.busyKey = undefined;
     }
+  }
+
+  private renderUnknownMutation(): TemplateResult | null {
+    const unknown = this.unknownMutation;
+    if (unknown === undefined) return null;
+    return html`<p class="field-error mutation-unknown" role="alert">
+      ${unknown.message} Workspace: ${shortenPath(unknown.target.cwd)} on ${unknown.target.machineId}. Mutation ID: ${unknown.mutationId}. Retryable: ${unknown.retryable ? "yes" : "no"}. Refresh the plugin list to reconcile the result; the package operation will not be repeated.
+    </p>`;
   }
 
   private packageGroups(): PackageGroup[] {
@@ -464,6 +497,7 @@ export class PluginsConfigDialog extends LitElement {
     this.busyKey = undefined;
     this.actionError = "";
     this.actionMessage = "";
+    this.unknownMutation = undefined;
   }
 
   static override styles = css`
@@ -489,6 +523,7 @@ export class PluginsConfigDialog extends LitElement {
     button.danger { border-color: var(--pi-danger-border); background: var(--pi-danger-surface); color: var(--pi-danger); }
     .icon-button { display: grid; width: 30px; height: 30px; place-items: center; padding: 0; }
     .dialog-body { display: flex; min-height: 0; flex: 1 1 auto; overflow: hidden; }
+    .mutation-unknown { flex: 0 0 auto; max-height: 110px; overflow: auto; margin: 0; border-bottom: 1px solid var(--pi-border); padding: 9px 16px; }
     .package-list { display: flex; min-width: 0; flex: 0 0 245px; flex-direction: column; border-right: 1px solid var(--pi-border); background: var(--pi-surface); }
     .package-list-scroll { min-height: 0; flex: 1 1 auto; overflow: auto; padding: 8px 6px; }
     .package-group { margin-bottom: 6px; }
@@ -569,6 +604,18 @@ export class PluginsConfigDialog extends LitElement {
       .metadata-grid { grid-template-columns: 96px minmax(0, 1fr); }
     }
   `;
+}
+
+function sameTarget(left: PluginsTarget, right: PluginsTarget): boolean {
+  return left.cwd === right.cwd && left.machineId === right.machineId;
+}
+
+function unknownPluginMutation(error: unknown, target: PluginsTarget): UnknownPluginMutation | undefined {
+  if (!(error instanceof HttpRequestError)
+    || error.code !== "PI_PACKAGE_MUTATION_UNKNOWN"
+    || error.mutationId === undefined
+    || error.retryable === undefined) return undefined;
+  return { target: { ...target }, mutationId: error.mutationId, retryable: error.retryable, message: error.message };
 }
 
 function packageKey(pkg: Pick<PiPackagePluginInfo, "source" | "scope">): string {

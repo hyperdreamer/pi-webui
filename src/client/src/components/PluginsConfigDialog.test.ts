@@ -1,5 +1,8 @@
+// @vitest-environment jsdom
+import { render } from "lit";
 import { describe, expect, it, vi } from "vitest";
 import type { Machine, PiPackagePluginInfo, SessionInfo } from "../api";
+import { HttpRequestError } from "../api/http";
 import { PluginsConfigDialog } from "./PluginsConfigDialog";
 
 const cwd = "/work/project-a";
@@ -104,6 +107,48 @@ describe("plugins-config-dialog machine and workspace targeting", () => {
     await callDialogPromise(dialog, "runAction", action, plugin);
 
     expect(onPackageMutationAcknowledged).toHaveBeenCalledOnce();
+  });
+
+  it("retains an unknown plugin toggle identity until a successful list recovery refreshes the host", async () => {
+    const response = { packages: [plugin], totals: plugin.counts, diagnostics: [] };
+    const unknown = new HttpRequestError("The package operation may have completed.", 503, {
+      code: "PI_PACKAGE_MUTATION_UNKNOWN",
+      mutationId: "plugin-mutation-a",
+      retryable: true,
+    });
+    const list = vi.fn()
+      .mockResolvedValueOnce(response)
+      .mockRejectedValueOnce(new HttpRequestError("Catalog invalidation is still pending.", 503, {
+        code: "SKILLS_CATALOG_READ_BLOCKED",
+        mutationId: "plugin-mutation-a",
+        retryable: true,
+      }))
+      .mockResolvedValueOnce(response);
+    const mutate = vi.fn().mockRejectedValue(unknown);
+    const onPackageMutationAcknowledged = vi.fn().mockResolvedValue(undefined);
+    const dialog = new PluginsConfigDialog();
+    dialog.cwd = cwd;
+    dialog.pluginsApi = { list, mutate };
+    dialog.onPackageMutationAcknowledged = onPackageMutationAcknowledged;
+    await callDialogPromise(dialog, "loadPlugins");
+
+    await callDialogPromise(dialog, "runAction", "disable", plugin);
+
+    const host = document.createElement("div");
+    render(dialog.render(), host);
+    expect(host.textContent).toContain("plugin-mutation-a");
+    expect(host.textContent).toContain("Retryable: yes");
+    expect(host.textContent).toContain("Workspace: /work/project-a on local");
+    expect(mutate).toHaveBeenCalledOnce();
+    expect(onPackageMutationAcknowledged).not.toHaveBeenCalled();
+
+    await callDialogPromise(dialog, "loadPlugins");
+    expect(onPackageMutationAcknowledged).not.toHaveBeenCalled();
+    await callDialogPromise(dialog, "loadPlugins");
+
+    expect(mutate).toHaveBeenCalledOnce();
+    expect(onPackageMutationAcknowledged).toHaveBeenCalledOnce();
+    expect(Reflect.get(dialog, "unknownMutation")).toBeUndefined();
   });
 
   it("does not notify the host after a rejected or non-toggle package mutation", async () => {
