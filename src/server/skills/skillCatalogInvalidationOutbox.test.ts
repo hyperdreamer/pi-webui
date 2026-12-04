@@ -62,7 +62,7 @@ function pending(mutationId: string): SkillCatalogInvalidationResponse {
 }
 
 interface TestRecord {
-  identity: { mutationId: string };
+  identity: SkillCatalogMutationIdentity;
   state: string | { kind: string; invocationState: string };
   invocationStartedAt?: string;
   commitEvidence?: {
@@ -77,7 +77,39 @@ function isTestRecord(value: unknown): value is TestRecord {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return false;
   const identityValue: unknown = Reflect.get(value, "identity");
   const state: unknown = Reflect.get(value, "state");
-  if (typeof identityValue !== "object" || identityValue === null || typeof Reflect.get(identityValue, "mutationId") !== "string") return false;
+  if (typeof identityValue !== "object" || identityValue === null) return false;
+  const profileIdentity: unknown = Reflect.get(identityValue, "profileIdentity");
+  const packageIdentity: unknown = Reflect.get(identityValue, "packageIdentity");
+  const operation: unknown = Reflect.get(identityValue, "operation");
+  const configurationScope: unknown = Reflect.get(identityValue, "configurationScope");
+  const validOperations: readonly unknown[] = [
+    "skill-install", "skill-update", "skill-toggle", "pi-package-install", "pi-package-remove",
+    "pi-package-update", "pi-package-enable", "pi-package-disable",
+  ];
+  if (typeof profileIdentity !== "object" || profileIdentity === null
+    || typeof packageIdentity !== "object" || packageIdentity === null) return false;
+  const profileSchemaVersion: unknown = Reflect.get(profileIdentity, "schemaVersion");
+  const profileRevision: unknown = Reflect.get(profileIdentity, "revision");
+  const profileCommand: unknown = Reflect.get(profileIdentity, "command");
+  const profileDir: unknown = Reflect.get(profileIdentity, "dir");
+  const sessionDirEnvKeys: unknown = Reflect.get(profileIdentity, "sessionDirEnvKeys");
+  const packageKind: unknown = Reflect.get(packageIdentity, "kind");
+  const packageId: unknown = Reflect.get(packageIdentity, "id");
+  const packageScope: unknown = Reflect.get(packageIdentity, "scope");
+  const validPackageScopes: readonly unknown[] = ["global", "project", "user"];
+  if (typeof Reflect.get(identityValue, "mutationId") !== "string"
+    || profileSchemaVersion !== 1
+    || typeof profileRevision !== "string"
+    || typeof profileCommand !== "string"
+    || typeof profileDir !== "string"
+    || !Array.isArray(sessionDirEnvKeys)
+    || !sessionDirEnvKeys.every((key: unknown) => typeof key === "string")
+    || (packageKind !== "skill" && packageKind !== "pi-package")
+    || typeof packageId !== "string"
+    || (packageScope !== undefined && !validPackageScopes.includes(packageScope))
+    || !validOperations.includes(operation)
+    || typeof Reflect.get(identityValue, "cwd") !== "string"
+    || (configurationScope !== "global" && configurationScope !== "project")) return false;
   if (typeof state === "string") return true;
   return typeof state === "object" && state !== null
     && typeof Reflect.get(state, "kind") === "string"
@@ -362,6 +394,11 @@ describe("SkillCatalogInvalidationOutbox", () => {
     const invokingRecord = (await readRecords(filePath)).find((record) => record.identity.mutationId === "invoking");
     expect(invokingRecord?.state).toEqual({ kind: "PREPARED", invocationState: "INVOKING" });
     expect(invokingRecord?.invocationStartedAt).toBeDefined();
+    if (invokingRecord?.invocationStartedAt === undefined) {
+      throw new Error("persisted INVOKING record is missing its identity or invocation timestamp");
+    }
+    const persistedIdentity = invokingRecord.identity;
+    const persistedInvocationStartedAt = invokingRecord.invocationStartedAt;
 
     const observeChecked = vi.fn(() => Promise.resolve(observation()));
     const settings = checkedSettings({ observeChecked });
@@ -372,6 +409,18 @@ describe("SkillCatalogInvalidationOutbox", () => {
     expect(observeChecked).toHaveBeenCalledOnce();
     expect(observeChecked.mock.invocationCallOrder[0] ?? Infinity).toBeLessThan(ack.mock.invocationCallOrder[0] ?? Infinity);
     expect(ack).toHaveBeenCalledWith(expect.objectContaining({ mutationId: "invoking", state: "UNKNOWN_COMMITTED" }));
+    const acknowledgedRequest = ack.mock.calls[0]?.[0];
+    expect(acknowledgedRequest).toBeDefined();
+    if (acknowledgedRequest === undefined) throw new Error("recovered invalidation request was not recorded");
+    expect({
+      mutationId: acknowledgedRequest.mutationId,
+      profileIdentity: acknowledgedRequest.profileIdentity,
+      packageIdentity: acknowledgedRequest.packageIdentity,
+      operation: acknowledgedRequest.operation,
+      cwd: acknowledgedRequest.cwd,
+      configurationScope: acknowledgedRequest.configurationScope,
+    }).toEqual(persistedIdentity);
+    expect(acknowledgedRequest.commitEvidence.invocationStartedAt).toBe(persistedInvocationStartedAt);
     const recoveredRecord = (await readRecords(filePath)).find((record) => record.identity.mutationId === "invoking");
     expect(recoveredRecord).toBeUndefined();
     expect((await readRecords(filePath)).find((record) => record.identity.mutationId === "not-started")?.state)
