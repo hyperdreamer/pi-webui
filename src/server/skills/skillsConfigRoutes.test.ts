@@ -1,11 +1,18 @@
+import { createHash } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { request as httpRequest, type ClientRequest } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ActiveAgentProfileDescriptor } from "../../shared/apiTypes.js";
+import type { ActiveAgentProfileDescriptor, SkillCatalogInvalidationRequest } from "../../shared/apiTypes.js";
+import { CheckedSettingsAdapter } from "./checkedSettingsAdapter.js";
+import { FileCatalogGenerationStore } from "./skillCatalogGenerationStore.js";
 import { registerSkillsConfigRoutes } from "./skillsConfigRoutes.js";
 import { SkillsCatalogSupersededError, SkillsConfigService } from "./skillsConfigService.js";
 
 const apps: FastifyInstance[] = [];
+const temporaryDirectories: string[] = [];
 const profile: ActiveAgentProfileDescriptor = {
   schemaVersion: 1,
   revision: `sha256:${"a".repeat(64)}`,
@@ -16,6 +23,7 @@ const profile: ActiveAgentProfileDescriptor = {
 
 afterEach(async () => {
   await Promise.all(apps.splice(0).map((app) => app.close()));
+  await Promise.all(temporaryDirectories.splice(0).map((path) => rm(path, { recursive: true, force: true })));
 });
 
 function deferred<T>() {
@@ -75,6 +83,42 @@ function createApp(service: SkillsConfigService): FastifyInstance {
   registerSkillsConfigRoutes(app, service);
   apps.push(app);
   return app;
+}
+
+async function createCatalogFixture(configurationScope: "global" | "project" = "global") {
+  const root = await mkdtemp(join(tmpdir(), "pi-webui-skills-routes-"));
+  temporaryDirectories.push(root);
+  const cwd = join(root, "project");
+  const agentDir = join(root, "agent");
+  await Promise.all([mkdir(agentDir), mkdir(join(cwd, ".pi"), { recursive: true })]);
+  const profileIdentity = { ...profile, dir: agentDir };
+  const checkedSettingsAdapter = new CheckedSettingsAdapter();
+  const store = new FileCatalogGenerationStore({ dataDir: root, checkedSettingsAdapter });
+  const service = new SkillsConfigService({
+    agentDir,
+    profileIdentity,
+    generationStore: store,
+    checkedSettingsAdapter,
+    loadSkills: () => Promise.resolve([]),
+  });
+  const payload: SkillCatalogInvalidationRequest = {
+    mutationId: "mutation-1",
+    profileIdentity,
+    packageIdentity: { kind: "pi-package", id: "owner/repository", scope: configurationScope === "global" ? "user" : "project" },
+    operation: "pi-package-install",
+    cwd,
+    configurationScope,
+    state: "FLUSHED",
+    commitEvidence: {
+      kind: "profile-configuration",
+      evidenceRevision: 1,
+      invocationStartedAt: "2026-11-25T10:00:00.000Z",
+      observedAt: "2026-11-25T10:00:01.000Z",
+      configurationDigest: createHash("sha256").update("{}", "utf8").digest("hex"),
+    },
+  };
+  const settingsPath = configurationScope === "global" ? join(agentDir, "settings.json") : join(cwd, ".pi", "settings.json");
+  return { app: createApp(service), store, payload, settingsPath };
 }
 
 describe("skills config routes", () => {
@@ -158,6 +202,68 @@ describe("skills config routes", () => {
     });
     expect(conflict.statusCode).toBe(409);
     expect(conflict.json()).toMatchObject({ code: "SKILLS_CATALOG_MUTATION_ID_CONFLICT" });
+  });
+
+  it("replays a durable acknowledgement after the settings file becomes unreadable", async () => {
+    const { app, store, payload, settingsPath } = await createCatalogFixture();
+    const accepted = await app.inject({ method: "POST", url: "/skills/catalog-generation", payload });
+    expect(accepted.statusCode).toBe(200);
+    expect(accepted.json()).toEqual({ acknowledged: true, mutationId: "mutation-1", catalogGeneration: 1 });
+    await writeFile(settingsPath, "{malformed");
+
+    const replay = await app.inject({ method: "POST", url: "/skills/catalog-generation", payload });
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json()).toEqual(accepted.json());
+    const laterEvidence = await app.inject({
+      method: "POST", url: "/skills/catalog-generation",
+      payload: { ...payload, commitEvidence: { ...payload.commitEvidence, evidenceRevision: 2, configurationDigest: "c".repeat(64) } },
+    });
+    expect(laterEvidence.statusCode).toBe(200);
+    expect(laterEvidence.json()).toEqual(accepted.json());
+    await expect(store.current(payload.profileIdentity)).resolves.toBe(1);
+  });
+
+  it("replays exact pending evidence after the settings file becomes unreadable", async () => {
+    const { app, store, payload, settingsPath } = await createCatalogFixture();
+    payload.commitEvidence.configurationDigest = "b".repeat(64);
+    const pending = await app.inject({ method: "POST", url: "/skills/catalog-generation", payload });
+    expect(pending.statusCode).toBe(200);
+    expect(pending.json()).toEqual({ acknowledged: false, mutationId: "mutation-1", pending: true, retryable: true, code: "SKILLS_CATALOG_MUTATION_PENDING" });
+    await writeFile(settingsPath, "{malformed");
+
+    const replay = await app.inject({ method: "POST", url: "/skills/catalog-generation", payload });
+    expect(replay.statusCode).toBe(200);
+    expect(replay.json()).toEqual(pending.json());
+    const freshEvidence = await app.inject({
+      method: "POST", url: "/skills/catalog-generation",
+      payload: { ...payload, commitEvidence: { ...payload.commitEvidence, evidenceRevision: 2 } },
+    });
+    expect(freshEvidence.statusCode).toBe(503);
+    expect(freshEvidence.json()).toMatchObject({ code: "SKILLS_CATALOG_SETTINGS_UNAVAILABLE", retryable: true });
+    await expect(store.current(payload.profileIdentity)).resolves.toBe(0);
+  });
+
+  it.each([
+    ["changed operation", "SKILLS_CATALOG_MUTATION_ID_CONFLICT"],
+    ["changed invocation time", "SKILLS_CATALOG_MUTATION_ID_CONFLICT"],
+    ["same-revision changed evidence", "SKILLS_CATALOG_MUTATION_ID_CONFLICT"],
+    ["stale evidence", "SKILLS_CATALOG_MUTATION_STALE_EVIDENCE"],
+  ] as const)("returns the durable %s decision despite a later settings failure", async (change, code) => {
+    const { app, store, payload, settingsPath } = await createCatalogFixture();
+    payload.commitEvidence.configurationDigest = "b".repeat(64);
+    const pending = await app.inject({ method: "POST", url: "/skills/catalog-generation", payload });
+    expect(pending.json()).toMatchObject({ acknowledged: false, code: "SKILLS_CATALOG_MUTATION_PENDING" });
+    await writeFile(settingsPath, "{malformed");
+    const changed = structuredClone(payload);
+    if (change === "changed operation") changed.operation = "pi-package-update";
+    if (change === "changed invocation time") changed.commitEvidence.invocationStartedAt = "2026-11-25T10:00:00.500Z";
+    if (change === "same-revision changed evidence") changed.commitEvidence.observedAt = "2026-11-25T10:00:02.000Z";
+    if (change === "stale evidence") changed.commitEvidence.evidenceRevision = 0;
+
+    const response = await app.inject({ method: "POST", url: "/skills/catalog-generation", payload: changed });
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toMatchObject({ code, retryable: change === "stale evidence" });
+    await expect(store.current(payload.profileIdentity)).resolves.toBe(0);
   });
 
   it("removes an aborted route waiter without affecting another waiter for the same pending key", async () => {

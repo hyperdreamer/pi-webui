@@ -249,6 +249,52 @@ describe("FileCatalogGenerationStore", () => {
     });
   });
 
+  it.each(["directory sync", "completed rename"] as const)("recovers a failed %s on the same store before exposing its receipt", async (failurePoint) => {
+    const filePath = await temporaryFile();
+    let failPublication = false;
+    let directorySyncAttempts = 0;
+    const store = await createStore(filePath, matchingDigest, {
+      rename: async (from, to) => {
+        await rename(from, to);
+        if (failPublication && failurePoint === "completed rename") throw new Error("rename completed before rejection");
+      },
+      open: async (path, flags, mode) => {
+        const handle = await openFile(path, flags, mode);
+        if (path !== dirname(filePath)) return handle;
+        return {
+          writeFile: (data, encoding) => handle.writeFile(data, encoding),
+          sync: async () => {
+            directorySyncAttempts += 1;
+            if (failPublication) throw new Error("directory fsync failed");
+            await handle.sync();
+          },
+          close: () => handle.close(),
+        };
+      },
+    });
+    await expect(store.advanceDirectMutation(profile)).resolves.toBe(1);
+    failPublication = true;
+    const persistenceFailure = { code: "SKILLS_CATALOG_GENERATION_PERSIST_FAILED", retryable: true };
+
+    await expect(store.acknowledge(request())).rejects.toMatchObject(persistenceFailure);
+    const attemptsAfterFailure = directorySyncAttempts;
+    const retries: PromiseSettledResult<unknown>[] = await Promise.allSettled([store.current(profile), store.acknowledge(request())]);
+    for (const retry of retries) {
+      expect(retry.status).toBe("rejected");
+      if (retry.status === "rejected") {
+        expect(retry.reason).toMatchObject(persistenceFailure);
+      }
+    }
+    expect(directorySyncAttempts).toBe(attemptsAfterFailure + 2);
+
+    failPublication = false;
+    const receipt = { acknowledged: true, mutationId: "mutation-1", catalogGeneration: 2 };
+    await expect(store.acknowledge(request())).resolves.toEqual(receipt);
+    await expect(store.current(profile)).resolves.toBe(2);
+    await expect(store.acknowledge(request())).resolves.toEqual(receipt);
+    await expect((await createStore(filePath)).acknowledge(request())).resolves.toEqual(receipt);
+  });
+
   it("ignores unrenamed temporary files and refuses an invalid durable envelope", async () => {
     const filePath = await temporaryFile();
     const valid = await createStore(filePath);

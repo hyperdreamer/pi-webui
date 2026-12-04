@@ -147,17 +147,7 @@ export class SkillsConfigService {
   }
 
   async acknowledgeCatalogInvalidation(value: unknown): Promise<SkillCatalogInvalidationResponse> {
-    const activeProfile = this.dependencies.profileIdentity;
-    const settingsAdapter = this.dependencies.checkedSettingsAdapter;
-    const request = requireInvalidationRequest(value, activeProfile);
-    const observation = await settingsAdapter.observeChecked(
-      request.configurationScope,
-      request.cwd,
-      request.profileIdentity.dir,
-    );
-    if (observation.configurationScope !== request.configurationScope || observation.cwd !== request.cwd) {
-      throw new CatalogGenerationConflictError("SKILLS_CATALOG_MUTATION_ID_CONFLICT", "Settings observation did not match the mutation scope");
-    }
+    const request = requireInvalidationRequest(value, this.dependencies.profileIdentity);
     return await this.dependencies.generationStore.acknowledge(request);
   }
 

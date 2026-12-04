@@ -288,6 +288,8 @@ export class FileCatalogGenerationStore implements CatalogGenerationStore {
       await handle.sync();
       await handle.close();
       handle = undefined;
+      // A rename may replace the envelope even when its promise rejects.
+      this.recoveryDirectorySynced = false;
       await this.operations.rename(tempPath, this.filePath);
       await this.syncDirectory();
       this.recoveryDirectorySynced = true;
