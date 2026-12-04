@@ -232,7 +232,26 @@ describe("SessionLinksController", () => {
     vi.unstubAllGlobals();
   });
 
-  it("propagates a controller resolver bypass to URL probe and read cache modes", async () => {
+  it.each([
+    {
+      description: "graphless HTTP 200 content",
+      initialStatus: 200,
+      initialResolution: { status: "empty" },
+      initialCacheValues: [{ text: "ordinary prose", signals: 0 }],
+      ordinaryReadModes: [false],
+      requestCacheModes: ["default", "default", "no-store", "no-store"],
+    },
+    {
+      description: "an HTTP 404 failure",
+      initialStatus: 404,
+      initialResolution: { status: "error", error: { code: "status", status: 404 } },
+      initialCacheValues: [],
+      ordinaryReadModes: [],
+      requestCacheModes: ["default", "no-store", "no-store"],
+    },
+  ])("recovers from cached $description with a bypass URL probe and full read", async ({
+    initialStatus, initialResolution, initialCacheValues, ordinaryReadModes, requestCacheModes,
+  }) => {
     const link = {
       id: "url\u0000https://graphs.example.test/latest",
       target: "https://graphs.example.test/latest",
@@ -253,10 +272,14 @@ describe("SessionLinksController", () => {
     dependencies.urlRead = urlRead;
     const controller = new SessionLinksController(dependencies);
     const graphText = "Build progress\n├─ contracts done\n└─ tests pending\nPROGRESS done: 3/4";
-    const fetchMock = vi.fn<(input: string, init?: RequestInit) => Promise<Response>>((_input, init) => Promise.resolve(new Response(
-      init?.cache === "no-store" ? graphText : "ordinary prose",
-      { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } },
-    )));
+    let graphAvailable = false;
+    const fetchMock = vi.fn<(input: string, init?: RequestInit) => Promise<Response>>((_input, init) => {
+      const fresh = graphAvailable && init?.cache === "no-store";
+      return Promise.resolve(new Response(fresh ? graphText : "ordinary prose", {
+        status: fresh ? 200 : initialStatus,
+        headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "public, max-age=600" },
+      }));
+    });
     vi.stubGlobal("fetch", fetchMock);
 
     try {
@@ -269,10 +292,13 @@ describe("SessionLinksController", () => {
         ...(bypassCache ? { bypassCache: true } : {}),
       })(controller.snapshot(), (candidate, options) => controller.probe(candidate, options), (candidate, options) => controller.read(candidate, options));
 
-      await expect(resolve(false)).resolves.toMatchObject({ status: "empty" });
-      expect(cache.size).toBe(1);
-      expect([...cache.values()]).toContainEqual({ text: "ordinary prose", signals: 0 });
-      await expect(resolve(true)).resolves.toMatchObject({ status: "ready", link });
+      await expect(resolve(false)).resolves.toMatchObject(initialResolution);
+      expect([...cache.values()]).toEqual(initialCacheValues);
+      expect(urlRead.mock.calls.map(([, bypassCache]) => bypassCache)).toEqual(ordinaryReadModes);
+      expect(fetchMock.mock.calls.map(([, init]) => init?.cache)).toEqual(ordinaryReadModes.length === 0 ? ["default"] : ["default", "default"]);
+
+      graphAvailable = true;
+      await expect(resolve(true)).resolves.toMatchObject({ status: "ready", link, text: graphText });
 
       const ordinaryProbe = urlProbe.mock.calls[0];
       const bypassProbe = urlProbe.mock.calls[1];
@@ -284,11 +310,10 @@ describe("SessionLinksController", () => {
       expect(bypassProbe?.[1]).toBe(8_192);
       expect(bypassProbe?.[2]?.bypassCache).toBe(true);
       expect(bypassProbe?.[2]?.signal).toBeInstanceOf(AbortSignal);
-      expect(urlRead.mock.calls[0]?.[1]).toBe(false);
-      expect(urlRead.mock.calls[0]?.[2]).toBeInstanceOf(AbortSignal);
-      expect(urlRead.mock.calls[1]?.[1]).toBe(true);
-      expect(urlRead.mock.calls[1]?.[2]).toBeInstanceOf(AbortSignal);
-      expect(fetchMock.mock.calls.map(([, init]) => init?.cache)).toEqual(["default", "default", "no-store", "no-store"]);
+      expect(urlRead.mock.calls.map(([, bypassCache]) => bypassCache)).toEqual([...ordinaryReadModes, true]);
+      expect(urlRead.mock.calls.at(-1)?.[2]).toBeInstanceOf(AbortSignal);
+      expect(fetchMock.mock.calls.map(([target]) => target)).toEqual(requestCacheModes.map(() => link.target));
+      expect(fetchMock.mock.calls.map(([, init]) => init?.cache)).toEqual(requestCacheModes);
     } finally {
       controller.deselected();
       vi.unstubAllGlobals();

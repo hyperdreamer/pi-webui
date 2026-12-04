@@ -5,7 +5,7 @@ import { SessionLinksController } from "../controllers/sessionLinksController";
 import { initialAppState, type AppState } from "../appState";
 import type { ActivityRailDisplayItem } from "../plugins/activityRail";
 import { PluginRegistry } from "../plugins/registry";
-import type { ActivityRailContext, PluginRuntimeContext, QualifiedActivityRailContribution, QualifiedContributionId } from "../plugins/types";
+import type { ActivityRailContext, PluginRuntimeContext, PluginSessionLink, QualifiedActivityRailContribution, QualifiedContributionId } from "../plugins/types";
 import { isTemplateResult, templateValueAfterMarker } from "../templateInspection.testSupport";
 import { PiWebUiApp } from "./PiWebUiApp";
 
@@ -189,6 +189,80 @@ describe("PiWebUiApp activity rail orchestration", () => {
     await expect(controller.read(link)).resolves.toMatchObject({ ok: false, error: { code } });
   });
 
+  it.each([
+    { bypassCache: false, expectedCache: undefined },
+    { bypassCache: true, expectedCache: "no-store" },
+  ])("carries file probe options through the app and real API with bypassCache=$bypassCache", async ({ bypassCache, expectedCache }) => {
+    const { controller, link } = await selectFileProbeLink();
+    const locator = vi.spyOn(sessionsApi, "locator");
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ contractVersion: 1, sessionId: "session/1", cwd: "/repo actual" }))
+      .mockResolvedValueOnce(Response.json({
+        path: "/tmp/a%20b", content: "progress\n+- done\n", size: 17,
+        modifiedAt: "2026-11-24T00:00:00.000Z", sha256: "a".repeat(64), mediaType: "text/plain", truncated: false,
+      }));
+    vi.stubGlobal("fetch", fetchMock);
+    const caller = new AbortController();
+
+    try {
+      await expect(controller.probe(link, { maxBytes: 8_192, bypassCache, signal: caller.signal })).resolves.toMatchObject({
+        ok: true, link, text: "progress\n+- done\n", bytes: 17, truncated: false, mediaType: "text/plain",
+      });
+
+      const operationSignal = locator.mock.calls[0]?.[2];
+      expect(operationSignal).toBeInstanceOf(AbortSignal);
+      expect(operationSignal?.aborted).toBe(false);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock).toHaveBeenNthCalledWith(1,
+        "http://localhost/api/machines/remote%2Fa/sessions/session%2F1/locator?cwd=%2Frepo+hint",
+        expect.objectContaining({ signal: operationSignal }),
+      );
+      expect(fetchMock).toHaveBeenNthCalledWith(2,
+        "http://localhost/api/machines/remote%2Fa/session-artifacts/session%2F1?cwd=%2Frepo+actual&path=%2Ftmp%2Fa%2520b&mode=probe&maxBytes=8192",
+        expect.objectContaining({ signal: operationSignal }),
+      );
+      expect(fetchMock.mock.calls[1]?.[1]?.cache).toBe(expectedCache);
+    } finally {
+      controller.deselected();
+    }
+  });
+
+  it.each([
+    { status: 403, code: "denied", message: "PI WEBUI is not allowed to read this path." },
+    { status: 413, code: "too-large", message: "The linked file is larger than the 2 MiB readable limit." },
+  ])("preserves file probe $code rejections with bypass enabled", async ({ status, code, message }) => {
+    const { controller, link } = await selectFileProbeLink();
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ contractVersion: 1, sessionId: "session/1", cwd: "/repo actual" }))
+      .mockResolvedValueOnce(Response.json({ error: { code, message } }, { status }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      await expect(controller.probe(link, { maxBytes: 8_192, bypassCache: true })).resolves.toMatchObject({
+        ok: false, link, text: "", bytes: 0, truncated: false, error: { code, message, status },
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls[1]?.[1]?.cache).toBe("no-store");
+    } finally {
+      controller.deselected();
+    }
+  });
+
+  it.each([0, 2_097_153])("rejects file probe byte limit %i before requesting with bypass enabled", async (maxBytes) => {
+    const { controller, link } = await selectFileProbeLink();
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      await expect(controller.probe(link, { maxBytes, bypassCache: true })).resolves.toMatchObject({
+        ok: false, error: { code: "malformed", message: "The probe byte limit is invalid." },
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      controller.deselected();
+    }
+  });
+
   it("provides selected-workspace file and terminal helpers to activity contexts", () => {
     const app = createApp();
     setAppState(app, selectedActivityState());
@@ -331,6 +405,28 @@ function createApp(): PiWebUiApp {
   });
   vi.stubGlobal("requestAnimationFrame", () => 1);
   return new PiWebUiApp();
+}
+
+async function selectFileProbeLink(): Promise<{ controller: SessionLinksController; link: PluginSessionLink }> {
+  const app = createApp();
+  vi.stubGlobal("document", { baseURI: "http://localhost/" });
+  vi.spyOn(sessionsApi, "links").mockResolvedValue({
+    contractVersion: 1, sessionId: "session/1", cwd: "/repo hint", seq: 1, readRevision: 1, messageCount: 1,
+    links: [{
+      id: "file\u0000file://localhost/tmp/a%20b", target: "file://localhost/tmp/a%20b", kind: "file", occurrences: 1,
+      firstOrdinal: { message: 0, part: 0, match: 0 }, lastOrdinal: { message: 0, part: 0, match: 0 },
+      sessionId: "session/1", source: { kind: "assistant" },
+    }],
+    truncated: false, oldestScannedIndex: 0,
+  });
+  const controller: unknown = Reflect.get(app, "sessionLinks");
+  if (!(controller instanceof SessionLinksController)) throw new Error("Missing session-links controller");
+  controller.selected({ machineId: "remote/a", sessionId: "session/1", cwd: "/repo hint", selectionSeq: 1 });
+  await Promise.resolve();
+  await Promise.resolve();
+  const link = controller.snapshot().links[0];
+  if (link === undefined) throw new Error("Expected an authoritative file link");
+  return { controller, link };
 }
 
 function registerActivityPlugin(
