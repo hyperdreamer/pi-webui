@@ -372,6 +372,19 @@ describe("sessionNameGenerator", () => {
       .toBe("Relay very-long-relay-name-that-would-otherwise-push leg 42");
   });
 
+  it("truncates relay names by code point without splitting astral characters", () => {
+    const title = deterministicSessionName(`Relay "${"😀".repeat(60)}" leg 42 begins now.`);
+
+    expect(title).toBe(`Relay ${"😀".repeat(47)} leg 42`);
+    expect(Array.from(title ?? "")).toHaveLength(60);
+  });
+
+  it("declines deterministic relay naming when the complete leg suffix cannot fit", () => {
+    const legNumber = "9".repeat(130);
+
+    expect(deterministicSessionName(`Relay "x" leg ${legNumber} begins now.`)).toBeUndefined();
+  });
+
   it("does not build deterministic names for non-canonical relay prompts", () => {
     expect(deterministicSessionName('You are continuing Relay "handoff-check" under the Relay method.'))
       .toBeUndefined();

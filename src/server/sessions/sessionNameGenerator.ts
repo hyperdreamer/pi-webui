@@ -16,7 +16,7 @@ export const DEFAULT_SESSION_NAME_PROMPT =
   "Generate a concise title for a coding-agent chat session. Write the title in the language of the request.";
 /**
  * Appended to every instruction, including a configured one: titles are stored
- * and displayed verbatim, so the answer has to stay a single bare title.
+ * and displayed verbatim, so the model is asked to return a single bare title.
  */
 const SESSION_NAME_OUTPUT_CONTRACT =
   "Return only the title, with no quotes or punctuation wrapper.";
@@ -183,21 +183,27 @@ function relayHandoffSessionName(firstMessage: string): string | undefined {
   const legNumber = match[2];
   if (relayName === undefined || relayName === "" || legNumber === undefined) return undefined;
 
-  return cleanSessionName(formatRelaySessionName(relayName, legNumber));
+  const formatted = formatRelaySessionName(relayName, legNumber);
+  return formatted === undefined ? undefined : cleanSessionName(formatted);
 }
 
-function formatRelaySessionName(relayName: string, legNumber: string): string {
+function formatRelaySessionName(relayName: string, legNumber: string): string | undefined {
   const prefix = "Relay ";
   const suffix = ` leg ${legNumber}`;
-  const maxRelayNameLength = Math.max(1, DEFAULT_SESSION_NAME_MAX_LENGTH - prefix.length - suffix.length);
+  const maxRelayNameLength =
+    DEFAULT_SESSION_NAME_MAX_LENGTH - Array.from(prefix).length - Array.from(suffix).length;
+  if (maxRelayNameLength < 1) return undefined;
+
   const displayedRelayName = truncateRelayName(relayName, maxRelayNameLength);
   return `${prefix}${displayedRelayName}${suffix}`;
 }
 
 function truncateRelayName(relayName: string, maxLength: number): string {
-  if (relayName.length <= maxLength) return relayName;
-  const truncated = relayName.slice(0, maxLength).replace(/[\s._-]+$/g, "").trim();
-  return truncated === "" ? relayName.slice(0, maxLength).trim() : truncated;
+  const points = Array.from(relayName);
+  if (points.length <= maxLength) return relayName;
+  const prefix = points.slice(0, maxLength).join("");
+  const truncated = prefix.replace(/[\s._-]+$/g, "").trim();
+  return truncated === "" ? prefix.trim() : truncated;
 }
 
 function textFromAssistant(message: AssistantMessage): string {
