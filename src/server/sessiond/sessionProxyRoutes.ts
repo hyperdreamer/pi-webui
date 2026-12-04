@@ -108,7 +108,12 @@ export async function proxySessionDaemonRequest(
       options.onSessionDaemonUnavailable?.();
       throw error;
     });
-    void options.onSessionDaemonConnected?.();
+    const connected = options.onSessionDaemonConnected?.();
+    if (connected !== undefined) {
+      void connected.catch((error: unknown) => {
+        reply.log.error({ err: error }, "session daemon reconnect callback failed");
+      });
+    }
     if (catalogRead !== undefined) await options.catalogReadGate?.verify(catalogReadSnapshot);
     if (isDisconnected(signal, reply)) return await reply;
     reply.code(upstream.statusCode);

@@ -2,9 +2,11 @@ import { writeFile } from "node:fs/promises";
 import http from "node:http";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import type { FastifyReply } from "fastify";
 import { describe, expect, it, vi } from "vitest";
 import { RemoteMachineRequestError, type MachineClient } from "./machines/machineClient.js";
 import { REMOTE_HTTP_ROUTES } from "./machines/machineProxyRoutes.js";
+import { proxySessionDaemonRequest } from "./sessiond/sessionProxyRoutes.js";
 import { SESSION_REORDER_SESSION_ID_MAX_LENGTH, type PiWebUiConfigResponse } from "../shared/apiTypes.js";
 import { PI_PACKAGE_MUTATION_PROXY_TIMEOUT_MS, PI_PACKAGE_PLUGINS_OPERATION_PROXY_TIMEOUT_MS, SESSION_TREE_NAVIGATION_PROXY_TIMEOUT_MS, FEDERATED_HTTP_ROUTES } from "../shared/federatedRoutes.js";
 import { WORKSPACE_TASKS_MOVE_BODY_LIMIT_BYTES, WORKSPACE_TASKS_REPLACE_BODY_LIMIT_BYTES } from "../shared/workspaceTasksApi.js";
@@ -97,6 +99,57 @@ const usageBody = {
 };
 const usageCountBody = { sessionCount: 2 };
 const missingRemoteRouteBody = { error: "API route not found" };
+
+describe("session daemon reconnect callbacks", () => {
+  it("logs asynchronous reconnect failures without rejecting the completed proxy response", async () => {
+    const reconnectFailure = new Error("reconnect failed");
+    const unhandledRejections: unknown[] = [];
+    const responseWrites: { statusCode: number | undefined; body: unknown }[] = [];
+    const loggedErrors: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown): void => {
+      unhandledRejections.push(reason);
+    };
+    let statusCode: number | undefined;
+    const reply = {
+      raw: { destroyed: false },
+      log: { error: ({ err }: { err: unknown }) => { loggedErrors.push(err); } },
+      code(status: number) {
+        statusCode = status;
+        return reply;
+      },
+      header() {
+        return reply;
+      },
+      send(body?: unknown) {
+        responseWrites.push({ statusCode, body });
+        return reply;
+      },
+    };
+    process.on("unhandledRejection", onUnhandledRejection);
+
+    try {
+      await proxySessionDaemonRequest({
+        request: () => Promise.resolve({
+          statusCode: 200,
+          headers: { "content-type": "application/json" },
+          body: "{\"ok\":true}",
+        }),
+        connectWebSocket: () => { throw new Error("WebSocket is not used by this test"); },
+      },
+      // eslint-disable-next-line @typescript-eslint/consistent-type-assertions -- the proxy only observes these reply fields in this focused regression.
+      "/api", { method: "GET", url: "/sessiond/health" }, reply as unknown as FastifyReply, {
+        onSessionDaemonConnected: () => Promise.reject(reconnectFailure),
+      });
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
+
+      expect(responseWrites).toEqual([{ statusCode: 200, body: { ok: true } }]);
+      expect(loggedErrors).toEqual([reconnectFailure]);
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandledRejection);
+    }
+  });
+});
 
 interface RemoteSessionProxyCase {
   readonly name: string;
