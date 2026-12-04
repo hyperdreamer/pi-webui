@@ -248,7 +248,7 @@ Learned Skills is bundled with PI WEBUI and enabled by default. To disable it, u
 
 **Plugin id:** `session-graph`
 **Activity id:** `session.graph`
-**What it does:** adds a **Progress graph** Activity Rail activity that discovers linked text artifacts in the selected session, chooses the newest readable graph-shaped document, and displays its text with size, digest, source, and verification evidence. It uses the generic session-link and artifact capabilities and has no PM dependency. It is hidden when no session is selected or the host does not advertise `sessionLinks`.
+**What it does:** adds a **Progress graph** Activity Rail activity that discovers linked text artifacts in the selected session, chooses the newest readable graph-shaped document, and displays its text with size, digest, source, and verification evidence. It uses the generic session-link and artifact capabilities. The activity appears only when a session is selected, the host advertises `sessionLinks`, and the Project Manager skill is discovered. A theme-aware dot appears when the selected session has a currently resolved graph available.
 
 ### Updates
 
@@ -774,6 +774,7 @@ interface ActivityRailContribution {
   order?: number;
   visible?: (context: ActivityRailContext) => boolean;
   badge?: (context: ActivityRailContext) => string | number | TemplateResult | undefined;
+  badgeLabel?: string;
   render: (context: ActivityRailContext) => TemplateResult;
 }
 
@@ -797,7 +798,7 @@ interface ActivityRailContext extends PluginRuntimeContext {
 
 The host renders visible activities as neutral, circular icon controls in a dedicated, host-owned section after its reorderable built-in controls and before Settings. Activities are not draggable and do not enter the user-reorderable core Rail order. `order` controls only the activity section: items sort by ascending `order` (default `1000`), then `title`, then id. Do not use `order` to place an activity among built-in controls.
 
-`visible` and `badge` are synchronous, lightweight callbacks. `visible` defaults to shown; return `false` to hide an activity. `badge` runs only for visible activities and may return a string, number, `TemplateResult`, or `undefined`; `undefined` omits the badge. Do not return promises. Keep asynchronous work and cached state inside the plugin, then call `host.requestRender()` when that state changes so the host can re-evaluate `visible`, `badge`, and an open activity body.
+`visible` and `badge` are synchronous, lightweight callbacks. `visible` defaults to shown; return `false` to hide an activity. `badge` runs only for visible activities and may return a string, number, `TemplateResult`, or `undefined`; `undefined` omits the badge. `badgeLabel` is an optional accessible description for a badge. The host adds it to the activity control's accessible name only while a badge is present. Do not return promises. Keep asynchronous work and cached state inside the plugin, then call `host.requestRender()` when that state changes so the host can re-evaluate `visible`, `badge`, and an open activity body.
 
 `ActivityRailContext` extends the documented runtime context. `workspaceScope` is optional because an activity can be available without a selected workspace; check it before using its `workspace`, `files`, or `terminal` helpers. `host.close()` closes the currently open instance of that activity. Calls from stale or no-longer-open activity contexts safely do nothing.
 

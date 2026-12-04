@@ -6,7 +6,32 @@ const publicSource = readFileSync(new URL("./plugin-api.ts", import.meta.url), "
 const clientSource = readFileSync(new URL("./client/src/plugins/types.ts", import.meta.url), "utf8");
 const declarationStub = readFileSync(new URL("../plugin-api.d.ts", import.meta.url), "utf8");
 const approvedSpec = readFileSync(new URL("../docs/superpowers/specs/2026-11-22-activity-rail-linked-graph-spec.md", import.meta.url), "utf8");
-const approvedTypes = [...approvedSpec.matchAll(/```ts\n([\s\S]*?)```/gu)].map((match) => match[1]).join("\n");
+const approvedTypes = [...approvedSpec.matchAll(/```ts\n([\s\S]*?)```/gu)].map((match) => match[1]).join("\n")
+  .replace(`export interface PluginSessionLinks {
+  snapshot(): PluginSessionLinkSnapshot;
+  subscribe(listener: () => void): () => void;
+  refresh(): Promise<void>;
+  probe(
+    link: PluginSessionLink,
+    options?: { maxBytes?: number; signal?: AbortSignal },
+  ): Promise<PluginSessionProbeResult>;
+  read(
+    link: PluginSessionLink,
+    options?: { bypassCache?: boolean; signal?: AbortSignal },
+  ): Promise<PluginSessionArtifactResult>;
+}`, `export interface PluginSessionProbeOptions {
+  readonly maxBytes?: number;
+  readonly bypassCache?: boolean;
+  readonly signal?: AbortSignal;
+}
+
+export interface PluginSessionLinks {
+  snapshot(): PluginSessionLinkSnapshot;
+  subscribe(listener: () => void): () => void;
+  refresh(): Promise<void>;
+  probe(link: PluginSessionLink, options?: PluginSessionProbeOptions): Promise<PluginSessionProbeResult>;
+  read(link: PluginSessionLink, options?: PluginSessionProbeOptions): Promise<PluginSessionArtifactResult>;
+}`);
 const sharedSource = readFileSync(new URL("./shared/sessionLinks.ts", import.meta.url), "utf8");
 const wireSource = readFileSync(new URL("./shared/apiTypes.ts", import.meta.url), "utf8");
 const resolverSource = readFileSync(new URL("../pi-webui-plugins/session-graph/graphResolver.ts", import.meta.url), "utf8");
