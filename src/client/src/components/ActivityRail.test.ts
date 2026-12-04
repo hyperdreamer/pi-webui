@@ -8,6 +8,8 @@ import { type ReorderableRailItem } from "../activityRailOrder";
 import type { NotificationPresentation } from "../notificationPresentation";
 import type { SelectedSessionNotificationView, SessionNotificationTarget } from "../sessionNotifications";
 import type { ActivityRailDisplayItem } from "../plugins/activityRail";
+import { visibleActivityRailItems } from "../plugins/activityRail";
+import type { ActivityRailContext, QualifiedActivityRailContribution } from "../plugins/types";
 
 const notificationTarget: SessionNotificationTarget = { machineId: "local", sessionId: "session-1", cwd: "/repo" };
 
@@ -201,6 +203,70 @@ describe("ActivityRail", () => {
       expect(pluginSection).not.toContain("data-rail-item");
       expect(text).toContain("Memory, 2");
       expect(ActivityRail.styles.cssText).toMatch(/\.plugin-rail-button\s*\{[^}]*border-radius:\s*50%/);
+    });
+
+    it("copies accessible badge labels into projected plugin items", () => {
+      const contribution = {
+        id: "session-graph:graph",
+        pluginId: "session-graph",
+        localId: "graph",
+        title: "Progress graph",
+        icon: html`<svg></svg>`,
+        badgeLabel: "progress graph available",
+        render: () => html``,
+      } satisfies QualifiedActivityRailContribution;
+
+      const items = visibleActivityRailItems(
+        [contribution],
+        // eslint-disable-next-line @typescript-eslint/consistent-type-assertions -- no contribution callback reads context in this projection test.
+        {} as unknown as ActivityRailContext,
+        vi.fn(),
+      );
+
+      expect(items[0]?.badgeLabel).toBe("progress graph available");
+    });
+
+    it("announces a badge label only while that badge is present", async () => {
+      const rail = await mountRail((instance) => {
+        instance.pluginItems = [
+          {
+            id: "session-graph:graph",
+            title: "Progress graph",
+            icon: html`<svg></svg>`,
+            badge: html`<span class="activity-rail-availability-dot" aria-hidden="true"></span>`,
+            badgeLabel: "progress graph available",
+          },
+          {
+            id: "plugin:empty",
+            title: "Unbadged tool",
+            icon: html`<svg></svg>`,
+            badgeLabel: "should not be announced",
+          },
+          { id: "memory:open", title: "Memory", icon: html`<svg></svg>`, badge: 2 },
+        ];
+      });
+      const buttons = railRoot(rail).querySelectorAll<HTMLButtonElement>(".plugin-rail-button");
+
+      expect(buttons[0]?.getAttribute("aria-label")).toBe("Progress graph, progress graph available");
+      expect(buttons[1]?.getAttribute("aria-label")).toBe("Unbadged tool");
+      expect(buttons[2]?.getAttribute("aria-label")).toBe("Memory, 2");
+    });
+
+    it("renders availability badges as an 8px decorative success dot", async () => {
+      const rail = await mountRail((instance) => {
+        instance.pluginItems = [{
+          id: "session-graph:graph",
+          title: "Progress graph",
+          icon: html`<svg></svg>`,
+          badge: html`<span class="activity-rail-availability-dot" aria-hidden="true"></span>`,
+          badgeLabel: "progress graph available",
+        }];
+      });
+      const dot = railRoot(rail).querySelector(".activity-rail-availability-dot");
+
+      expect(dot?.getAttribute("aria-hidden")).toBe("true");
+      expect(ActivityRail.styles.cssText).toMatch(/\.activity-rail-availability-dot\s*\{[^}]*width:\s*8px[^}]*height:\s*8px[^}]*border:\s*1px solid var\(--pi-accent\)[^}]*background:\s*var\(--pi-success-surface\)/);
+      expect(ActivityRail.styles.cssText).toMatch(/\.rail-badge:has\(\.activity-rail-availability-dot\)/);
     });
 
     it("does not render a plugin separator when no plugin controls are supplied", () => {
@@ -417,6 +483,16 @@ describe("ActivityRail", () => {
       handler(new Event("click"));
 
       expect(onOpenSettings).toHaveBeenCalledOnce();
+    });
+
+    it("focuses the always-present desktop Settings button through its public method", async () => {
+      const rail = await mountRail();
+      const settings = railRoot(rail).querySelector<HTMLButtonElement>(".settings-button");
+
+      rail.focusSettingsButton();
+
+      expect(settings).not.toBeNull();
+      expect(railRoot(rail).activeElement).toBe(settings);
     });
 
     it("is safe to click when no callback is provided", () => {

@@ -437,6 +437,10 @@ export class ActivityRail extends LitElement {
     `;
   }
 
+  focusSettingsButton(): void {
+    this.renderRoot.querySelector<HTMLButtonElement>(".settings-button")?.focus();
+  }
+
   private renderSettingsButton(): TemplateResult {
     return html`
       <button
@@ -457,7 +461,11 @@ export class ActivityRail extends LitElement {
   }
 
   private pluginAriaLabel(item: ActivityRailDisplayItem): string {
-    const badge = typeof item.badge === "string" || typeof item.badge === "number" ? String(item.badge).trim() : "";
+    if (item.badge === undefined) return item.title;
+    const accessibleBadgeLabel = item.badgeLabel?.trim();
+    const badge = accessibleBadgeLabel !== undefined && accessibleBadgeLabel.length > 0
+      ? accessibleBadgeLabel
+      : typeof item.badge === "string" || typeof item.badge === "number" ? String(item.badge).trim() : "";
     return badge === "" ? item.title : `${item.title}, ${badge}`;
   }
 
@@ -593,6 +601,26 @@ export class ActivityRail extends LitElement {
       line-height: 16px;
       text-align: center;
       pointer-events: none;
+    }
+    .rail-badge:has(.activity-rail-availability-dot) {
+      min-width: 0;
+      width: 8px;
+      height: 8px;
+      border: 0;
+      border-radius: 50%;
+      background: transparent;
+      padding: 0;
+      font-size: 0;
+      line-height: 0;
+    }
+    .activity-rail-availability-dot {
+      display: block;
+      width: 8px;
+      height: 8px;
+      box-sizing: border-box;
+      border: 1px solid var(--pi-accent);
+      border-radius: 50%;
+      background: var(--pi-success-surface);
     }
     .icon-button:not(:disabled):hover {
       background: var(--pi-surface-hover);

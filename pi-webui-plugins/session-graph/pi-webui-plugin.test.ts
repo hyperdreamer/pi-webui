@@ -96,13 +96,48 @@ describe("session graph Activity Rail plugin", () => {
     expect(activity).toMatchObject({ id: "session.graph", title: "Progress graph" });
   });
 
-  it("shows the activity only for a selected session with a service", () => {
+  it("shows the activity only for a selected session with a service and installed project-manager skill", () => {
     const fakeLinks = createFakeLinks();
     const result = plugin.activate({ apiVersion: 1, pluginId: "session-graph", html: stubTag, svg: stubTag, capabilities: { sessionLinks: true } });
     const activity = result.contributions.activityRailItems?.[0];
     if (activity?.visible === undefined) throw new Error("Expected activity visibility");
-    expect(activity.visible({ state: { selectedSession: undefined }, sessionLinks: fakeLinks } as unknown as ActivityRailContext)).toBe(false);
-    expect(activity.visible({ state: { selectedSession: { id: "session-1" } }, sessionLinks: fakeLinks } as unknown as ActivityRailContext)).toBe(true);
+
+    const context = (state: ActivityRailContext["state"], sessionLinks?: PluginSessionLinks) => ({
+      state,
+      sessionLinks,
+    } as unknown as ActivityRailContext);
+
+    expect(activity.visible(context({ selectedSession: { id: "session-1" } }, fakeLinks))).toBe(false);
+    expect(activity.visible(context({ selectedSession: { id: "session-1" }, projectManagerSkillInstalled: false }, fakeLinks))).toBe(false);
+    expect(activity.visible(context({ selectedSession: undefined, projectManagerSkillInstalled: true }, fakeLinks))).toBe(false);
+    expect(activity.visible(context({ selectedSession: { id: "session-1" }, projectManagerSkillInstalled: true }))).toBe(false);
+    expect(activity.visible(context({ selectedSession: { id: "session-1" }, projectManagerSkillInstalled: true }, fakeLinks))).toBe(true);
+  });
+
+  it("returns the availability dot only when both resolution layers are ready", () => {
+    const fakeLinks = createFakeLinks();
+    const result = plugin.activate({ apiVersion: 1, pluginId: "session-graph", html: stubTag, svg: stubTag, capabilities: { sessionLinks: true } });
+    const activity = result.contributions.activityRailItems?.[0];
+    if (activity?.badge === undefined) throw new Error("Expected an availability badge callback");
+
+    const context = (sessionGraphResolution?: ActivityRailContext["sessionGraphResolution"]) => ({
+      state: { selectedSession: { id: "session-1" }, projectManagerSkillInstalled: true },
+      sessionLinks: fakeLinks,
+      sessionGraphResolution,
+    } as unknown as ActivityRailContext);
+
+    expect(activity.badge(context())).toBeUndefined();
+    expect(activity.badge(context({ status: "idle", resolution: { status: "ready" } }))).toBeUndefined();
+    expect(activity.badge(context({ status: "ready" }))).toBeUndefined();
+    expect(activity.badge(context({ status: "ready", resolution: { status: "empty" } }))).toBeUndefined();
+
+    const badge = activity.badge(context({ status: "ready", resolution: { status: "ready" } }));
+    expect(badge).toBeDefined();
+    if (badge === undefined || typeof badge !== "object" || !("strings" in badge)) {
+      throw new Error("Expected a decorative availability dot template");
+    }
+    expect(badge.strings.join("")).toContain('class="activity-rail-availability-dot"');
+    expect(badge.strings.join("")).toContain('aria-hidden="true"');
   });
 
   it("registers the element and requests a render when the service revision changes", async () => {

@@ -52,6 +52,7 @@ export function visibleActivityRailItems(
       title: contribution.title,
       icon: contribution.icon,
       badge,
+      ...(contribution.badgeLabel === undefined ? {} : { badgeLabel: contribution.badgeLabel }),
     });
   }
 
