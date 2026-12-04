@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -10,6 +11,7 @@ import {
   configurationScopeForPackageScope,
   type CheckedSettingsManager,
 } from "./checkedSettingsAdapter.js";
+import { SettingsManager } from "@earendil-works/pi-coding-agent";
 
 const OBSERVED_AT = new Date("2026-11-25T12:34:56.000Z");
 const temporaryDirectories: string[] = [];
@@ -177,6 +179,23 @@ describe("CheckedSettingsAdapter", () => {
 
     await expect(adapter.observeChecked("global", "/repo", "/agent")).rejects.toBeInstanceOf(CheckedSettingsError);
     expect(createSettingsManager).not.toHaveBeenCalled();
+  });
+
+  it.each(["global", "project"] as const)("rejects a %s settings file truncated while the SDK manager is constructed", async (scope) => {
+    const { cwd, agentDir, settingsPath } = await settingsFixture(scope);
+    await writeFile(settingsPath, "{}");
+    const createSettingsManager = vi.fn((managerCwd: string, managerAgentDir: string) => {
+      writeFileSync(settingsPath, "");
+      return SettingsManager.create(managerCwd, managerAgentDir);
+    });
+    const adapter = new CheckedSettingsAdapter({ createSettingsManager, now: () => OBSERVED_AT });
+
+    await expect(adapter.observeChecked(scope, cwd, agentDir)).rejects.toMatchObject({
+      code: "SKILLS_CATALOG_SETTINGS_UNAVAILABLE",
+      statusCode: 503,
+      retryable: true,
+    });
+    expect(createSettingsManager).toHaveBeenCalledOnce();
   });
 
   it("maps Pi user package scope to global settings scope", () => {

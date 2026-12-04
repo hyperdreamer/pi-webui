@@ -108,6 +108,14 @@ export class CheckedSettingsAdapter implements CheckedSettingsAdapterContract {
       throw new CheckedSettingsError(`Pi settings reload failed: ${describeFailures(reloadFailures)}`, reloadFailures);
     }
 
+    // SettingsManager reads settings files separately from the preflight. Revalidate after its
+    // reload so a concurrent truncation cannot be interpreted as a successful empty layer.
+    try {
+      await this.verifySettingsFiles(cwd, agentDir);
+    } catch (error) {
+      throw new CheckedSettingsError(`Could not verify Pi settings files after reload: ${errorMessage(error)}`, [asError(error)]);
+    }
+
     let layer: unknown;
     try {
       layer = scope === "global" ? settings.getGlobalSettings() : settings.getProjectSettings();
