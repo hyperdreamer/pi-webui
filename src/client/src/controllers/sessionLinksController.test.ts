@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { resolveLatestGraph } from "../../../../pi-webui-plugins/session-graph/graphResolver";
+import { createCachedGraphResolver, resolveLatestGraph } from "../../../../pi-webui-plugins/session-graph/graphResolver";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { canonicalSessionLinkTarget, extractSessionLinks, projectVisibleParts } from "../../../shared/sessionLinks";
 import type { SessionLinksResponse, SessionUiEvent } from "../../../shared/apiTypes";
@@ -230,6 +230,69 @@ describe("SessionLinksController", () => {
     expect(fetchMock.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
     expect(fetchMock.mock.calls[1]?.[1]).toMatchObject({ cache: "no-store" });
     vi.unstubAllGlobals();
+  });
+
+  it("propagates a controller resolver bypass to URL probe and read cache modes", async () => {
+    const link = {
+      id: "url\u0000https://graphs.example.test/latest",
+      target: "https://graphs.example.test/latest",
+      kind: "url" as const,
+      occurrences: 1,
+      firstOrdinal: { message: 1, part: 0, match: 0 },
+      lastOrdinal: { message: 1, part: 0, match: 0 },
+      sessionId: "session-1",
+      branchEpoch: 1,
+      source: { kind: "assistant" as const },
+    };
+    const dependencies = createDependencies((resolve) => { resolve({ ...authoritative, links: [link] }); });
+    const urlProbe = vi.fn<SessionLinksControllerDependencies["urlProbe"]>((candidate, maxBytes, options) =>
+      probeSessionLinkUrl(candidate, maxBytes, options));
+    const urlRead = vi.fn<SessionLinksControllerDependencies["urlRead"]>((candidate, bypassCache, signal) =>
+      readSessionLinkUrl(candidate, bypassCache, signal));
+    dependencies.urlProbe = urlProbe;
+    dependencies.urlRead = urlRead;
+    const controller = new SessionLinksController(dependencies);
+    const graphText = "Build progress\n├─ contracts done\n└─ tests pending\nPROGRESS done: 3/4";
+    const fetchMock = vi.fn<(input: string, init?: RequestInit) => Promise<Response>>((_input, init) => Promise.resolve(new Response(
+      init?.cache === "no-store" ? graphText : "ordinary prose",
+      { status: 200, headers: { "content-type": "text/plain; charset=utf-8" } },
+    )));
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      controller.selected({ machineId: "local", sessionId: "session-1", cwd: "/repo", selectionSeq: 1 });
+      await flush();
+      const cache = new Map<string, { text: string; signals: number }>();
+      const resolve = (bypassCache: boolean) => createCachedGraphResolver({
+        cache,
+        isCurrent: () => true,
+        ...(bypassCache ? { bypassCache: true } : {}),
+      })(controller.snapshot(), (candidate, options) => controller.probe(candidate, options), (candidate, options) => controller.read(candidate, options));
+
+      await expect(resolve(false)).resolves.toMatchObject({ status: "empty" });
+      expect(cache.size).toBe(1);
+      expect([...cache.values()]).toContainEqual({ text: "ordinary prose", signals: 0 });
+      await expect(resolve(true)).resolves.toMatchObject({ status: "ready", link });
+
+      const ordinaryProbe = urlProbe.mock.calls[0];
+      const bypassProbe = urlProbe.mock.calls[1];
+      expect(ordinaryProbe?.[0]).toMatchObject({ target: link.target, kind: "url" });
+      expect(ordinaryProbe?.[1]).toBe(8_192);
+      expect(ordinaryProbe?.[2]?.bypassCache).toBeUndefined();
+      expect(ordinaryProbe?.[2]?.signal).toBeInstanceOf(AbortSignal);
+      expect(bypassProbe?.[0]).toMatchObject({ target: link.target, kind: "url" });
+      expect(bypassProbe?.[1]).toBe(8_192);
+      expect(bypassProbe?.[2]?.bypassCache).toBe(true);
+      expect(bypassProbe?.[2]?.signal).toBeInstanceOf(AbortSignal);
+      expect(urlRead.mock.calls[0]?.[1]).toBe(false);
+      expect(urlRead.mock.calls[0]?.[2]).toBeInstanceOf(AbortSignal);
+      expect(urlRead.mock.calls[1]?.[1]).toBe(true);
+      expect(urlRead.mock.calls[1]?.[2]).toBeInstanceOf(AbortSignal);
+      expect(fetchMock.mock.calls.map(([, init]) => init?.cache)).toEqual(["default", "default", "no-store", "no-store"]);
+    } finally {
+      controller.deselected();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("maps rejected external URL fetches to network without a cors result", async () => {
@@ -621,8 +684,8 @@ describe("session links regression coverage", () => {
 
   it("settles an abort-aware feature adapter as stale after stream retirement", async () => {
     const dependencies = createDependencies((resolve) => { resolve(authoritative); });
-    dependencies.artifactProbe = vi.fn<SessionLinksControllerDependencies["artifactProbe"]>((_link, _bytes, signal) => new Promise((_resolve, reject) => {
-      signal?.addEventListener("abort", () => { reject(new DOMException("Aborted", "AbortError")); }, { once: true });
+    dependencies.artifactProbe = vi.fn<SessionLinksControllerDependencies["artifactProbe"]>((_link, _bytes, options) => new Promise((_resolve, reject) => {
+      options?.signal?.addEventListener("abort", () => { reject(new DOMException("Aborted", "AbortError")); }, { once: true });
     }));
     const controller = new SessionLinksController(dependencies);
     controller.selected(select);
@@ -1126,7 +1189,7 @@ describe("session links regression coverage", () => {
     }));
     const caller = new AbortController();
     caller.abort();
-    const result = kind === "probe" ? probeSessionLinkUrl(link, 100, caller.signal) : readSessionLinkUrl(link, false, caller.signal);
+    const result = kind === "probe" ? probeSessionLinkUrl(link, 100, { signal: caller.signal }) : readSessionLinkUrl(link, false, caller.signal);
     await expect(result).rejects.toMatchObject({ name: "AbortError" });
     vi.unstubAllGlobals();
   });
@@ -1142,7 +1205,7 @@ describe("session links regression coverage", () => {
       return Promise.resolve(new Response(body, { headers: { "content-type": "text/plain" } }));
     }));
     const caller = new AbortController();
-    const result = kind === "probe" ? probeSessionLinkUrl(link, 100, caller.signal) : readSessionLinkUrl(link, false, caller.signal);
+    const result = kind === "probe" ? probeSessionLinkUrl(link, 100, { signal: caller.signal }) : readSessionLinkUrl(link, false, caller.signal);
     await flush();
     caller.abort();
     await expect(result).rejects.toMatchObject({ name: "AbortError" });

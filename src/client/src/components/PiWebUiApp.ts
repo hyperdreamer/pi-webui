@@ -309,12 +309,13 @@ export class PiWebUiApp extends LitElement {
   });
   private readonly sessionLinks: SessionLinksController = new SessionLinksController({
     links: (machineId, sessionId, cwd, signal) => sessionsApi.links({ id: sessionId, cwd }, machineId, signal),
-    artifactProbe: async (link, maxBytes, signal) => {
+    artifactProbe: async (link, maxBytes, options) => {
       const snapshot = this.sessionLinks.snapshot();
+      const signal = options?.signal;
       try {
         const locator = await sessionsApi.locator({ id: link.sessionId, cwd: snapshot.sessionCwd }, snapshot.machineId, signal);
         if (locator.sessionId !== link.sessionId) return { ok: false, link, text: "", bytes: 0, truncated: false, error: { code: "session-mismatch" as const, message: "The session identity changed." } };
-        return await sessionsApi.artifactProbe(link, snapshot.machineId, locator.cwd, maxBytes, signal);
+        return await sessionsApi.artifactProbe(link, snapshot.machineId, locator.cwd, maxBytes, options);
       } catch (error) {
         signal?.throwIfAborted();
         const code = error instanceof HttpRequestError && error.status === 409 ? "session-mismatch" : error instanceof HttpRequestError && error.status === 404 ? "not-found" : "unavailable";

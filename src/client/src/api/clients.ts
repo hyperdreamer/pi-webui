@@ -2,7 +2,7 @@ import type { DeleteWorkspaceFileResponse, FileSuggestion, HostSpeechSpeakReques
 import type { PiPackagePluginMutationRequest, PiPackagePluginsResponse } from "../../../shared/apiTypes";
 import type { SessionLinksResponse, SessionLocatorResponse, SessionSkillResourcesResponse } from "../../../shared/apiTypes";
 import type { SessionDefaultsUpdate } from "../../../shared/apiTypes";
-import type { PluginSessionArtifactResult, PluginSessionLink, PluginSessionProbeResult } from "../plugins/types";
+import type { PluginSessionArtifactResult, PluginSessionLink, PluginSessionProbeOptions, PluginSessionProbeResult } from "../plugins/types";
 import type { SessionReorderRequest } from "../../../shared/apiTypes";
 import type { SessionModelPolicyUpdate, StarterModelPolicyPreference } from "../../../shared/apiTypes";
 import type { SpeechInputSettingsResponse, SpeechInputSettingsUpdate, SpeechInputTranscribeResponse } from "../../../shared/apiTypes";
@@ -495,12 +495,12 @@ async function probeSessionArtifact(
   machineId: string,
   cwd: string,
   maxBytes: number,
-  signal: AbortSignal | undefined,
+  options?: Pick<PluginSessionProbeOptions, "bypassCache" | "signal">,
 ): Promise<PluginSessionProbeResult> {
   const path = artifactPathForLink(link);
   if (path === undefined) return { ok: false, link, text: "", bytes: 0, truncated: false, error: { code: "malformed", message: "The link is not a valid file or URL target." } };
   try {
-    const response = await requestJson(sessionArtifactPath(machineId, link.sessionId, path, { cwd, mode: "probe", maxBytes }), artifactRequestInit(signal));
+    const response = await requestJson(sessionArtifactPath(machineId, link.sessionId, path, { cwd, mode: "probe", maxBytes }), artifactRequestInit(options?.signal, options?.bypassCache === true));
     return parseSessionArtifactProbeResponse(response.body, link, response.status);
   } catch {
     return { ok: false, link, text: "", bytes: 0, truncated: false, error: { code: "unavailable", message: "The session or file service is unavailable." } };
@@ -511,7 +511,7 @@ export const sessionsApi = {
   skillResources: (sessionId: string, cwd: string, machineId = "local", signal?: AbortSignal): Promise<SessionSkillResourcesResponse> => request(sessionSkillResourcesPath(machineId, sessionId, cwd), parseSessionSkillResourcesResponse, abortable(signal)),
   links: (session: SessionRef, machineId = "local", signal?: AbortSignal): Promise<SessionLinksResponse> => request(sessionLinksPath(machineId, session.id, session.cwd), parseSessionLinksResponse, abortable(signal)),
   locator: (session: SessionRef, machineId = "local", signal?: AbortSignal): Promise<SessionLocatorResponse> => request(sessionLocatorPath(machineId, session.id, session.cwd), parseSessionLocatorResponse, abortable(signal)),
-  artifactProbe: (link: PluginSessionLink, machineId: string, cwd: string, maxBytes: number, signal?: AbortSignal): Promise<PluginSessionProbeResult> => probeSessionArtifact(link, machineId, cwd, maxBytes, signal),
+  artifactProbe: (link: PluginSessionLink, machineId: string, cwd: string, maxBytes: number, options?: Pick<PluginSessionProbeOptions, "bypassCache" | "signal">): Promise<PluginSessionProbeResult> => probeSessionArtifact(link, machineId, cwd, maxBytes, options),
   artifactRead: (link: PluginSessionLink, machineId: string, cwd: string, bypassCache: boolean, signal?: AbortSignal): Promise<PluginSessionArtifactResult> => readSessionArtifact(link, machineId, cwd, bypassCache, signal),
   sessions: (cwd: string, machineId = "local", signal?: AbortSignal, onResponse?: ResponseStarted) => request(`${machinePrefix(machineId)}/sessions?cwd=${encodeURIComponent(cwd)}`, arrayOf(parseSessionInfo), abortable(signal), onResponse),
   reorder: (session: SessionRef, input: SessionReorderRequest, machineId = "local") => request(sessionPath(session, "reorder", machineId), parseSessionReorderResponse, {

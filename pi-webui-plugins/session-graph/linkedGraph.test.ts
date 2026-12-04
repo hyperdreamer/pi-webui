@@ -121,6 +121,34 @@ describe("resolveLatestGraph", () => {
     expect(cache.size).toBe(2);
   });
 
+  it("forwards cache bypass to the resolver probe and full read", async () => {
+    const candidate = linkFor("/tmp/bypass-propagation", 1);
+    const probe = vi.fn(async (link: PluginSessionLink) => graphProbe(link, nonPmGraphText, true));
+    const read = vi.fn(async (link: PluginSessionLink) => graphArtifact(link, nonPmGraphText));
+    const resolve = createCachedGraphResolver({ cache: new Map(), isCurrent: () => true, bypassCache: true });
+
+    await expect(resolve(snapshotWith([candidate]), probe, read)).resolves.toMatchObject({ status: "ready", link: candidate });
+
+    expect(probe).toHaveBeenCalledWith(candidate, expect.objectContaining({ maxBytes: 8_192, bypassCache: true }));
+    expect(read).toHaveBeenCalledWith(candidate, expect.objectContaining({ bypassCache: true }));
+  });
+
+  it("classifies extensionless URLs by content, not labels or filenames", async () => {
+    const extensionlessUrl = linkFor("https://graphs.example.test/latest", 3, "url");
+    await expect(resolveLatestGraph(
+      snapshotWith([extensionlessUrl]),
+      async (link) => graphProbe(link, nonPmGraphText),
+      async (link) => graphArtifact(link, nonPmGraphText),
+    )).resolves.toMatchObject({ status: "ready", link: extensionlessUrl });
+
+    const misleading = { ...linkFor("/tmp/progress-12.txt", 4), label: "Latest graph progress" };
+    await expect(resolveLatestGraph(
+      snapshotWith([misleading]),
+      async (link) => graphProbe(link, graphlessPmNamedText),
+      async (link) => graphArtifact(link, graphlessPmNamedText),
+    )).resolves.toMatchObject({ status: "empty" });
+  });
+
   it("reports incomplete read-budget instead of claiming the latest graph", async () => {
     const newer = Array.from({ length: 13 }, (_, index) => linkFor(`/tmp/large-newer-${String(index)}.txt`, 30 - index));
     const largeNonGraphText = "ordinary prose ".repeat(700);
