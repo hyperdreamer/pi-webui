@@ -2,7 +2,7 @@ import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, normalize, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
-import { MODEL_TIERS, UTILITY_MODEL_SESSION_ONLY, type ModelTier, type ModelTierLadder, type PiWebUiAgentDirEnvSource, type PiWebUiConfigValues, type PiWebUiSessiondConfig, type PiWebUiSpeechInputCloudConfig, type PiWebUiSpeechInputConfig, type SpeechInputProviderPreference, type TierModelRef, type UtilityModelBinding, type UtilityModelSettings } from "./shared/apiTypes.js";
+import { MODEL_TIERS, UTILITY_MODEL_SESSION_ONLY, type ModelTier, type ModelTierLadder, type PiWebUiAgentDirEnvSource, type PiWebUiConfigValues, type PiWebUiSessionNamingConfig, type PiWebUiSessiondConfig, type PiWebUiSpeechInputCloudConfig, type PiWebUiSpeechInputConfig, type SpeechInputProviderPreference, type TierModelRef, type UtilityModelBinding, type UtilityModelSettings } from "./shared/apiTypes.js";
 import { isPiCompanionCommand, usesPiCodingAgentStateCompatibility } from "./shared/activeAgentProfile.js";
 import { normalizeBrowserOrigin } from "./shared/browserOrigins.js";
 import { isPiWebUiPluginId, piWebUiPluginIdPattern } from "./shared/pluginIds.js";
@@ -20,6 +20,8 @@ export interface LoadedPiWebUiConfig {
   modelTiersError?: string;
   /** Malformed external utility settings are reported without blocking unrelated config use. */
   utilityModelsError?: string;
+  /** Malformed external title settings are reported without blocking unrelated config use. */
+  sessionNamingError?: string;
 }
 
 export interface EffectivePiWebUiConfig extends Omit<PiWebUiConfig, "uploads" | "spawnSessions" | "subsessions" | "agent"> {
@@ -161,13 +163,18 @@ export function loadPiWebUiConfig(options: LoadOptions = {}): LoadedPiWebUiConfi
   const parsed: unknown = JSON.parse(readFileSync(path, "utf8"));
   if (!isRecord(parsed)) throw new Error(`PI WEBUI config must be a JSON object: ${path}`);
 
-  const parsedConfig = parsePiWebUiConfig(parsed, path, { allowInvalidModelTiers: true, allowInvalidUtilityModels: true });
+  const parsedConfig = parsePiWebUiConfig(parsed, path, {
+    allowInvalidModelTiers: true,
+    allowInvalidUtilityModels: true,
+    allowInvalidSessionNaming: true,
+  });
   return {
     path,
     exists: true,
     config: parsedConfig.config,
     ...(parsedConfig.modelTiersError === undefined ? {} : { modelTiersError: parsedConfig.modelTiersError }),
     ...(parsedConfig.utilityModelsError === undefined ? {} : { utilityModelsError: parsedConfig.utilityModelsError }),
+    ...(parsedConfig.sessionNamingError === undefined ? {} : { sessionNamingError: parsedConfig.sessionNamingError }),
   };
 }
 
@@ -225,6 +232,7 @@ export function savePiWebUiConfig(config: PiWebUiConfig, options: SavePiWebUiCon
   if (normalized.tts !== undefined) delete existing["tts"];
   if (normalized.modelTiers !== undefined) delete existing["modelTiers"];
   if (normalized.utilityModels !== undefined) delete existing["utilityModels"];
+  if (normalized.sessionNaming !== undefined) delete existing["sessionNaming"];
   // Only an explicit speech save may replace the raw speech subtree; an
   // unrelated save preserves the persisted credential source byte-for-byte.
   if (piWebUiConfigRecord(config)["speechInput"] !== undefined) delete existing["speechInput"];
@@ -421,6 +429,7 @@ interface ParsedPiWebUiConfig {
   config: PiWebUiConfig;
   modelTiersError?: string;
   utilityModelsError?: string;
+  sessionNamingError?: string;
 }
 
 function piWebUiConfigRecord(config: PiWebUiConfig): Record<string, unknown> {
@@ -436,6 +445,7 @@ function piWebUiConfigRecord(config: PiWebUiConfig): Record<string, unknown> {
     ...(config.maxUploadBytes !== undefined ? { maxUploadBytes: config.maxUploadBytes } : {}),
     ...(config.modelTiers !== undefined ? { modelTiers: config.modelTiers } : {}),
     ...(config.utilityModels !== undefined ? { utilityModels: config.utilityModels } : {}),
+    ...(config.sessionNaming !== undefined ? { sessionNaming: config.sessionNaming } : {}),
     ...(config.spawnSessions !== undefined ? { spawnSessions: config.spawnSessions } : {}),
     ...(config.subsessions !== undefined ? { subsessions: config.subsessions } : {}),
     ...(config.agent !== undefined ? { agent: config.agent } : {}),
@@ -445,7 +455,7 @@ function piWebUiConfigRecord(config: PiWebUiConfig): Record<string, unknown> {
   };
 }
 
-function parsePiWebUiConfig(value: Record<string, unknown>, path: string, options: { allowInvalidModelTiers?: boolean; allowInvalidUtilityModels?: boolean } = {}): ParsedPiWebUiConfig {
+function parsePiWebUiConfig(value: Record<string, unknown>, path: string, options: { allowInvalidModelTiers?: boolean; allowInvalidUtilityModels?: boolean; allowInvalidSessionNaming?: boolean } = {}): ParsedPiWebUiConfig {
   let modelTiers: ModelTierLadder | undefined;
   let modelTiersError: string | undefined;
   if (value["modelTiers"] !== undefined) {
@@ -468,6 +478,17 @@ function parsePiWebUiConfig(value: Record<string, unknown>, path: string, option
     }
   }
 
+  let sessionNaming: PiWebUiSessionNamingConfig | undefined;
+  let sessionNamingError: string | undefined;
+  if (value["sessionNaming"] !== undefined) {
+    try {
+      sessionNaming = parseSessionNamingConfig(value["sessionNaming"], path);
+    } catch (error) {
+      if (options.allowInvalidSessionNaming !== true) throw error;
+      sessionNamingError = error instanceof Error ? error.message : String(error);
+    }
+  }
+
   return {
     config: {
       ...(value["host"] !== undefined ? { host: parseString(value["host"], "host", path) } : {}),
@@ -487,13 +508,67 @@ function parsePiWebUiConfig(value: Record<string, unknown>, path: string, option
       ...(value["tts"] !== undefined ? { tts: parseTtsConfig(value["tts"], path) } : {}),
       ...(value["speechInput"] !== undefined ? { speechInput: parseSpeechInputConfig(value["speechInput"], path) } : {}),
       ...(value["sessiond"] !== undefined ? { sessiond: parsePiWebUiSessiondConfig(value["sessiond"], path) } : {}),
+      ...(sessionNaming === undefined ? {} : { sessionNaming }),
     },
     ...(modelTiersError === undefined ? {} : { modelTiersError }),
     ...(utilityModelsError === undefined ? {} : { utilityModelsError }),
+    ...(sessionNamingError === undefined ? {} : { sessionNamingError }),
   };
 }
 
 const SESSIOND_CONFIG_KEYS = new Set(["host", "port", "url"]);
+
+const SESSION_NAMING_CONFIG_KEYS = new Set(["prompt", "maxLength"]);
+/**
+ * Upper bound for `sessionNaming.maxLength`. The default is 60 code points;
+ * the extra headroom lets a workspace opt into longer names without letting a
+ * typo turn an automatic title into an unbounded string.
+ */
+const SESSION_NAMING_MAX_LENGTH_LIMIT = 120;
+const SESSION_NAMING_PROMPT_MAX_LENGTH = 2_000;
+
+export function parseSessionNamingConfig(value: unknown, path: string): PiWebUiSessionNamingConfig {
+  if (!isRecord(value)) throw new Error(`PI WEBUI config sessionNaming must be an object: ${path}`);
+  const unknownKey = Object.keys(value).find((key) => !SESSION_NAMING_CONFIG_KEYS.has(key));
+  if (unknownKey !== undefined) {
+    throw new Error(`PI WEBUI config sessionNaming contains unknown key ${JSON.stringify(unknownKey)}: ${path}`);
+  }
+
+  const prompt = value["prompt"];
+  let parsedPrompt: string | undefined;
+  if (prompt !== undefined) {
+    if (typeof prompt !== "string") {
+      throw new Error(`PI WEBUI config sessionNaming.prompt must be a string: ${path}`);
+    }
+    const trimmed = prompt.trim();
+    if (trimmed === "") {
+      throw new Error(`PI WEBUI config sessionNaming.prompt must not be empty: ${path}`);
+    }
+    if (trimmed.length > SESSION_NAMING_PROMPT_MAX_LENGTH) {
+      throw new Error(`PI WEBUI config sessionNaming.prompt must be at most ${String(SESSION_NAMING_PROMPT_MAX_LENGTH)} characters: ${path}`);
+    }
+    parsedPrompt = trimmed;
+  }
+
+  const maxLength = value["maxLength"];
+  let parsedMaxLength: number | undefined;
+  if (maxLength !== undefined) {
+    if (
+      typeof maxLength !== "number" ||
+      !Number.isInteger(maxLength) ||
+      maxLength < 1 ||
+      maxLength > SESSION_NAMING_MAX_LENGTH_LIMIT
+    ) {
+      throw new Error(`PI WEBUI config sessionNaming.maxLength must be an integer between 1 and ${String(SESSION_NAMING_MAX_LENGTH_LIMIT)}: ${path}`);
+    }
+    parsedMaxLength = maxLength;
+  }
+
+  return {
+    ...(parsedPrompt === undefined ? {} : { prompt: parsedPrompt }),
+    ...(parsedMaxLength === undefined ? {} : { maxLength: parsedMaxLength }),
+  };
+}
 
 export function parsePiWebUiSessiondConfig(value: unknown, path: string): PiWebUiSessiondConfig {
   if (!isRecord(value)) throw new Error(`PI WEBUI config sessiond must be an object: ${path}`);

@@ -122,6 +122,7 @@ import type {
   SessionUnreadAcknowledgeRequest,
   SessionUnreadCatalogSnapshot,
   SessionWarning,
+  PiWebUiSessionNamingConfig,
 } from "../../shared/apiTypes.js";
 import {
   assertSubmittedSessionsCurrent,
@@ -1215,6 +1216,11 @@ export interface PiSessionServiceDependencies {
   modelTierRegistry?: ModelTierRegistry<AgentModel>;
   /** Injectable utility resolver; production resolves global config for each operation. */
   utilityModelResolver?: UtilityModelResolver<AgentModel>;
+  /**
+   * Injectable automatic-title settings reader; production reads the global
+   * config for each new session so a saved change applies without a restart.
+   */
+  sessionNaming?: () => PiWebUiSessionNamingConfig | undefined;
   /** Daemon-owned limiter applied to every session stream call. */
   modelRateLimitOwner?: ModelRateLimitOwner;
   heartbeatIntervalMs?: number;
@@ -1407,6 +1413,9 @@ export class PiSessionService implements SessionRouteService {
   private readonly modelRuntime: ModelRuntime;
   private readonly modelTierRegistry: ModelTierRegistry<AgentModel>;
   private readonly utilityModelResolver: UtilityModelResolver<AgentModel>;
+  private readonly sessionNaming: () => PiWebUiSessionNamingConfig | undefined;
+  /** Keeps a broken naming config from logging on every new session. */
+  private sessionNamingConfigLogged = false;
   private readonly workspaceActivity:
     | Pick<
         WorkspaceActivityService,
@@ -1510,6 +1519,23 @@ export class PiSessionService implements SessionRouteService {
         modelRuntime: this.modelRuntime,
         thinkingLevelsForModel: runtimeThinkingLevels,
         logger: this.logger,
+      });
+    this.sessionNaming =
+      deps.sessionNaming ??
+      (() => {
+        // Config loading is lenient for this subtree, so an invalid value leaves
+        // the rest of the config usable and naming falls back to the built-in
+        // instruction. A broken file still throws, and must not break prompting.
+        try {
+          const loaded = loadPiWebUiConfig();
+          this.reportSessionNamingConfigProblem(loaded.sessionNamingError);
+          return loaded.config.sessionNaming;
+        } catch (error: unknown) {
+          this.reportSessionNamingConfigProblem(
+            error instanceof Error ? error.message : String(error)
+          );
+          return undefined;
+        }
       });
     this.now = deps.now ?? (() => new Date());
     this.notificationStore =
@@ -6085,6 +6111,13 @@ export class PiSessionService implements SessionRouteService {
     this.compactionDrainTimers.clear();
   }
 
+  /** Logs one naming-config problem per daemon lifetime. */
+  private reportSessionNamingConfigProblem(error: string | undefined): void {
+    if (error === undefined || this.sessionNamingConfigLogged) return;
+    this.sessionNamingConfigLogged = true;
+    this.logger.info({ error }, "ignoring invalid session naming config");
+  }
+
   private maybeGenerateSessionName(
     session: PiAgentSession,
     firstMessage: string
@@ -6106,6 +6139,8 @@ export class PiSessionService implements SessionRouteService {
     const model = session.model;
     if (model === undefined) return;
 
+    const naming = this.sessionNaming();
+
     void runWithUtilityModelFallback(
       this.utilityModelResolver,
       "lightweight",
@@ -6114,7 +6149,8 @@ export class PiSessionService implements SessionRouteService {
         const result = await generateShortSessionName(
           session.agent.streamFunction,
           attempt.model,
-          firstMessage
+          firstMessage,
+          naming
         );
         if (result.ok) return result;
         this.logger.info(
@@ -6143,7 +6179,7 @@ export class PiSessionService implements SessionRouteService {
       .then((result) => {
         this.applyGeneratedSessionName(
           session,
-          result?.title ?? fallbackSessionName(firstMessage)
+          result?.title ?? fallbackSessionName(firstMessage, naming?.maxLength)
         );
       })
       .catch((error: unknown) => {

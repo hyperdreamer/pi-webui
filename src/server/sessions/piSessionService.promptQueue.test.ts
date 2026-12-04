@@ -439,6 +439,51 @@ describe("PiSessionService prompt, queue, and auth warnings", () => {
     await service.dispose();
   });
 
+  it("keeps relay handoff names structural under a short configured limit", async () => {
+    const activeModel = testModel();
+    const streamFn = vi.fn<StreamFn>(() => { throw new Error("relay naming must not call the model"); });
+    const fake = fakeRuntime("relay-naming-session", { model: activeModel, agent: { streamFunction: streamFn } });
+    const service = new PiSessionService(new CapturingSessionEventHub(), {
+      agentDir: TEST_AGENT_DIR,
+      modelRuntime: testModelRuntime,
+      utilityModelResolver: utilityResolverFor([]),
+      sessionNaming: () => ({ prompt: "用简体中文命名。", maxLength: 12 }),
+      createAgentRuntime: runtimeCreator(fake.runtime),
+      sessionManager: sessionGateway([sessionRecord("relay-naming-session")]),
+      heartbeatIntervalMs: 60_000,
+    });
+
+    await service.prompt(sessionRef("relay-naming-session"), 'Relay "handoff-check" leg 2 begins now.\n\nYou are the next runner.');
+    await vi.waitFor(() => { expect(fake.session.sessionName).toBe("Relay handoff-check leg 2"); });
+
+    expect(fake.session.sessionName).toHaveLength(25);
+    expect(streamFn).not.toHaveBeenCalled();
+    await service.dispose();
+  });
+
+  it("applies the configured title instruction and length limit", async () => {
+    const activeModel = testModel();
+    const streamFn = vi.fn<StreamFn>(() => completedTitleStream(activeModel.id, "修复登录超时并补充回归测试"));
+    const fake = fakeRuntime("configured-name-session", { model: activeModel, agent: { streamFunction: streamFn } });
+    const service = new PiSessionService(new CapturingSessionEventHub(), {
+      agentDir: TEST_AGENT_DIR,
+      modelRuntime: testModelRuntime,
+      utilityModelResolver: utilityResolverFor([]),
+      sessionNaming: () => ({ prompt: "用简体中文命名，不超过 8 个汉字。", maxLength: 8 }),
+      createAgentRuntime: runtimeCreator(fake.runtime),
+      sessionManager: sessionGateway([sessionRecord("configured-name-session")]),
+      heartbeatIntervalMs: 60_000,
+    });
+
+    await service.prompt(sessionRef("configured-name-session"), "请修复登录超时问题");
+    await vi.waitFor(() => { expect(fake.session.sessionName).toBe("修复登录超时并补"); });
+
+    expect(streamFn.mock.calls[0]?.[1].messages[0]).toMatchObject({
+      content: "用简体中文命名，不超过 8 个汉字。\nReturn only the title, with no quotes or punctuation wrapper.",
+    });
+    await service.dispose();
+  });
+
   it("uses the narrowed active-model snapshot for first-prompt title fallback", async () => {
     const activeModel = testModel();
     const streamFn = vi.fn<StreamFn>((streamModel) => completedTitleStream(streamModel.id, "Snapshot model title"));

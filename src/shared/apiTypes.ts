@@ -487,6 +487,21 @@ export interface PiWebUiSessiondConfig {
   url?: string;
 }
 
+/**
+ * Machine-global overrides for automatic session titles. Titles are generated
+ * once, from the first prompt of a session without a name.
+ */
+export interface PiWebUiSessionNamingConfig {
+  /**
+   * Replaces the built-in instruction sent to the utility model. PI WEBUI still
+   * appends its “title only, no quotes or punctuation” contract and keeps
+   * validating the answer as a single display string.
+   */
+  prompt?: string;
+  /** Maximum accepted title length in Unicode code points (default 60). */
+  maxLength?: number;
+}
+
 export interface PiWebUiConfigValues {
   host?: string;
   port?: number;
@@ -520,6 +535,8 @@ export interface PiWebUiConfigValues {
   speechInput?: PiWebUiSpeechInputConfig;
   /** Session daemon listener configuration; environment variables remain authoritative. */
   sessiond?: PiWebUiSessiondConfig;
+  /** Machine-global automatic session title instruction and length limit. */
+  sessionNaming?: PiWebUiSessionNamingConfig;
 }
 
 export type PiWebUiPluginScope = "bundled" | "local" | "user" | "project";
