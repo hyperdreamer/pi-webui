@@ -448,6 +448,7 @@ export function createSessionGraphAvailabilityController(
       if (disposed || requestToken !== refreshToken || service !== currentService || !isActive()) return;
       const current = currentService.snapshot();
       sourceSnapshot = current;
+      refreshInFlight = false;
       if (current.status === "ready" || current.status === "incomplete") {
         if (snapshotMatchesTarget(current)) await startResolution(current, true);
         else publish({ status: "loading", snapshotRevision: current.revision });

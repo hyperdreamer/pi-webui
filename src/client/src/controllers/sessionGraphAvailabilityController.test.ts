@@ -356,6 +356,52 @@ describe("SessionGraphAvailabilityController", () => {
     controller.dispose();
   });
 
+  it("admits a changed snapshot while a manual-refresh resolution is pending", async () => {
+    const links = createLinks();
+    const manualResolution = deferred<PluginSessionGraphResolution>();
+    const resolverCalls: { revision: number; bypassCache: boolean }[] = [];
+    links.refresh = vi.fn(() => {
+      links.publish(snapshot({ revision: 2, links: [link({ target: "/tmp/manual.txt" })] }));
+      return Promise.resolve();
+    });
+    const controller = createSessionGraphAvailabilityController({
+      createResolver: (options) => async (source, probe) => {
+        resolverCalls.push({ revision: source.revision, bypassCache: options.bypassCache === true });
+        if (source.revision === 2) {
+          const candidate = source.links[0];
+          if (candidate !== undefined) await probe(candidate);
+          return manualResolution.promise;
+        }
+        return resolution();
+      },
+    });
+    controller.setTarget(target, links);
+    controller.setOwners(activeOwners());
+    await flushMicrotasks();
+
+    const refresh = controller.refresh();
+    await flushMicrotasks();
+    expect(resolverCalls).toEqual([
+      { revision: 1, bypassCache: false },
+      { revision: 2, bypassCache: true },
+    ]);
+
+    links.publish(snapshot({ revision: 3, links: [link({ target: "/tmp/newer.txt" })] }));
+    await flushMicrotasks();
+
+    expect(resolverCalls).toEqual([
+      { revision: 1, bypassCache: false },
+      { revision: 2, bypassCache: true },
+      { revision: 3, bypassCache: false },
+    ]);
+    expect(links.probeCalls[0]?.options?.signal?.aborted).toBe(true);
+    expect(controller.snapshot()).toMatchObject({ status: "ready", snapshotRevision: 3 });
+
+    manualResolution.resolve(resolution());
+    await refresh;
+    controller.dispose();
+  });
+
   it("refreshes links before bypass resolution and lets the newest manual refresh publish", async () => {
     const events: string[] = [];
     const oldRefresh = deferred<undefined>();
