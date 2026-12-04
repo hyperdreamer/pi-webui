@@ -74,6 +74,7 @@ export interface PromptEditorDraftReplacement {
 export interface SelectedSessionReady {
   machineId: string;
   session: SessionInfo;
+  selectionSeq?: number;
 }
 
 export type StarterModelPolicyConfirmedEvent =
@@ -594,7 +595,7 @@ export class SessionController {
         if (seq !== this.selectionSeq || this.getState().selectedSession?.id !== session.id) return;
         const history = this.transcripts.mergeHistory(transcriptKey, page);
         this.setState({ ...history, isLoadingEarlierMessages: false, status: undefined, activity: undefined });
-        this.onSelectedSessionReady?.({ machineId, session });
+        this.onSelectedSessionReady?.({ machineId, session, selectionSeq: seq });
         if (options?.updateUrl !== false) this.updateUrl();
         return;
       }
@@ -646,7 +647,7 @@ export class SessionController {
       void this.refreshAvailableThinkingLevels();
       this.applyJoinBufferedEvents(joinBuffer, refreshTarget);
       this.socket.setHandler((event, socketIncarnation) => { routeSelectedEvent(event, socketIncarnation, (forwarded: SessionUiEvent) => { this.applyEvent(forwarded, socketIncarnation); }); });
-      this.onSelectedSessionReady?.({ machineId, session });
+      this.onSelectedSessionReady?.({ machineId, session, selectionSeq: seq });
       if (options?.updateUrl !== false) this.updateUrl();
     } catch (error) {
       // A join abandoned by a newer selection is supersession, not failure: the
@@ -876,6 +877,7 @@ export class SessionController {
   }
 
   private async deliverCommandToSession(session: SessionInfo, text: string, machineId: string, options: { applyResult: boolean }): Promise<boolean> {
+    const selectionSeq = this.selectionSeq;
     // Commands are not inserted into the transcript optimistically: a builtin
     // command produces its own result line, and a runtime/skill command is
     // forwarded to the agent, which streams back the canonical (expanded)
@@ -888,6 +890,9 @@ export class SessionController {
       if (options.applyResult && this.isSelectedSessionIdentity(session.id, machineId)) this.applyCommandResult(result, machineId);
       else if (result.type === "done" && result.session !== undefined) this.revalidateSessionListsAfterCommit(result.session.cwd, machineId);
       else if (result.type === "select" || result.type === "tree") this.setState({ error: `Queued command “${text}” needs input; open the session and run it again.` });
+      if (text === "/reload" && result.type === "done" && this.isCurrentSessionSelection(session.id, machineId, selectionSeq)) {
+        this.onSelectedSessionReady?.({ machineId, session, selectionSeq });
+      }
       // A successful command may only open a dialog or show help. Persistence
       // status, not command success, retires its still-unsent recovery cache.
       return true;
@@ -1819,7 +1824,15 @@ export class SessionController {
     const notificationRefresh = includeNotifications
       ? this.notifications?.refreshSelectedSession(target.session, target.machineId) ?? Promise.resolve()
       : Promise.resolve();
-    return Promise.all([this.requestSelectedSessionRefresh(target), notificationRefresh]).then(() => undefined).catch((error: unknown) => {
+    const sessionRefresh = this.requestSelectedSessionRefresh(target).then(() => {
+      if (!this.isCurrentRefreshTarget(target)) return;
+      this.onSelectedSessionReady?.({
+        machineId: target.machineId,
+        session: target.session,
+        selectionSeq: target.selectionSeq,
+      });
+    });
+    return Promise.all([sessionRefresh, notificationRefresh]).then(() => undefined).catch((error: unknown) => {
       if (isLoadCancellation(error)) return;
       if (this.isCurrentRefreshTarget(target)) this.setState({ error: String(error) });
     });

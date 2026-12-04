@@ -11,7 +11,7 @@ describe("SessionController selected-session refresh", () => {
   it("signals selection readiness only after the initial transcript join succeeds", async () => {
     const messages = deferred<MessagePage>();
     const selectedStatus = deferred<SessionStatus>();
-    const ready: string[] = [];
+    const ready: { machineId: string; session: typeof oldSession; selectionSeq?: number }[] = [];
     let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, sessions: [oldSession] };
     const api: typeof defaultApi = {
       ...defaultApi,
@@ -28,7 +28,7 @@ describe("SessionController selected-session refresh", () => {
       {
         api,
         socket: new FakeSocket(),
-        onSelectedSessionReady: ({ machineId, session }) => { ready.push(`${machineId}:${session.id}`); },
+        onSelectedSessionReady: (selection) => { ready.push(selection); },
       },
     );
 
@@ -40,7 +40,66 @@ describe("SessionController selected-session refresh", () => {
     selectedStatus.resolve(status(oldSession.id));
     await selecting;
 
-    expect(ready).toEqual([`local:${oldSession.id}`]);
+    expect(ready).toHaveLength(1);
+    expect(ready[0]?.machineId).toBe("local");
+    expect(ready[0]?.session).toBe(oldSession);
+    expect(typeof ready[0]?.selectionSeq).toBe("number");
+  });
+
+  it("signals readiness after a successful recovery refresh for the still-selected session", async () => {
+    const messages = deferred<MessagePage>();
+    const selectedStatus = deferred<SessionStatus>();
+    const ready: { machineId: string; session: typeof oldSession; selectionSeq?: number }[] = [];
+    let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, selectedSession: oldSession, sessions: [oldSession] };
+    const api: typeof defaultApi = {
+      ...defaultApi,
+      messages: () => messages.promise,
+      status: () => selectedStatus.promise,
+      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
+    };
+    const controller = new SessionController(
+      () => state,
+      (patch) => { state = { ...state, ...patch }; },
+      () => undefined,
+      undefined,
+      { api, socket: new FakeSocket(), onSelectedSessionReady: (selection) => { ready.push(selection); } },
+    );
+
+    const refresh = controller.refreshSelectedSession();
+    await Promise.resolve();
+    expect(ready).toEqual([]);
+
+    messages.resolve(page("recovered", 1));
+    selectedStatus.resolve(status(oldSession.id));
+    await refresh;
+
+    expect(ready).toHaveLength(1);
+    expect(ready[0]?.machineId).toBe("local");
+    expect(ready[0]?.session).toBe(oldSession);
+    expect(typeof ready[0]?.selectionSeq).toBe("number");
+  });
+
+  it("does not signal readiness when a selected recovery refresh fails", async () => {
+    const ready: unknown[] = [];
+    let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, selectedSession: oldSession, sessions: [oldSession] };
+    const api: typeof defaultApi = {
+      ...defaultApi,
+      messages: () => Promise.reject(new Error("refresh failed")),
+      status: () => Promise.resolve(status(oldSession.id)),
+      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
+    };
+    const controller = new SessionController(
+      () => state,
+      (patch) => { state = { ...state, ...patch }; },
+      () => undefined,
+      undefined,
+      { api, socket: new FakeSocket(), onSelectedSessionReady: (selection) => { ready.push(selection); } },
+    );
+
+    await controller.refreshSelectedSession();
+
+    expect(ready).toEqual([]);
+    expect(state.error).toContain("refresh failed");
   });
 
   it("shares same-turn requests and runs one trailing refresh requested during the active fetch", async () => {
@@ -103,6 +162,7 @@ describe("SessionController selected-session refresh", () => {
     const stalePage = deferred<MessagePage>();
     const staleStatus = deferred<SessionStatus>();
     const replacementPage = page("replacement", 1);
+    const ready: { machineId: string; session: typeof oldSession; selectionSeq?: number }[] = [];
     let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, selectedSession: oldSession, sessions: [oldSession, replacementSession] };
     const api: typeof defaultApi = {
       ...defaultApi,
@@ -116,7 +176,7 @@ describe("SessionController selected-session refresh", () => {
       (patch) => { state = { ...state, ...patch }; },
       () => undefined,
       undefined,
-      { api, socket: new FakeSocket() },
+      { api, socket: new FakeSocket(), onSelectedSessionReady: (selection) => { ready.push(selection); } },
     );
 
     const staleRefresh = controller.refreshSelectedSession();
@@ -129,6 +189,7 @@ describe("SessionController selected-session refresh", () => {
     expect(state.selectedSession?.id).toBe(replacementSession.id);
     expect(state.messages).toEqual([{ role: "assistant", parts: [{ type: "text", text: "replacement" }] }]);
     expect(state.status?.sessionId).toBe(replacementSession.id);
+    expect(ready.map(({ session }) => session.id)).toEqual([replacementSession.id]);
   });
 
   it("fetches the join-time stream snapshot alongside messages and status on refresh", async () => {
