@@ -755,7 +755,7 @@ export interface SkillCatalogPackageIdentity {
   scope?: "global" | "project" | "user";
 }
 
-export type SkillCatalogMutationState = "FLUSHED" | "UNKNOWN_COMMITTED";
+export type SkillCatalogInvalidationState = "FLUSHED" | "UNKNOWN_COMMITTED";
 
 export interface SkillCatalogMutationIdentity {
   mutationId: string;
@@ -766,7 +766,7 @@ export interface SkillCatalogMutationIdentity {
   configurationScope: "global" | "project";
 }
 
-export interface SkillCatalogMutationEvidence {
+export interface SkillCatalogCommitEvidence {
   kind: "profile-configuration";
   evidenceRevision: number;
   invocationStartedAt: string;
@@ -774,12 +774,12 @@ export interface SkillCatalogMutationEvidence {
   configurationDigest: string;
 }
 
-export interface SkillCatalogMutationRequest extends SkillCatalogMutationIdentity {
-  state: SkillCatalogMutationState;
-  evidence: SkillCatalogMutationEvidence;
+export interface SkillCatalogInvalidationRequest extends SkillCatalogMutationIdentity {
+  state: SkillCatalogInvalidationState;
+  commitEvidence: SkillCatalogCommitEvidence;
 }
 
-export type SkillCatalogMutationResponse =
+export type SkillCatalogInvalidationResponse =
   | { acknowledged: true; mutationId: string; catalogGeneration: number }
   | { acknowledged: false; mutationId: string; pending: true; retryable: true; code: "SKILLS_CATALOG_MUTATION_PENDING" };
 

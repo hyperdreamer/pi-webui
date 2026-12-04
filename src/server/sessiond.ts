@@ -11,6 +11,8 @@ import { registerModelsConfigRoutes } from "./models/modelsConfigRoutes.js";
 import { wrapModelCompletion } from "./rateLimits/modelRateLimitAdapters.js";
 import { createModelRateLimitOwner } from "./rateLimits/modelRateLimitOwner.js";
 import { SkillsConfigService } from "./skills/skillsConfigService.js";
+import { CheckedSettingsAdapter } from "./skills/checkedSettingsAdapter.js";
+import { FileCatalogGenerationStore } from "./skills/skillCatalogGenerationStore.js";
 import { registerSkillsConfigRoutes } from "./skills/skillsConfigRoutes.js";
 import { PiSessionService } from "./sessions/piSessionService.js";
 import { createPiSessionManagerGateway } from "./sessions/piSessionManagerGateway.js";
@@ -36,7 +38,7 @@ import { TerminalService } from "./terminals/terminalService.js";
 import { registerTerminalRoutes } from "./terminals/terminalRoutes.js";
 import { getPiWebUiRuntimeComponent } from "./piWebUiStatus.js";
 import { SESSIOND_RUNTIME_CAPABILITIES } from "../shared/capabilities.js";
-import { agentSessionDirEnvKeys, effectivePiWebUiConfig, loadPiWebUiConfig, maxUploadBytes } from "../config.js";
+import { agentSessionDirEnvKeys, effectivePiWebUiConfig, loadPiWebUiConfig, maxUploadBytes, piWebUiDataDir } from "../config.js";
 import { createPiWebUiConfigMutationCoordinator } from "../configMutationCoordinator.js";
 import { createConfigMutationWriters } from "./sessiond/configMutationWriters.js";
 import { createActiveAgentProfileDescriptor } from "../sessiond/activeAgentProfile.js";
@@ -86,8 +88,16 @@ await runSessionDaemonStartup({
     });
     await models.initialize();
     const githubToken = resolveSkillsGitHubToken(daemonEnvironment);
+    const checkedSettingsAdapter = new CheckedSettingsAdapter();
+    const catalogGenerationStore = new FileCatalogGenerationStore({
+      dataDir: piWebUiDataDir(daemonEnvironment),
+      checkedSettingsAdapter,
+    });
     const skills = new SkillsConfigService({
       agentDir: activeAgentProfile.dir,
+      profileIdentity: activeAgentProfile,
+      generationStore: catalogGenerationStore,
+      checkedSettingsAdapter,
       ...(githubToken === undefined ? {} : { githubToken }),
     });
     const loadUtilityModelConfig = () => {
