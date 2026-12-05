@@ -1,5 +1,5 @@
 import { createReadStream, readFileSync, type Dirent } from "node:fs";
-import { link, readdir, stat, unlink, writeFile } from "node:fs/promises";
+import { link, mkdir, readdir, stat, unlink, writeFile } from "node:fs/promises";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -136,6 +136,9 @@ class SettingsAwarePiSessionManagerGateway implements PiSessionManagerGateway {
     const tempFile = `${sessionFile}.pi-webui-${randomUUID()}.tmp`;
     let linked = false;
     try {
+      // Pi defers creating the session directory until the first conversation
+      // entry, so the durable commit owns the directory creation itself.
+      await mkdir(dirname(sessionFile), { recursive: true });
       await writeFile(tempFile, serializeInitialSession(header, entries), {
         encoding: "utf8",
         flag: "wx",

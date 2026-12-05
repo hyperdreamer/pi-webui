@@ -371,7 +371,7 @@ describe("PiSessionService", () => {
       expect(parentPersisted).toEqual([
         {
           customType: "pi-webui.model-policy",
-          data: { version: 1, mode: "exact", exact: { model: { provider: "anthropic", id: "claude-sonnet-4-5-20250929" }, thinkingLevel: "off" } },
+          data: { version: 1, mode: "exact", exact: { model: { provider: "anthropic", id: "claude-sonnet-4-6" }, thinkingLevel: "off" } },
         },
         {
           customType: "pi-webui.subsession.link",

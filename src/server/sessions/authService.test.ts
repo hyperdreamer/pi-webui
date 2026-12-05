@@ -220,13 +220,11 @@ describe("AuthService", () => {
 
     const response = await auth.authProviders("login", "api_key");
 
-    expect(response.providers).toEqual(expect.arrayContaining([
-      expect.objectContaining({
-        id: "cloudflare-ai-gateway",
-        loginFlow: "interactive",
-        status: { configured: false },
-      }),
-    ]));
+    // Pi records the stored-but-incomplete credential with a `source`, so the
+    // assertion pins the verdict the UI needs rather than the exact status object.
+    const cloudflare = response.providers.find((provider) => provider.id === "cloudflare-ai-gateway");
+    expect(cloudflare).toMatchObject({ loginFlow: "interactive" });
+    expect(cloudflare?.status.configured).toBe(false);
     auth.dispose();
   });
 

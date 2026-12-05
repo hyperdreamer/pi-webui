@@ -28,7 +28,7 @@ import {
 } from "./piSessionService.testSupport.js";
 
 const OLD_SELECTION: ExactModelSelection = {
-  model: { provider: "anthropic", id: "claude-sonnet-4-5-20250929" },
+  model: { provider: "anthropic", id: "claude-sonnet-4-6" },
   thinkingLevel: "medium",
 };
 const NEW_SELECTION: ExactModelSelection = {
