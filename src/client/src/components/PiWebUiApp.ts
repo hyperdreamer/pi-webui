@@ -128,7 +128,8 @@ import type { AppMobileMainTab, AppMobileMainTabIcon } from "./appShell/AppMobil
 import { shouldShowMachinesSection, type AppNavigationPanel, type NavigationFocusTarget } from "./appShell/AppNavigationPanel";
 import "./appShell/AppPanelEdgeControl";
 import "./appShell/AppRefreshControl";
-import { ActivityRail } from "./ActivityRail";
+import "./ActivityRail";
+import type { ActivityRail } from "./ActivityRail";
 import "./PluginActivityDialog";
 import "./GitUpdateManagerPanel";
 import { DEFAULT_RAIL_ORDER, readRailOrder, writeRailOrder, type ReorderableRailItem } from "../activityRailOrder";
