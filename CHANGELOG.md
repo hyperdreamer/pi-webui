@@ -1,5 +1,21 @@
 # Changelog
 
+## 1.33.0
+
+### Minor Changes
+
+- da3c379: Add opt-in browser notifications when sessions become idle, with cross-tab duplicate prevention and click navigation to the session.
+- b7ac324: Add the session-linked artifact capability and Progress graph Activity Rail plugin.
+- e7c02e3: Add the machine-global `sessionNaming` config for automatic session titles: `prompt` replaces the built-in instruction, and `maxLength` caps model-generated titles and plain-text fallback names (Relay handoff names keep their own fixed budget). The default instruction now asks for the title in the language of the request, and fallback names for unspaced scripts are cut at the first CJK clause mark instead of the display cap. A malformed `sessionNaming` subtree is reported in the session daemon log and ignored instead of blocking config loading, while an explicit config write with an invalid value is rejected.
+
+### Patch Changes
+
+- d97cf55: Fix restoring sessions archived before their first assistant response when a delayed title or metadata update finishes afterward. Move leftover headerless metadata files into quarantine so they stop blocking restore or appearing as invalid sessions during startup backfill.
+- 831ba99: Open browser notification targets reliably while their machine runtime is being refreshed.
+- a9059b1: Keep inline math aligned and flowing with surrounding message text.
+- 789edef: Show the Session Graph activity only when the Project Manager skill is discovered, and mark a currently available graph with a theme-aware dot.
+- 1ae00bb: Recognize linked local files in paths containing spaces and preserve literal filename delimiters through artifact reads. Retire stale artifact work when a session socket retries, accept omitted artifact media metadata, and align graph classification, verification, and unreadable-artifact messages with the session-link contract.
+
 ## 1.32.0
 
 ### Minor Changes
