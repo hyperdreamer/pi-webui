@@ -1,4 +1,4 @@
-import { mkdtemp, open, readFile, rm } from "node:fs/promises";
+import { mkdtemp, open, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -11,7 +11,9 @@ import type {
   SkillCatalogInvalidationResponse,
   SkillCatalogMutationIdentity,
 } from "../../shared/apiTypes.js";
-import type { FastifyInstance } from "fastify";
+import Fastify, { type FastifyInstance } from "fastify";
+import { registerPiPackageRoutes } from "../piPackageRoutes.js";
+import { registerPiPackagePluginsConfigRoutes } from "../piPackagePluginsConfigRoutes.js";
 import { buildApp } from "../app.js";
 import type { PiWebUiConfigService } from "../configRoutes.js";
 import { createFakeSpeechInputSettingsService } from "../app.testSupport.js";
@@ -288,6 +290,81 @@ async function createApp(options: {
 
 describe("gateway skill catalog invalidation composition", () => {
   it.each([
+    { failure: "preparation publication", failingRename: 1, expectedInvocations: 0, expectedStates: [] },
+    { failure: "invocation fence publication", failingRename: 2, expectedInvocations: 0, expectedStates: ["NOT_STARTED"] },
+    { failure: "FLUSHED publication", failingRename: 3, expectedInvocations: 1, expectedStates: ["INVOKING"] },
+    { failure: "acknowledged record removal", failingRename: 4, expectedInvocations: 1, expectedStates: ["FLUSHED"] },
+  ])("serializes $failure failures identically through both package route families", async ({ failingRename, expectedInvocations, expectedStates }) => {
+    const responses: Record<string, unknown>[] = [];
+    for (const route of ["pi-packages/install", "package-plugins"]) {
+      const dataDir = await createDataDir();
+      let renames = 0;
+      const mutate = vi.fn(() => Promise.resolve());
+      const acknowledge = vi.fn(({ mutationId }: SkillCatalogInvalidationRequest) => Promise.resolve({
+        acknowledged: true as const,
+        mutationId,
+        catalogGeneration: 1,
+      }));
+      const outbox = new SkillCatalogInvalidationOutbox({
+        dataDir,
+        checkedSettingsAdapter: checkedSettings(() => "b".repeat(64)),
+        acknowledge,
+        fileOperations: {
+          rename: async (from, to) => {
+            renames += 1;
+            if (renames === failingRename) throw new Error("outbox publication failed");
+            await rename(from, to);
+          },
+        },
+        scheduleRetry: (callback) => setTimeout(callback, 60_000),
+      });
+      const executeMutation = () => outbox.executeMutation({ identity: packageIdentity("persistence-failure"), mutate });
+      const routeApp = Fastify({ logger: false });
+      const pluginsResponse: PiPackagePluginsResponse = {
+        packages: [], totals: { extensions: 0, skills: 0, prompts: 0, themes: 0 }, diagnostics: [],
+      };
+      registerPiPackageRoutes(routeApp, {
+        ...packagesService(() => Promise.resolve({ packages: [] })),
+        install: async () => {
+          await executeMutation();
+          return { action: "install", packages: [] };
+        },
+      });
+      registerPiPackagePluginsConfigRoutes(routeApp, {
+        ...pluginsService(() => Promise.resolve(pluginsResponse)),
+        mutate: async () => {
+          await executeMutation();
+          return pluginsResponse;
+        },
+      });
+
+      try {
+        const response = await routeApp.inject({
+          method: "POST", url: `/api/${route}`, payload: { cwd, source: "npm:@acme/tools", action: "install" },
+        });
+
+        expect(mutate).toHaveBeenCalledTimes(expectedInvocations);
+        expect(acknowledge).toHaveBeenCalledTimes(failingRename === 4 ? 1 : 0);
+        expect((await outbox.listMutations(profile)).map((record) => record.state)).toEqual(expectedStates);
+        expect(response.statusCode).toBe(503);
+        const body = response.json<Record<string, unknown>>();
+        const errorMessage: unknown = expect.any(String);
+        expect(body).toEqual({
+          error: errorMessage,
+          code: expectedInvocations === 0 ? "SKILLS_CATALOG_OUTBOX_PERSIST_FAILED" : "PI_PACKAGE_MUTATION_UNKNOWN",
+          ...(expectedInvocations === 0 ? {} : { mutationId: "persistence-failure" }),
+          retryable: true,
+        });
+        responses.push(body);
+      } finally {
+        outbox.dispose();
+        await routeApp.close();
+      }
+    }
+    expect(responses[1]).toEqual(responses[0]);
+  });
+
+  it.each([
     ["INVOKING", "SKILLS_CATALOG_MUTATION_PENDING"],
     ["FLUSHED", "SKILLS_CATALOG_MUTATION_PENDING"],
     ["UNKNOWN_COMMITTED", "PI_PACKAGE_MUTATION_UNKNOWN"],
@@ -479,6 +556,37 @@ describe("gateway skill catalog invalidation composition", () => {
       }
     },
   );
+
+  it("recovers the only NOT_STARTED record at startup without a catalog request", async () => {
+    const dataDir = await createDataDir();
+    await writeFile(join(dataDir, "skill-catalog-invalidation-outbox.json"), JSON.stringify({
+      schemaVersion: 1,
+      records: [{ identity: packageIdentity("startup-not-started"), state: { kind: "PREPARED", invocationState: "NOT_STARTED" } }],
+    }), "utf8");
+    const acknowledge = vi.fn(() => Promise.reject(new Error("a NOT_STARTED mutation must not be acknowledged")));
+    const outbox = new SkillCatalogInvalidationOutbox({
+      dataDir,
+      checkedSettingsAdapter: checkedSettings(() => "b".repeat(64)),
+      acknowledge,
+    });
+    expect(await outbox.listMutations(profile)).toMatchObject([{ mutationId: "startup-not-started", state: "NOT_STARTED" }]);
+    const app = await createApp({
+      daemon: sessionDaemon(() => Promise.resolve({ statusCode: 200, headers: {}, body: "{}" })),
+      outbox,
+      generation: generationStore(() => 0),
+    });
+
+    try {
+      await vi.waitFor(async () => {
+        expect(await outbox.listMutations(profile)).toEqual([{
+          mutationId: "startup-not-started", state: "ABANDONED_BEFORE_MUTATION", configurationScope: "project", cwd,
+        }]);
+      });
+      expect(acknowledge).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
 
   it("drains unresolved records at startup and again after a daemon reconnect", async () => {
     const drain = vi.fn<() => Promise<undefined>>()

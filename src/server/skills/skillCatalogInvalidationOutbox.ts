@@ -224,6 +224,7 @@ export class SkillCatalogInvalidationOutbox implements SkillCatalogInvalidationO
     this.assertActive();
     const identity = validateIdentity(input.identity);
     this.mutationExecutions += 1;
+    const invocationState = { fencePublished: false };
     let transaction: MutationTransactionResult<T>;
     try {
       transaction = await this.exclusive(async () => {
@@ -261,7 +262,10 @@ export class SkillCatalogInvalidationOutbox implements SkillCatalogInvalidationO
         envelope = replaceRecord(envelope, invoking);
         // Final catalog validation shares this lock with the durable invocation
         // transition. Release it before starting the package-manager call.
-        await this.withCrossProcessLock(() => this.publish(envelope), this.publicationLockPath);
+        await this.withCrossProcessLock(async () => {
+          await this.publish(envelope);
+          invocationState.fencePublished = true;
+        }, this.publicationLockPath);
 
         let value: T;
         try {
@@ -334,6 +338,9 @@ export class SkillCatalogInvalidationOutbox implements SkillCatalogInvalidationO
     } catch (error) {
       if (error instanceof SkillCatalogInvalidationOutboxPersistenceError || this.hasPendingFromCache(identity.profileIdentity)) {
         this.scheduleWorker(identity.profileIdentity, 0);
+      }
+      if (invocationState.fencePublished && error instanceof SkillCatalogInvalidationOutboxPersistenceError) {
+        throw new SkillCatalogMutationUnknownError(identity.mutationId, error);
       }
       throw error;
     } finally {
@@ -422,7 +429,7 @@ export class SkillCatalogInvalidationOutbox implements SkillCatalogInvalidationO
     const envelope = await this.readEnvelope(false);
     return envelope.records.some((record) => record.state === "FLUSHED"
       || record.state === "UNKNOWN_COMMITTED"
-      || (isPrepared(record.state) && record.state.invocationState === "INVOKING"));
+      || isPrepared(record.state));
   }
 
   hasPending(profile: ActiveAgentProfileDescriptor): boolean {

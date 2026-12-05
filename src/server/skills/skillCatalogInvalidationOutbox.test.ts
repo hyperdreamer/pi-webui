@@ -355,7 +355,9 @@ describe("SkillCatalogInvalidationOutbox", () => {
       fileOperations: outboxFileOperations({ rename: renameOutboxFile }),
     });
 
-    await expect(outbox.executeMutation({ identity: identity(), mutate })).rejects.toMatchObject({ retryable: true });
+    await expect(outbox.executeMutation({ identity: identity(), mutate })).rejects.toMatchObject({
+      code: "SKILLS_CATALOG_OUTBOX_PERSIST_FAILED", statusCode: 503, retryable: true,
+    });
     expect(mutate).not.toHaveBeenCalled();
     expect(await readRecords(join(dataDir, "skill-catalog-invalidation-outbox.json"))).toMatchObject([
       { identity: identity(), state: { kind: "PREPARED", invocationState: "NOT_STARTED" } },
@@ -386,7 +388,9 @@ describe("SkillCatalogInvalidationOutbox", () => {
       fileOperations: operations,
     });
 
-    await expect(outbox.executeMutation({ identity: identity(), mutate })).rejects.toMatchObject({ retryable: true });
+    await expect(outbox.executeMutation({ identity: identity(), mutate })).rejects.toMatchObject({
+      code: "SKILLS_CATALOG_OUTBOX_PERSIST_FAILED", statusCode: 503, retryable: true,
+    });
     expect(mutate).not.toHaveBeenCalled();
     expect(await readRecords(join(dataDir, "skill-catalog-invalidation-outbox.json"))).toMatchObject([
       { identity: identity(), state: { kind: "PREPARED", invocationState: "INVOKING" } },
@@ -692,6 +696,40 @@ describe("SkillCatalogInvalidationOutbox", () => {
     expect(await readRecords(join(dataDir, "skill-catalog-invalidation-outbox.json"))).toHaveLength(1);
   });
 
+  it.each(["manager", "flush"] as const)("returns an unknown outcome when persistence fails after a %s rejection", async (failure) => {
+    const dataDir = await createDataDir();
+    const mutate = vi.fn(() => failure === "manager" ? Promise.reject(new Error("manager failed")) : Promise.resolve("installed"));
+    let renames = 0;
+    const outbox = new SkillCatalogInvalidationOutbox({
+      dataDir,
+      checkedSettingsAdapter: checkedSettings({
+        flushChecked: () => failure === "flush" ? Promise.reject(new Error("flush failed")) : Promise.resolve(),
+      }),
+      acknowledge: ({ mutationId }) => Promise.resolve(acknowledged(mutationId)),
+      fileOperations: {
+        rename: async (from, to) => {
+          renames += 1;
+          if (renames === 3) throw new Error("unknown outcome publication failed");
+          await rename(from, to);
+        },
+      },
+      scheduleRetry: (callback) => setTimeout(callback, 60_000),
+    });
+
+    try {
+      await expect(outbox.executeMutation({ identity: identity(), mutate })).rejects.toMatchObject({
+        code: "PI_PACKAGE_MUTATION_UNKNOWN", mutationId: "mutation-1", statusCode: 503, retryable: true,
+      });
+      expect(mutate).toHaveBeenCalledOnce();
+      expect(await outbox.listMutations(profile)).toMatchObject([{ mutationId: "mutation-1", state: "INVOKING" }]);
+      await outbox.drain(profile);
+      expect(await outbox.listMutations(profile)).toEqual([]);
+      expect(mutate).toHaveBeenCalledOnce();
+    } finally {
+      outbox.dispose();
+    }
+  });
+
   it("retains acknowledged work if removal cannot be published and never replays mutate", async () => {
     const dataDir = await createDataDir();
     const mutate = vi.fn(() => Promise.resolve("installed"));
@@ -711,7 +749,9 @@ describe("SkillCatalogInvalidationOutbox", () => {
       fileOperations: operations,
     });
 
-    await expect(outbox.executeMutation({ identity: identity(), mutate })).rejects.toMatchObject({ retryable: true });
+    await expect(outbox.executeMutation({ identity: identity(), mutate })).rejects.toMatchObject({
+      code: "PI_PACKAGE_MUTATION_UNKNOWN", mutationId: "mutation-1", statusCode: 503, retryable: true,
+    });
     expect(mutate).toHaveBeenCalledOnce();
     expect(await readRecords(join(dataDir, "skill-catalog-invalidation-outbox.json"))).toHaveLength(1);
     expect(acknowledge).toHaveBeenCalledOnce();

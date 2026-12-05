@@ -2,7 +2,7 @@ import type { FastifyInstance, FastifyReply } from "fastify";
 import type { PiPackageScope } from "../shared/apiTypes.js";
 import { ActiveAgentProfileAccessError } from "./activeAgentProfileProvider.js";
 import { PiPackageMutationUncoordinatedError, type PiPackageService } from "./piPackageService.js";
-import { SkillCatalogReadBlockedError, SkillCatalogMutationUnknownError } from "./skills/skillCatalogInvalidationOutbox.js";
+import { SkillCatalogReadBlockedError, SkillCatalogMutationUnknownError, SkillCatalogInvalidationOutboxPersistenceError } from "./skills/skillCatalogInvalidationOutbox.js";
 import { normalizeRequestCwd } from "./workingDirectory.js";
 
 class PiPackageRequestValidationError extends Error {}
@@ -97,7 +97,7 @@ function sendPiPackageError(reply: FastifyReply, error: unknown): FastifyReply {
   if (error instanceof SkillCatalogMutationUnknownError) {
     return reply.code(503).send({ error: error.message, code: error.code, mutationId: error.mutationId, retryable: error.retryable });
   }
-  if (error instanceof PiPackageMutationUncoordinatedError) {
+  if (error instanceof PiPackageMutationUncoordinatedError || error instanceof SkillCatalogInvalidationOutboxPersistenceError) {
     return reply.code(503).send({ error: error.message, code: error.code, retryable: error.retryable });
   }
   const status = error instanceof PiPackageRequestValidationError
