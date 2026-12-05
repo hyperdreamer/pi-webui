@@ -597,7 +597,11 @@ describe("SkillCatalogInvalidationOutbox", () => {
     const acknowledge = vi.fn(({ mutationId }: SkillCatalogInvalidationRequest) => Promise.resolve(acknowledged(mutationId)));
     const outbox = new SkillCatalogInvalidationOutbox({ dataDir, checkedSettingsAdapter: settings, acknowledge });
 
-    await expect(outbox.executeMutation({ identity: identity(), mutate })).resolves.toBe("installed");
+    await expect(outbox.executeMutation({ identity: identity(), mutate })).rejects.toMatchObject({
+      code: "PI_PACKAGE_MUTATION_UNKNOWN",
+      mutationId: "mutation-1",
+      retryable: true,
+    });
     expect(mutate).toHaveBeenCalledOnce();
     expect(acknowledge).not.toHaveBeenCalled();
     expect(outbox.hasPending(profile)).toBe(true);
@@ -631,21 +635,29 @@ describe("SkillCatalogInvalidationOutbox", () => {
       },
     });
 
-    await expect(outbox.executeMutation({ identity: identity(), mutate })).resolves.toBe("installed");
-    const expectedDelays = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000];
-    for (let index = 0; index < expectedDelays.length - 1; index += 1) {
-      const callback = callbacks[index];
-      if (callback === undefined) throw new Error("retry callback was not scheduled");
-      expect(delays[index]).toBe(expectedDelays[index]);
-      const timer = retryTimers[index];
-      if (timer !== undefined) clearTimeout(timer);
-      callback();
-      await vi.waitFor(() => { expect(acknowledge).toHaveBeenCalledTimes(index + 2); });
-      await vi.waitFor(() => { expect(delays).toHaveLength(index + 2); });
+    try {
+      await expect(outbox.executeMutation({ identity: identity(), mutate })).rejects.toMatchObject({
+        code: "PI_PACKAGE_MUTATION_UNKNOWN",
+        mutationId: "mutation-1",
+        retryable: true,
+      });
+      const expectedDelays = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000];
+      for (let index = 0; index < expectedDelays.length - 1; index += 1) {
+        const callback = callbacks[index];
+        if (callback === undefined) throw new Error("retry callback was not scheduled");
+        expect(delays[index]).toBe(expectedDelays[index]);
+        const timer = retryTimers[index];
+        if (timer !== undefined) clearTimeout(timer);
+        callback();
+        await vi.waitFor(() => { expect(acknowledge).toHaveBeenCalledTimes(index + 2); });
+        await vi.waitFor(() => { expect(delays).toHaveLength(index + 2); });
+      }
+      expect(delays).toEqual(expectedDelays);
+      expect(mutate).toHaveBeenCalledOnce();
+    } finally {
+      outbox.dispose();
+      for (const timer of retryTimers) clearTimeout(timer);
     }
-    expect(delays).toEqual(expectedDelays);
-    expect(mutate).toHaveBeenCalledOnce();
-    outbox.dispose();
   });
 
   it("preserves a manager rejection after a single execution when acknowledgement succeeds", async () => {
@@ -745,9 +757,21 @@ describe("SkillCatalogInvalidationOutbox", () => {
     };
     try {
       await Promise.all([
-        outbox.executeMutation({ identity: identity("matching-workspace"), mutate: () => Promise.resolve("done") }),
-        outbox.executeMutation({ identity: otherWorkspace, mutate: () => Promise.resolve("done") }),
-        outbox.executeMutation({ identity: globalMutation, mutate: () => Promise.resolve("done") }),
+        expect(outbox.executeMutation({ identity: identity("matching-workspace"), mutate: () => Promise.resolve("done") })).rejects.toMatchObject({
+          code: "PI_PACKAGE_MUTATION_UNKNOWN",
+          mutationId: "matching-workspace",
+          retryable: true,
+        }),
+        expect(outbox.executeMutation({ identity: otherWorkspace, mutate: () => Promise.resolve("done") })).rejects.toMatchObject({
+          code: "PI_PACKAGE_MUTATION_UNKNOWN",
+          mutationId: "other-workspace",
+          retryable: true,
+        }),
+        expect(outbox.executeMutation({ identity: globalMutation, mutate: () => Promise.resolve("done") })).rejects.toMatchObject({
+          code: "PI_PACKAGE_MUTATION_UNKNOWN",
+          mutationId: "global-mutation",
+          retryable: true,
+        }),
       ]);
 
       const beforeDrain = await outbox.listMutations(profile);
@@ -837,7 +861,11 @@ describe("SkillCatalogInvalidationOutbox", () => {
     });
 
     try {
-      await expect(outbox.executeMutation({ identity: identity("profile-a"), mutate: profileAMutation })).resolves.toBe("profile-a-result");
+      await expect(outbox.executeMutation({ identity: identity("profile-a"), mutate: profileAMutation })).rejects.toMatchObject({
+        code: "PI_PACKAGE_MUTATION_UNKNOWN",
+        mutationId: "profile-a",
+        retryable: true,
+      });
       expect(delays).toEqual([1_000]);
 
       const profileBIdentity = { ...identity("profile-b"), profileIdentity: otherProfile };
@@ -875,7 +903,11 @@ describe("SkillCatalogInvalidationOutbox", () => {
     });
 
     try {
-      await outbox.executeMutation({ identity: identity("persisted-pending"), mutate });
+      await expect(outbox.executeMutation({ identity: identity("persisted-pending"), mutate })).rejects.toMatchObject({
+        code: "PI_PACKAGE_MUTATION_UNKNOWN",
+        mutationId: "persisted-pending",
+        retryable: true,
+      });
     } finally {
       outbox.dispose();
     }

@@ -290,6 +290,7 @@ export class SkillCatalogInvalidationOutbox implements SkillCatalogInvalidationO
         }
 
         let flushSucceeded = true;
+        let mutationAcknowledged = false;
         try {
           await this.options.checkedSettingsAdapter.flushChecked();
         } catch {
@@ -301,7 +302,8 @@ export class SkillCatalogInvalidationOutbox implements SkillCatalogInvalidationO
             envelope = await this.observeAndPublish(envelope, { ...invoking, state: "FLUSHED" });
             const confirmed = findRecord(envelope, identity.mutationId);
             const delivery = await this.deliverRecord(envelope, confirmed);
-            retryPending = delivery !== "acknowledged";
+            mutationAcknowledged = delivery === "acknowledged";
+            retryPending = !mutationAcknowledged;
           } catch (error) {
             if (error instanceof SkillCatalogInvalidationOutboxPersistenceError) throw error;
             retryPending = true;
@@ -314,14 +316,20 @@ export class SkillCatalogInvalidationOutbox implements SkillCatalogInvalidationO
             envelope = await this.observeAndPublish(envelope, unknown);
             unknown = findRecord(envelope, identity.mutationId);
             const delivery = await this.deliverRecord(envelope, unknown);
-            retryPending = delivery !== "acknowledged";
+            mutationAcknowledged = delivery === "acknowledged";
+            retryPending = !mutationAcknowledged;
           } catch (error) {
             if (error instanceof SkillCatalogInvalidationOutboxPersistenceError) throw error;
             retryPending = true;
           }
         }
         retryPending ||= this.hasPendingFromCache(identity.profileIdentity);
-        return { outcome: { kind: "value", value }, retryPending };
+        return {
+          outcome: mutationAcknowledged
+            ? { kind: "value", value }
+            : { kind: "unknown", cause: new Error("The package mutation succeeded but catalog invalidation acknowledgement is pending") },
+          retryPending,
+        };
       });
     } catch (error) {
       if (error instanceof SkillCatalogInvalidationOutboxPersistenceError || this.hasPendingFromCache(identity.profileIdentity)) {

@@ -516,6 +516,8 @@ describe("gateway skill catalog invalidation composition", () => {
     const sessiondSettings = checkedSettings(() => settingsOwnerDigest);
     const generations = new FileCatalogGenerationStore({ dataDir, checkedSettingsAdapter: sessiondSettings });
     const acknowledgements: SkillCatalogInvalidationRequest[] = [];
+    const acknowledgementStarted = deferred<undefined>();
+    const releaseAcknowledgement = deferred<undefined>();
     const initialGateway = new SkillCatalogInvalidationOutbox({
       dataDir,
       checkedSettingsAdapter: gatewaySettings,
@@ -523,7 +525,11 @@ describe("gateway skill catalog invalidation composition", () => {
       scheduleRetry: (callback) => setTimeout(callback, 60_000),
     });
     const mutate = vi.fn(() => Promise.resolve("installed"));
-    await expect(initialGateway.executeMutation({ identity: packageIdentity("startup-recovery"), mutate })).resolves.toBe("installed");
+    await expect(initialGateway.executeMutation({ identity: packageIdentity("startup-recovery"), mutate })).rejects.toMatchObject({
+      code: "PI_PACKAGE_MUTATION_UNKNOWN",
+      mutationId: "startup-recovery",
+      retryable: true,
+    });
     initialGateway.dispose();
 
     let profileLookups = 0;
@@ -538,6 +544,8 @@ describe("gateway skill catalog invalidation composition", () => {
     const daemon = sessionDaemon(() => Promise.resolve({ statusCode: 200, headers: {}, body: "{}" }));
     daemon.acknowledgeSkillCatalogMutation = async (request) => {
       acknowledgements.push(structuredClone(request));
+      acknowledgementStarted.resolve(undefined);
+      await releaseAcknowledgement.promise;
       return await generations.acknowledge(request);
     };
 
@@ -554,12 +562,20 @@ describe("gateway skill catalog invalidation composition", () => {
     });
 
     try {
-      await vi.waitFor(() => { expect(acknowledgements).toHaveLength(1); }, { timeout: 2_500, interval: 25 });
+      await acknowledgementStarted.promise;
+      expect(acknowledgements).toHaveLength(1);
+      expect(await generations.current(profile)).toBe(0);
+      expect(await readStoredRecords(dataDir)).toHaveLength(1);
+
+      releaseAcknowledgement.resolve(undefined);
+      await vi.waitFor(async () => {
+        expect(await generations.current(profile)).toBe(1);
+        expect(await readStoredRecords(dataDir)).toEqual([]);
+      }, { timeout: 2_500, interval: 25 });
       expect(profileLookups).toBeGreaterThanOrEqual(2);
       expect(mutate).toHaveBeenCalledOnce();
-      expect(await generations.current(profile)).toBe(1);
-      await expect(readStoredRecords(dataDir)).resolves.toEqual([]);
     } finally {
+      releaseAcknowledgement.resolve(undefined);
       await app.close();
       vi.unstubAllEnvs();
     }
@@ -853,7 +869,11 @@ describe("gateway skill catalog invalidation composition", () => {
     const mutate = vi.fn(() => Promise.resolve("installed"));
 
     try {
-      await expect(firstGateway.executeMutation({ identity: packageIdentity("digest-mismatch"), mutate })).resolves.toBe("installed");
+      await expect(firstGateway.executeMutation({ identity: packageIdentity("digest-mismatch"), mutate })).rejects.toMatchObject({
+        code: "PI_PACKAGE_MUTATION_UNKNOWN",
+        mutationId: "digest-mismatch",
+        retryable: true,
+      });
       expect(await generations.current(profile)).toBe(0);
       expect(mutate).toHaveBeenCalledOnce();
       const durableBeforeRestart = await readStoredRecords(dataDir);

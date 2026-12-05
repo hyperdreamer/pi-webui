@@ -109,6 +109,32 @@ describe("plugins-config-dialog machine and workspace targeting", () => {
     expect(onPackageMutationAcknowledged).toHaveBeenCalledOnce();
   });
 
+  it.each(["install", "update", "remove"] as const)("notifies the host after an acknowledged package %s", async (action) => {
+    const response = { packages: [plugin], totals: plugin.counts, diagnostics: [] };
+    let resolveResponse!: (value: typeof response) => void;
+    const pendingResponse = new Promise<typeof response>((resolve) => { resolveResponse = resolve; });
+    const mutate = vi.fn(() => pendingResponse);
+    const onPackageMutationAcknowledged = vi.fn().mockResolvedValue(undefined);
+    const dialog = new PluginsConfigDialog();
+    dialog.cwd = cwd;
+    dialog.pluginsApi = {
+      list: vi.fn().mockResolvedValue(response),
+      mutate,
+    };
+    dialog.onPackageMutationAcknowledged = onPackageMutationAcknowledged;
+    if (action === "install") Reflect.set(dialog, "installSource", "npm:@acme/new-tools");
+
+    const operation = action === "install"
+      ? callDialogPromise(dialog, "installPlugin")
+      : callDialogPromise(dialog, "runAction", action, plugin);
+    expect(mutate).toHaveBeenCalledOnce();
+    expect(onPackageMutationAcknowledged).not.toHaveBeenCalled();
+    resolveResponse(response);
+    await operation;
+
+    expect(onPackageMutationAcknowledged).toHaveBeenCalledOnce();
+  });
+
   it("retains an unknown plugin toggle identity until a successful list recovery refreshes the host", async () => {
     const response = { packages: [plugin], totals: plugin.counts, diagnostics: [] };
     const unknown = new HttpRequestError("The package operation may have completed.", 503, {
@@ -151,7 +177,7 @@ describe("plugins-config-dialog machine and workspace targeting", () => {
     expect(Reflect.get(dialog, "unknownMutation")).toBeUndefined();
   });
 
-  it("does not notify the host after a rejected or non-toggle package mutation", async () => {
+  it("does not notify the host after a rejected package mutation", async () => {
     const onPackageMutationAcknowledged = vi.fn();
     const dialog = new PluginsConfigDialog();
     dialog.cwd = cwd;
@@ -159,13 +185,14 @@ describe("plugins-config-dialog machine and workspace targeting", () => {
       list: vi.fn(),
       mutate: vi.fn().mockRejectedValue(new Error("gateway did not acknowledge")),
     };
-    Reflect.set(dialog, "onPackageMutationAcknowledged", onPackageMutationAcknowledged);
+    dialog.onPackageMutationAcknowledged = onPackageMutationAcknowledged;
 
-    await callDialogPromise(dialog, "runAction", "disable", plugin);
-    expect(onPackageMutationAcknowledged).not.toHaveBeenCalled();
-
-    dialog.pluginsApi.mutate = vi.fn().mockResolvedValue({ packages: [plugin], totals: plugin.counts, diagnostics: [] });
-    await callDialogPromise(dialog, "runAction", "update", plugin);
+    for (const action of ["update", "remove"] as const) {
+      await callDialogPromise(dialog, "runAction", action, plugin);
+      expect(onPackageMutationAcknowledged).not.toHaveBeenCalled();
+    }
+    Reflect.set(dialog, "installSource", "npm:@acme/new-tools");
+    await callDialogPromise(dialog, "installPlugin");
     expect(onPackageMutationAcknowledged).not.toHaveBeenCalled();
   });
 

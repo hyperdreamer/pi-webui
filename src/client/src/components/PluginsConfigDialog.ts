@@ -359,7 +359,7 @@ export class PluginsConfigDialog extends LitElement {
       } else {
         this.actionMessage = actionMessage(action);
       }
-      if (action === "enable" || action === "disable") await this.onPackageMutationAcknowledged?.();
+      await this.onPackageMutationAcknowledged?.();
     } catch (error) {
       if (this.isCurrentTarget(target)) {
         const unknown = unknownPluginMutation(error, target);
@@ -389,6 +389,7 @@ export class PluginsConfigDialog extends LitElement {
       this.addMode = false;
       this.installSource = "";
       this.actionMessage = "Package installed.";
+      await this.onPackageMutationAcknowledged?.();
     } catch (error) {
       if (this.isCurrentTarget(target)) {
         const unknown = unknownPluginMutation(error, target);
