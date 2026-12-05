@@ -174,6 +174,7 @@ export interface SkillCatalogInvalidationOutboxContract {
   executeMutation<T>(input: SkillCatalogMutationExecution<T>): Promise<T>;
   drain(profile: ActiveAgentProfileDescriptor, filter?: SkillCatalogInvalidationDrainFilter): Promise<void>;
   listMutations(profile: ActiveAgentProfileDescriptor): Promise<SkillCatalogInvalidationRecordInspection[]>;
+  withCatalogReadPublication(verify: () => Promise<void>): Promise<void>;
   hasUnresolvedMutations(): Promise<boolean>;
   dispose(): void;
 }
@@ -181,6 +182,7 @@ export interface SkillCatalogInvalidationOutboxContract {
 export class SkillCatalogInvalidationOutbox implements SkillCatalogInvalidationOutboxContract, Disposable {
   private readonly filePath: string;
   private readonly lockPath: string;
+  private readonly publicationLockPath: string;
   private readonly operations: SkillCatalogInvalidationFileOperations;
   private readonly openLockDatabase: (path: string) => SkillCatalogInvalidationLockDatabase;
   private readonly now: () => Date;
@@ -201,6 +203,7 @@ export class SkillCatalogInvalidationOutbox implements SkillCatalogInvalidationO
     const dataDir = resolve(options.dataDir ?? piWebUiDataDir());
     this.filePath = resolve(options.filePath ?? join(dataDir, OUTBOX_FILENAME));
     this.lockPath = `${this.filePath}.lock.sqlite`;
+    this.publicationLockPath = `${this.filePath}.publication.lock.sqlite`;
     this.operations = { ...fileSystem, ...options.fileOperations };
     this.openLockDatabase = options.openLockDatabase ?? ((path) => new DatabaseSync(path));
     this.now = options.now ?? (() => new Date());
@@ -256,7 +259,9 @@ export class SkillCatalogInvalidationOutbox implements SkillCatalogInvalidationO
           invocationStartedAt,
         };
         envelope = replaceRecord(envelope, invoking);
-        await this.publish(envelope);
+        // Final catalog validation shares this lock with the durable invocation
+        // transition. Release it before starting the package-manager call.
+        await this.withCrossProcessLock(() => this.publish(envelope), this.publicationLockPath);
 
         let value: T;
         try {
@@ -396,6 +401,12 @@ export class SkillCatalogInvalidationOutbox implements SkillCatalogInvalidationO
         cwd: record.identity.cwd,
         ...(record.invocationStartedAt === undefined ? {} : { invocationStartedAt: record.invocationStartedAt }),
       }));
+  }
+
+  async withCatalogReadPublication(verify: () => Promise<void>): Promise<void> {
+    this.assertActive();
+    await this.operations.mkdir(dirname(this.filePath), { recursive: true });
+    await this.withCrossProcessLock(verify, this.publicationLockPath);
   }
 
   async hasUnresolvedMutations(): Promise<boolean> {
@@ -555,10 +566,10 @@ export class SkillCatalogInvalidationOutbox implements SkillCatalogInvalidationO
     }
   }
 
-  private async withCrossProcessLock<T>(operation: () => Promise<T>): Promise<T> {
+  private async withCrossProcessLock<T>(operation: () => Promise<T>, lockPath = this.lockPath): Promise<T> {
     const deadline = performance.now() + LOCK_TIMEOUT_MS;
     for (;;) {
-      const database = this.openLockDatabase(this.lockPath);
+      const database = this.openLockDatabase(lockPath);
       let acquired = false;
       try {
         database.exec("PRAGMA busy_timeout = 0");

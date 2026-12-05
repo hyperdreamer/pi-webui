@@ -169,6 +169,86 @@ async function createDataDir(): Promise<string> {
 }
 
 describe("SkillCatalogInvalidationOutbox", () => {
+  it("serializes final catalog validation with another instance's invocation fence and releases it before the package call", async () => {
+    const dataDir = await createDataDir();
+    const readStarted = deferred();
+    const releaseRead = deferred();
+    const invocationLockAttempted = deferred();
+    const mutationStarted = deferred();
+    const releaseMutation = deferred();
+    const reader = new SkillCatalogInvalidationOutbox({
+      dataDir,
+      checkedSettingsAdapter: checkedSettings(),
+      acknowledge: ({ mutationId }) => Promise.resolve(acknowledged(mutationId)),
+    });
+    const writer = new SkillCatalogInvalidationOutbox({
+      dataDir,
+      checkedSettingsAdapter: checkedSettings(),
+      acknowledge: ({ mutationId }) => Promise.resolve(acknowledged(mutationId)),
+      openLockDatabase: (path) => {
+        const database = new DatabaseSync(path);
+        return {
+          exec: (sql) => {
+            if (path.endsWith(".publication.lock.sqlite") && sql === "BEGIN IMMEDIATE") invocationLockAttempted.resolve();
+            database.exec(sql);
+          },
+          close: () => { database.close(); },
+        };
+      },
+    });
+    const mutate = vi.fn(async () => {
+      mutationStarted.resolve();
+      await releaseMutation.promise;
+      return "installed";
+    });
+    const read = reader.withCatalogReadPublication(async () => {
+      readStarted.resolve();
+      await releaseRead.promise;
+      expect(await reader.listMutations(profile)).toMatchObject([{ state: "NOT_STARTED" }]);
+    });
+    let mutationResult: Promise<string> | undefined;
+
+    try {
+      await readStarted.promise;
+      mutationResult = writer.executeMutation({ identity: identity(), mutate });
+      await Promise.race([invocationLockAttempted.promise, mutationStarted.promise]);
+      expect(await reader.listMutations(profile)).toMatchObject([{ state: "NOT_STARTED" }]);
+      expect(mutate).not.toHaveBeenCalled();
+      releaseRead.resolve();
+      await read;
+      await mutationStarted.promise;
+
+      // Catalog validation remains available while the package manager waits.
+      await reader.withCatalogReadPublication(async () => {
+        expect(await reader.listMutations(profile)).toMatchObject([{ state: "INVOKING" }]);
+      });
+      expect(mutate).toHaveBeenCalledOnce();
+    } finally {
+      releaseRead.resolve();
+      releaseMutation.resolve();
+      await Promise.allSettled([read, mutationResult]);
+      reader.dispose();
+      writer.dispose();
+    }
+  });
+
+  it("releases the catalog publication lock when validation rejects", async () => {
+    const dataDir = await createDataDir();
+    const outbox = new SkillCatalogInvalidationOutbox({
+      dataDir,
+      checkedSettingsAdapter: checkedSettings(),
+      acknowledge: ({ mutationId }) => Promise.resolve(acknowledged(mutationId)),
+    });
+    const rejection = new Error("catalog changed");
+
+    try {
+      await expect(outbox.withCatalogReadPublication(() => Promise.reject(rejection))).rejects.toBe(rejection);
+      await expect(outbox.executeMutation({ identity: identity(), mutate: () => Promise.resolve("installed") })).resolves.toBe("installed");
+    } finally {
+      outbox.dispose();
+    }
+  });
+
   it("waits for temporary-file and directory sync before starting the mutation", async () => {
     const dataDir = await createDataDir();
     const secondTemporarySync = deferred();

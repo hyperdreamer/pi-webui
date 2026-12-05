@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdtemp, open, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -254,6 +254,7 @@ function outboxStore(
   return {
     executeMutation: () => Promise.reject(new Error("not used")),
     listMutations: () => Promise.resolve(records()),
+    withCatalogReadPublication: (verify) => verify(),
     hasUnresolvedMutations: () => Promise.resolve(records().some((record) => record.state === "INVOKING" || record.state === "FLUSHED" || record.state === "UNKNOWN_COMMITTED")),
     drain: (activeProfile, filter) => drain(activeProfile, filter),
     dispose: () => undefined,
@@ -362,6 +363,118 @@ describe("gateway skill catalog invalidation composition", () => {
         expect(response.json()).toMatchObject({ code: "SKILLS_CATALOG_MUTATION_PENDING", retryable: true });
         expect(listMutationsCalls).toBe(2);
       } finally {
+        await app.close();
+      }
+    },
+  );
+
+  it.each(["skills", "pi-packages", "package-plugins"] as const)(
+    "fences %s when INVOKING is durably published after the final outbox snapshot without a generation advance",
+    async (route) => {
+      const dataDir = await createDataDir();
+      const prepared = deferred<undefined>();
+      const releasePreparation = deferred<undefined>();
+      const mutationStarted = deferred<undefined>();
+      const releaseMutation = deferred<undefined>();
+      let directorySyncs = 0;
+      let catalogLoaded = false;
+      let finalOutboxSnapshotTaken = false;
+      let invocationResumed = false;
+      const acknowledge = vi.fn(({ mutationId }: SkillCatalogInvalidationRequest) => Promise.resolve({
+        acknowledged: true as const,
+        mutationId,
+        catalogGeneration: 1,
+      }));
+      const outbox = new SkillCatalogInvalidationOutbox({
+        dataDir,
+        checkedSettingsAdapter: checkedSettings(() => "b".repeat(64)),
+        acknowledge,
+        fileOperations: {
+          open: async (path, flags, mode) => {
+            const handle = await open(path, flags, mode);
+            return {
+              writeFile: (data, encoding) => handle.writeFile(data, encoding),
+              close: () => handle.close(),
+              sync: async () => {
+                await handle.sync();
+                if (path !== dataDir) return;
+                directorySyncs += 1;
+                if (directorySyncs !== 1) return;
+                prepared.resolve(undefined);
+                await releasePreparation.promise;
+              },
+            };
+          },
+        },
+      });
+      const listMutations = outbox.listMutations.bind(outbox);
+      vi.spyOn(outbox, "listMutations").mockImplementation(async (activeProfile) => {
+        const records = await listMutations(activeProfile);
+        if (catalogLoaded) finalOutboxSnapshotTaken = true;
+        return records;
+      });
+      const mutate = vi.fn(async () => {
+        mutationStarted.resolve(undefined);
+        await releaseMutation.promise;
+        return "installed";
+      });
+      const mutationResult = outbox.executeMutation({ identity: packageIdentity("late-invocation"), mutate });
+      await prepared.promise;
+      const generations: CatalogGenerationStore = {
+        ...generationStore(() => 0),
+        current: async () => {
+          if (finalOutboxSnapshotTaken && !invocationResumed) {
+            invocationResumed = true;
+            // The preceding outbox inspection captured NOT_STARTED. Let the
+            // durable invocation finish while the final generation read waits.
+            releasePreparation.resolve(undefined);
+            await mutationStarted.promise;
+          }
+          return 0;
+        },
+      };
+      const app = await createApp({
+        daemon: sessionDaemon(() => {
+          catalogLoaded = true;
+          return Promise.resolve({
+            statusCode: 200,
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ skills: [{ name: "stale" }] }),
+          });
+        }),
+        outbox,
+        generation: generations,
+        packages: packagesService(() => {
+          catalogLoaded = true;
+          return Promise.resolve({ packages: [{ source: "npm:stale", scope: "project", filtered: false }] });
+        }),
+        plugins: pluginsService(() => {
+          catalogLoaded = true;
+          return Promise.resolve({
+            packages: [],
+            totals: { extensions: 0, skills: 0, prompts: 0, themes: 0 },
+            diagnostics: [],
+          });
+        }),
+      });
+
+      try {
+        const response = await app.inject({ method: "GET", url: `/api/${route}?cwd=${encodeURIComponent(cwd)}` });
+
+        expect(await outbox.listMutations(profile)).toMatchObject([{ mutationId: "late-invocation", state: "INVOKING" }]);
+        expect(await generations.current(profile)).toBe(0);
+        expect(acknowledge).not.toHaveBeenCalled();
+        expect(mutate).toHaveBeenCalledOnce();
+        expect(response.statusCode).toBe(503);
+        expect(response.json()).toMatchObject({
+          code: "SKILLS_CATALOG_MUTATION_PENDING",
+          mutationId: "late-invocation",
+          retryable: true,
+        });
+      } finally {
+        releasePreparation.resolve(undefined);
+        releaseMutation.resolve(undefined);
+        await mutationResult;
         await app.close();
       }
     },

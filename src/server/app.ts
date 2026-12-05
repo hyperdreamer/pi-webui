@@ -354,15 +354,18 @@ function createCatalogReadGate(
       if (!sameAgentProfile(currentProfile, value.profile)) {
         throw new SkillCatalogReadBlockedError(undefined, false, "The active agent profile changed while the catalog was loading.");
       }
+      await assertNoApplicableInvalidations(value.profile, value.cwd, outbox);
       const generation = await generations.current(value.profile);
       if (generation !== value.generation) {
         throw new SkillCatalogReadBlockedError(undefined, false, "The skill catalog changed while the catalog was loading.");
       }
-      await assertNoApplicableInvalidations(value.profile, value.cwd, outbox);
-      const finalGeneration = await generations.current(value.profile);
-      if (finalGeneration !== value.generation) {
-        throw new SkillCatalogReadBlockedError(undefined, false, "The skill catalog changed while the catalog was loading.");
-      }
+      await outbox.withCatalogReadPublication(async () => {
+        await assertNoApplicableInvalidations(value.profile, value.cwd, outbox);
+        const finalGeneration = await generations.current(value.profile);
+        if (finalGeneration !== value.generation) {
+          throw new SkillCatalogReadBlockedError(undefined, false, "The skill catalog changed while the catalog was loading.");
+        }
+      });
     },
   };
 }
