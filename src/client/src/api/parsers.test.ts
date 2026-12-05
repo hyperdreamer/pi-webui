@@ -3,7 +3,7 @@ import { PI_WEBUI_CAPABILITIES } from "../../../shared/capabilities";
 import { SESSION_EXTENSION_ENTRY_LIMIT, SESSION_NOTIFICATION_LIMIT, SESSION_NOTIFICATION_MESSAGE_BYTES, SESSION_UNREAD_CATALOG_ID_MAX_LENGTH } from "../../../shared/apiTypes";
 import { UTILITY_MODEL_SESSION_ONLY } from "../../../shared/apiTypes";
 import { SPEECH_INPUT_MAX_TRANSCRIPT_BYTES } from "../../../shared/speechInputAudio";
-import { parseAuthProvidersResponse, parseCommandResult, parseFileContentResponse, parseFileSuggestion, parseGitStatusResponse, parseHostSpeechStatus, parseHostSpeechStopResponse, parseHostSpeechTerminalResult, parseLearnedSkillsSnapshotResponse, parseMachine, parseMachineRuntime, parseMemorySnapshotResponse, parseMessagePage, parseModelTierSettingsResponse, parseSpeechInputSettingsResponse, parseSpeechInputTranscribeResponse, parseUtilityModelSettingsResponse, parseOAuthFlowState, parsePiPackageMutationResponse, parsePiPackagesResponse, parsePiWebUiConfigResponse, parsePiWebUiPluginsResponse, parsePiWebUiRuntimeResponse, parsePiWebUiStatusResponse, parseSessionBulkArchiveResponse, parseSessionBulkDeleteArchivedResponse, parseSessionCleanupExecuteResponse, parseSessionCleanupPreviewResponse, parseSessionDefaultsResponse, parseSessionDefaultsV2Response, parseSessionInfo, parseSessionMessageForkResult, parseSessionModelPolicyResponse, parseSessionReorderResponse, parseSessionNotificationInboxEvent, parseSessionNotificationInboxSnapshot, parseSessionStatus, parseSessionStreamSnapshot, parseSessionExtensionEntries, parseSessionSystemPrompt, parseSessionTreeNavigateResult, parseSessionTreeSnapshot, parseSessionUnreadCatalogSnapshot, parseSessionUnreadEvent, parseSlashCommand, parseSystemInfoResponse, parseSystemMetricsResponse, parseTerminalCommandRun, parseTerminalInfo, parseWorkspace, parseWorkspaceActivityResponse } from "./parsers";
+import { parseAuthProvidersResponse, parseCommandResult, parseFileContentResponse, parseFileSuggestion, parseGitStatusResponse, parseHostSpeechStatus, parseHostSpeechStopResponse, parseHostSpeechTerminalResult, parseLearnedSkillsSnapshotResponse, parseMachine, parseMachineRuntime, parseMemorySnapshotResponse, parseMessagePage, parseModelTierSettingsResponse, parseSpeechInputSettingsResponse, parseSpeechInputTranscribeResponse, parseUtilityModelSettingsResponse, parseOAuthFlowState, parsePiPackageMutationResponse, parsePiPackagesResponse, parsePiWebUiConfigResponse, parsePiWebUiPluginsResponse, parsePiWebUiRuntimeResponse, parsePiWebUiStatusResponse, parseSessionBulkArchiveResponse, parseSessionBulkDeleteArchivedResponse, parseSessionCleanupExecuteResponse, parseSessionCleanupPreviewResponse, parseSessionDefaultsResponse, parseSessionDefaultsV2Response, parseSessionInfo, parseSessionMessageForkResult, parseSessionModelPolicyResponse, parseSessionReorderResponse, parseSessionNotificationInboxEvent, parseSessionNotificationInboxSnapshot, parseSessionStatus, parseSessionStreamSnapshot, parseSessionExtensionEntries, parseSessionSkillResourcesResponse, parseSkillResource, parseSessionSystemPrompt, parseSessionTreeNavigateResult, parseSessionTreeSnapshot, parseSessionUnreadCatalogSnapshot, parseSessionUnreadEvent, parseSlashCommand, parseSystemInfoResponse, parseSystemMetricsResponse, parseTerminalCommandRun, parseTerminalInfo, parseWorkspace, parseWorkspaceActivityResponse } from "./parsers";
 
 describe("session extension entries parser", () => {
   const entry = (id: string) => ({ customType: "task-plan", data: { revision: 1 }, entryId: id, timestamp: "2026-01-01T00:00:00.000Z" });
@@ -57,6 +57,109 @@ describe("session extension entries parser", () => {
   it("rejects a non-custom payload and a blank custom type", () => {
     expect(() => parseSessionExtensionEntries({ entries: [{ customType: "", entryId: "e1", timestamp: "now" }], seq: 1 , readRevision: 1 })).toThrow(/customType/);
     expect(() => parseSessionExtensionEntries({ entries: [{ entryId: "e1", timestamp: "now" }], seq: 1 , readRevision: 1 })).toThrow(/customType/);
+  });
+});
+
+describe("skill-resource parsers", () => {
+  it("strictly parses skill metadata and session runtime readiness", () => {
+    expect(parseSkillResource({
+      name: "project-manager",
+      filePath: "/repo/.pi/skills/project-manager/SKILL.md",
+      sourceInfo: { source: "extension:project-manager", scope: "temporary", future: true },
+      future: true,
+    })).toEqual({
+      name: "project-manager",
+      filePath: "/repo/.pi/skills/project-manager/SKILL.md",
+      sourceInfo: { source: "extension:project-manager", scope: "temporary" },
+    });
+
+    for (const malformed of [
+      { name: "", filePath: "/skill/SKILL.md", sourceInfo: {} },
+      { name: "skill", filePath: "", sourceInfo: {} },
+      { name: "skill", filePath: "/skill/SKILL.md", sourceInfo: null },
+      { name: "skill", filePath: "/skill/SKILL.md", sourceInfo: { source: 4 } },
+      { name: "skill", filePath: "/skill/SKILL.md", sourceInfo: { scope: false } },
+      { name: "skill", filePath: "/skill/SKILL.md", sourceInfo: { source: "" } },
+      { name: "skill", filePath: "/skill/SKILL.md", sourceInfo: { scope: "" } },
+      { name: "skill", filePath: "/skill/SKILL.md", sourceInfo: { source: "", scope: "" } },
+    ]) {
+      expect(() => parseSkillResource(malformed)).toThrow();
+    }
+  });
+
+  it("rejects empty optional provenance strings through resource response and slash-command parsing", () => {
+    const resource = {
+      name: "project-manager",
+      filePath: "/repo/.pi/skills/project-manager/SKILL.md",
+      sourceInfo: {},
+    };
+    const response = {
+      sessionId: "s1",
+      runtimeGeneration: 1,
+      runtimeStatus: "ready",
+      ready: true,
+      skills: [],
+    };
+
+    for (const sourceInfo of [{ source: "" }, { scope: "" }, { source: "", scope: "" }]) {
+      const malformedResource = { ...resource, sourceInfo };
+      expect(() => parseSessionSkillResourcesResponse({ ...response, skills: [malformedResource] })).toThrow();
+      expect(() => parseSlashCommand({ name: "project-manager:plan", source: "skill", skillResource: malformedResource })).toThrow();
+    }
+  });
+
+  it("accepts only the runtime status, generation, and readiness combinations", () => {
+    const absent = {
+      sessionId: "s1",
+      runtimeGeneration: 0,
+      runtimeStatus: "absent",
+      ready: false,
+      skills: [],
+    };
+    expect(parseSessionSkillResourcesResponse({ ...absent, future: true })).toEqual(absent);
+    expect(parseSessionSkillResourcesResponse({ ...absent, runtimeStatus: "discovering", runtimeGeneration: 1 })).toMatchObject({
+      runtimeStatus: "discovering",
+      runtimeGeneration: 1,
+      ready: false,
+    });
+    expect(parseSessionSkillResourcesResponse({ ...absent, runtimeStatus: "ready", runtimeGeneration: 1, ready: true })).toMatchObject({
+      runtimeStatus: "ready",
+      runtimeGeneration: 1,
+      ready: true,
+    });
+
+    for (const malformed of [
+      { ...absent, ready: true },
+      { ...absent, runtimeStatus: "discovering" },
+      { ...absent, runtimeStatus: "ready", runtimeGeneration: 1 },
+      { ...absent, runtimeStatus: "absent", runtimeGeneration: 1 },
+      { ...absent, runtimeGeneration: -1 },
+      { ...absent, runtimeGeneration: Number.MAX_SAFE_INTEGER + 1 },
+      { ...absent, ready: undefined },
+      { ...absent, ready: 0 },
+    ]) {
+      expect(() => parseSessionSkillResourcesResponse(malformed)).toThrow();
+    }
+  });
+
+  it("preserves parsed skill-resource metadata on slash commands", () => {
+    expect(parseSlashCommand({
+      name: "project-manager:plan",
+      source: "skill",
+      skillResource: {
+        name: "project-manager",
+        filePath: "/repo/.pi/skills/project-manager/SKILL.md",
+        sourceInfo: { scope: "project" },
+      },
+    })).toEqual({
+      name: "project-manager:plan",
+      source: "skill",
+      skillResource: {
+        name: "project-manager",
+        filePath: "/repo/.pi/skills/project-manager/SKILL.md",
+        sourceInfo: { scope: "project" },
+      },
+    });
   });
 });
 

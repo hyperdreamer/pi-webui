@@ -13,6 +13,7 @@ import type {
   PluginSessionLink,
   PluginSessionLinkSnapshot,
   PluginSessionLinks,
+  PluginSessionProbeOptions,
   PluginSessionProbeResult,
   SessionLinkOrdinal,
 } from "../plugins/types";
@@ -92,9 +93,9 @@ const IDLE_SNAPSHOT: PluginSessionLinkSnapshot = freezeSnapshot({
 
 export interface SessionLinksControllerDependencies {
   links(machineId: string, sessionId: string, cwd: string, signal: AbortSignal): Promise<SessionLinksResponse>;
-  artifactProbe(link: PluginSessionLink, maxBytes: number, signal?: AbortSignal): Promise<PluginSessionProbeResult>;
+  artifactProbe(link: PluginSessionLink, maxBytes: number, options?: Pick<PluginSessionProbeOptions, "bypassCache" | "signal">): Promise<PluginSessionProbeResult>;
   artifactRead(link: PluginSessionLink, bypassCache: boolean, signal?: AbortSignal): Promise<PluginSessionArtifactResult>;
-  urlProbe(link: PluginSessionLink, maxBytes: number, signal?: AbortSignal): Promise<PluginSessionProbeResult>;
+  urlProbe(link: PluginSessionLink, maxBytes: number, options?: Pick<PluginSessionProbeOptions, "bypassCache" | "signal">): Promise<PluginSessionProbeResult>;
   urlRead(link: PluginSessionLink, bypassCache: boolean, signal?: AbortSignal): Promise<PluginSessionArtifactResult>;
 }
 
@@ -289,7 +290,7 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
     await this.startRead(true);
   }
 
-  async probe(link: PluginSessionLink, options?: { maxBytes?: number; signal?: AbortSignal }): Promise<PluginSessionProbeResult> {
+  async probe(link: PluginSessionLink, options?: PluginSessionProbeOptions): Promise<PluginSessionProbeResult> {
     const maxBytes = options?.maxBytes ?? DEFAULT_PROBE_BYTES;
     if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_ARTIFACT_BYTES) {
       return probeError(link, "malformed", "The probe byte limit is invalid.");
@@ -298,9 +299,13 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
     const operation = this.createFeatureOperation(options?.signal);
     const generation = this.featureGeneration;
     try {
+      const adapterOptions = {
+        ...(options?.bypassCache === true ? { bypassCache: true } : {}),
+        signal: operation.controller.signal,
+      };
       const result = link.kind === "url"
-        ? await this.dependencies.urlProbe(link, maxBytes, operation.controller.signal)
-        : await this.dependencies.artifactProbe(link, maxBytes, operation.controller.signal);
+        ? await this.dependencies.urlProbe(link, maxBytes, adapterOptions)
+        : await this.dependencies.artifactProbe(link, maxBytes, adapterOptions);
       options?.signal?.throwIfAborted();
       return !operation.controller.signal.aborted && generation === this.featureGeneration && this.isCurrentLink(link)
         ? result : probeError(link, "stale", "This session link is stale.");
@@ -313,7 +318,7 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
     }
   }
 
-  async read(link: PluginSessionLink, options?: { bypassCache?: boolean; signal?: AbortSignal }): Promise<PluginSessionArtifactResult> {
+  async read(link: PluginSessionLink, options?: PluginSessionProbeOptions): Promise<PluginSessionArtifactResult> {
     if (!this.isCurrentLink(link)) return artifactError(link, "stale", "This session link is stale.");
     const operation = this.createFeatureOperation(options?.signal);
     const generation = this.featureGeneration;
@@ -573,11 +578,16 @@ export class SessionLinksController implements PluginSessionLinks, SelectedSessi
   }
 }
 
-export async function probeSessionLinkUrl(link: PluginSessionLink, maxBytes: number, signal?: AbortSignal): Promise<PluginSessionProbeResult> {
+export async function probeSessionLinkUrl(
+  link: PluginSessionLink,
+  maxBytes: number,
+  options?: Pick<PluginSessionProbeOptions, "bypassCache" | "signal">,
+): Promise<PluginSessionProbeResult> {
+  const signal = options?.signal;
   if (!isHttpUrl(link.target)) return probeError(link, "unsupported", "Only HTTP(S) artifact URLs are supported.");
   let external: ExternalResponse;
   try {
-    external = await fetchExternal(link.target, signal, "default");
+    external = await fetchExternal(link.target, signal, options?.bypassCache === true ? "no-store" : "default");
   } catch {
     signal?.throwIfAborted();
     return probeError(link, "network", "The URL could not be fetched.");

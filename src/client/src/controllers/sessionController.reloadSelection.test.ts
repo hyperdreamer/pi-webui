@@ -4,9 +4,105 @@ import { initialAppState } from "../appState";
 import { ChatTranscriptStore } from "../chatTranscriptStore";
 import { SessionController } from "./sessionController";
 import { InMemorySessionSelectionMemory } from "./sessionSelection";
-import { defaultApi, emptyPage, FakeSocket, oldSession, sessionKey, sessionLookupId, status, workspace, type AppState, type MessagePage } from "./sessionController.testSupport";
+import { defaultApi, deferred, emptyPage, FakeSocket, oldSession, replacementSession, sessionKey, sessionLookupId, status, workspace, type AppState, type MessagePage } from "./sessionController.testSupport";
 
 describe("SessionController reload and selection", () => {
+  it("signals readiness after a successful exact /reload command", async () => {
+    const ready: { machineId: string; session: typeof oldSession; selectionSeq?: number }[] = [];
+    let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, selectedSession: oldSession, sessions: [oldSession] };
+    const controller = new SessionController(
+      () => state,
+      (patch) => { state = { ...state, ...patch }; },
+      () => undefined,
+      new InMemorySessionSelectionMemory(),
+      {
+        api: { ...defaultApi, runCommand: () => Promise.resolve({ type: "done" }) },
+        socket: new FakeSocket(),
+        onSelectedSessionReady: (selection) => { ready.push(selection); },
+      },
+    );
+
+    await expect(controller.runCommand("/reload")).resolves.toBe(true);
+
+    expect(ready).toHaveLength(1);
+    expect(ready[0]?.machineId).toBe("local");
+    expect(ready[0]?.session).toBe(oldSession);
+    expect(typeof ready[0]?.selectionSeq).toBe("number");
+  });
+
+  it("does not signal readiness when /reload fails", async () => {
+    const ready: unknown[] = [];
+    let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, selectedSession: oldSession, sessions: [oldSession] };
+    const controller = new SessionController(
+      () => state,
+      (patch) => { state = { ...state, ...patch }; },
+      () => undefined,
+      new InMemorySessionSelectionMemory(),
+      {
+        api: { ...defaultApi, runCommand: () => Promise.reject(new Error("reload failed")) },
+        socket: new FakeSocket(),
+        onSelectedSessionReady: (selection) => { ready.push(selection); },
+      },
+    );
+
+    await expect(controller.runCommand("/reload")).resolves.toBe(false);
+
+    expect(ready).toEqual([]);
+    expect(state.error).toContain("reload failed");
+  });
+
+  it("does not signal readiness for a successful /reload that finishes after selection changes", async () => {
+    const commandResult = deferred<{ type: "done" }>();
+    const ready: { machineId: string; session: typeof oldSession; selectionSeq?: number }[] = [];
+    let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, selectedSession: oldSession, sessions: [oldSession, replacementSession] };
+    const api: typeof defaultApi = {
+      ...defaultApi,
+      runCommand: () => commandResult.promise,
+      messages: () => Promise.resolve(emptyPage),
+      status: (session) => Promise.resolve(status(sessionLookupId(session))),
+      streamSnapshot: () => Promise.resolve({ seq: 0, partial: null }),
+      thinkingLevels: () => Promise.resolve({ levels: [] }),
+    };
+    const controller = new SessionController(
+      () => state,
+      (patch) => { state = { ...state, ...patch }; },
+      () => undefined,
+      new InMemorySessionSelectionMemory(),
+      { api, socket: new FakeSocket(), onSelectedSessionReady: (selection) => { ready.push(selection); } },
+    );
+
+    const runningReload = controller.runCommand("/reload");
+    await Promise.resolve();
+    await controller.selectSession(replacementSession, { updateUrl: false });
+    commandResult.resolve({ type: "done" });
+    await runningReload;
+
+    expect(ready).toHaveLength(1);
+    expect(ready[0]?.machineId).toBe("local");
+    expect(ready[0]?.session).toBe(replacementSession);
+    expect(typeof ready[0]?.selectionSeq).toBe("number");
+  });
+
+  it("does not treat a non-exact reload command as a readiness signal", async () => {
+    const ready: unknown[] = [];
+    let state: AppState = { ...initialAppState(), selectedWorkspace: workspace, selectedSession: oldSession, sessions: [oldSession] };
+    const controller = new SessionController(
+      () => state,
+      (patch) => { state = { ...state, ...patch }; },
+      () => undefined,
+      new InMemorySessionSelectionMemory(),
+      {
+        api: { ...defaultApi, runCommand: () => Promise.resolve({ type: "done" }) },
+        socket: new FakeSocket(),
+        onSelectedSessionReady: (selection) => { ready.push(selection); },
+      },
+    );
+
+    await expect(controller.runCommand("/reload ")).resolves.toBe(true);
+
+    expect(ready).toEqual([]);
+  });
+
   it("reloads the selected session from disk, discards the cached transcript, and re-fetches history", async () => {
     const persistedSession = { ...oldSession, persisted: true };
     const cacheKey = sessionKey(oldSession.id);

@@ -14,6 +14,7 @@ import "./settings/SettingsShortcutsPanel";
 import "./settings/SettingsUtilityModelsPanel";
 import "./settings/SettingsNotificationsPanel";
 import { friendlyPiPackageErrorMessage, isPiPackageManagementUnsupported, piPackageManagementSupport, piPackageManagementSupportKey, piPackageMutationFollowUpMessage, piPackageTargetLabel, shouldRefreshGatewayPluginsAfterPiPackageMutation, type PiPackageManagementSupport, type PiPackageOperationState, type PiPackageTargetContext } from "./settings/piPackageSettings";
+import { HttpRequestError } from "../api/http";
 import { loadGatewaySettingsData, loadPiPackagesData } from "./settings/settingsDataLoading";
 import { mergeSelectedMachineAccessConfig } from "./settings/settingsMachineAccessConfig";
 import { agentProfileSettingsSupport, friendlySelectedMachineSettingsErrorMessage, isAgentProfileSettingsSupported, isSelectedMachineSettingsUnsupported, modelTierSettingsSupport, selectedMachineSettingsSupport, selectedMachineSettingsSupportKey, settingsMachineTarget, settingsMachineTargetLabel, utilityModelSettingsSupport, type AgentProfileSettingsSupport, type SelectedMachineSettingsSupport, type SettingsMachineTarget, type UtilityModelSettingsSupport } from "./settings/settingsMachineTarget";
@@ -26,9 +27,11 @@ export class SettingsDialog extends LitElement {
   @property({ attribute: false }) actions: AppAction[] = [];
   @property({ attribute: false }) machine: Machine | undefined;
   @property({ attribute: false }) machineRuntime: MachineRuntime | undefined;
+  @property({ attribute: false }) cwd: string | undefined;
   @property({ attribute: false }) onNavigate?: (section: SettingsSection) => void;
   @property({ attribute: false }) onClose?: () => void;
   @property({ attribute: false }) onConfigSaved?: (config: PiWebUiConfigValues) => void;
+  @property({ attribute: false }) onPackageMutationAcknowledged?: () => void | Promise<void>;
   @property({ attribute: false }) onRefreshMachineRuntime?: (machineId: string) => void | Promise<void>;
   @property({ attribute: false }) onModelTiersSaved?: (machineId: string, response: ModelTierSettingsResponse) => void;
   @property({ type: Boolean }) showHostSpeechSettings = false;
@@ -73,12 +76,14 @@ export class SettingsDialog extends LitElement {
   @state() private speechInputSettingsReadiness: SpeechInputSettingsReadiness = { state: "loading", generation: 0 };
   @state() private savedMessage = "";
   @state() private packageMessage = "";
+  @state() private packageMutationUnknown: { mutationId: string; retryable: boolean } | undefined;
   private savedMessageTimer: number | undefined;
   private loadRequestSeq = 0;
   private accessLoadRequestSeq = 0;
   private sessiondLoadRequestSeq = 0;
   private pluginLoadRequestSeq = 0;
   private packageLoadRequestSeq = 0;
+  private packageLoadAbort: AbortController | undefined;
   private packageMutationSeq = 0;
   private modelTiersLoadRequestSeq = 0;
   private utilityModelsLoadRequestSeq = 0;
@@ -105,6 +110,7 @@ export class SettingsDialog extends LitElement {
   override disconnectedCallback(): void {
     if (this.savedMessageTimer !== undefined) window.clearTimeout(this.savedMessageTimer);
     this.savedMessageTimer = undefined;
+    this.resetPackageStateForTargetChange();
     super.disconnectedCallback();
   }
 
@@ -141,6 +147,10 @@ export class SettingsDialog extends LitElement {
       }
     }
 
+    if (changed.has("cwd")) {
+      this.resetPackageStateForTargetChange();
+      if (this.isConnected) void this.loadPackagesForTarget();
+    }
     if (!changed.has("machineRuntime")) return;
     if (this.selectedMachineSettingsSupportNeedsReload(changed.get("machineRuntime"), currentTarget)) {
       this.resetAccessStateForTargetChange();
@@ -237,6 +247,7 @@ export class SettingsDialog extends LitElement {
       `;
     }
     if (this.section === "packages") {
+      if (this.cwd === undefined || this.cwd === "") return html`<p>Select a workspace to manage Pi packages.</p>`;
       return html`
         <settings-packages-panel
           .packagesResponse=${this.packagesResponse}
@@ -481,15 +492,32 @@ export class SettingsDialog extends LitElement {
 
   private async loadPackagesForTarget(target = this.packageTarget()): Promise<void> {
     const requestSeq = ++this.packageLoadRequestSeq;
+    this.packageLoadAbort?.abort();
+    const cwd = this.cwd;
+    if (cwd === undefined || cwd === "") {
+      this.packagesResponse = undefined;
+      this.packageLoading = false;
+      return;
+    }
+    const abort = new AbortController();
+    this.packageLoadAbort = abort;
     this.packageLoading = true;
     this.packageError = "";
     this.packageMessage = "";
     try {
-      const result = await loadPiPackagesData(target, (targetId) => piPackagesApi.packages(targetId), this.packageManagementSupport(target));
-      if (!this.isCurrentPackageLoad(requestSeq, target)) return;
+      const result = await loadPiPackagesData(target, cwd, (workspacePath, targetId) => piPackagesApi.packages(workspacePath, targetId, abort.signal), this.packageManagementSupport(target));
+      if (this.cwd !== cwd || !this.isCurrentPackageLoad(requestSeq, target)) return;
 
       this.packagesResponse = result.packagesResponse;
-      this.packageError = result.error;
+      const recoveredUnknown = result.packagesResponse === undefined ? undefined : this.packageMutationUnknown;
+      if (recoveredUnknown !== undefined) this.packageMutationUnknown = undefined;
+      this.packageError = result.error === "" || this.packageMutationUnknown === undefined
+        ? result.error
+        : `${this.unknownPackageMutationMessage(target, this.packageMutationUnknown)} ${result.error}`;
+      if (recoveredUnknown !== undefined) {
+        // Publish this read's state before awaiting the host refresh so it cannot overwrite newer target state.
+        await this.onPackageMutationAcknowledged?.();
+      }
     } finally {
       if (this.isCurrentPackageLoad(requestSeq, target)) this.packageLoading = false;
     }
@@ -768,20 +796,29 @@ export class SettingsDialog extends LitElement {
 
   private async installPiPackage(source: string): Promise<void> {
     const target = this.packageTarget();
-    await this.runPiPackageMutation({ kind: "install", source }, "install Pi package", target, () => piPackagesApi.install(source, target.id));
+    const cwd = this.requirePackageCwd();
+    await this.runPiPackageMutation({ kind: "install", source }, "install Pi package", target, () => piPackagesApi.install(cwd, source, target.id));
   }
 
   private async removePiPackage(source: string, scope: PiPackageScope): Promise<void> {
     const target = this.packageTarget();
-    await this.runPiPackageMutation({ kind: "remove", source }, "remove Pi package", target, () => piPackagesApi.remove(source, scope, target.id));
+    const cwd = this.requirePackageCwd();
+    await this.runPiPackageMutation({ kind: "remove", source }, "remove Pi package", target, () => piPackagesApi.remove(cwd, source, scope, target.id));
   }
 
   private async updatePiPackage(source?: string): Promise<void> {
     const target = this.packageTarget();
-    await this.runPiPackageMutation(source === undefined ? { kind: "update-all" } : { kind: "update", source }, "update Pi packages", target, () => piPackagesApi.update(source, target.id));
+    const cwd = this.requirePackageCwd();
+    await this.runPiPackageMutation(source === undefined ? { kind: "update-all" } : { kind: "update", source }, "update Pi packages", target, () => piPackagesApi.update(cwd, source, target.id));
+  }
+
+  private requirePackageCwd(): string {
+    if (this.cwd === undefined || this.cwd === "") throw new Error("Select a workspace to manage Pi packages.");
+    return this.cwd;
   }
 
   private async runPiPackageMutation(operation: PiPackageOperationState, label: string, target: PiPackageTargetContext, mutate: () => Promise<PiPackageMutationResponse>): Promise<void> {
+    if (this.packageMutationUnknown !== undefined) throw new Error("Reload the package list before starting another Pi package mutation.");
     const support = this.packageManagementSupport(target);
     if (isPiPackageManagementUnsupported(support)) {
       this.packageError = support.message ?? `Pi package management is not available on ${piPackageTargetLabel(target)}.`;
@@ -789,6 +826,8 @@ export class SettingsDialog extends LitElement {
     }
     if (this.saving) throw new Error("A settings operation is already running.");
     const requestSeq = ++this.packageMutationSeq;
+    const cwd = this.cwd;
+    this.packageLoadAbort?.abort();
     this.packageLoadRequestSeq += 1;
     this.packageLoading = false;
     this.saving = true;
@@ -797,14 +836,25 @@ export class SettingsDialog extends LitElement {
     this.packageMessage = "";
     try {
       const response = await mutate();
-      if (!this.isCurrentPackageMutation(requestSeq, target)) return;
+      if (this.cwd !== cwd || !this.isCurrentPackageMutation(requestSeq, target)) return;
+      this.packageMutationUnknown = undefined;
       this.packagesResponse = { packages: response.packages };
+      await this.onPackageMutationAcknowledged?.();
+      if (this.cwd !== cwd || !this.isCurrentPackageMutation(requestSeq, target)) return;
       const pluginRefreshError = shouldRefreshGatewayPluginsAfterPiPackageMutation(target) ? await this.refreshGatewayPlugins() : undefined;
-      if (!this.isCurrentPackageMutation(requestSeq, target)) return;
+      if (this.cwd !== cwd || !this.isCurrentPackageMutation(requestSeq, target)) return;
       if (pluginRefreshError !== undefined) this.packageError = pluginRefreshError;
       this.packageMessage = piPackageMutationFollowUpMessage(response.action, target);
     } catch (error) {
-      if (this.isCurrentPackageMutation(requestSeq, target)) this.packageError = `Failed to ${label} on ${piPackageTargetLabel(target)}: ${friendlyPiPackageErrorMessage(errorMessage(error), target)}`;
+      if (this.cwd === cwd && this.isCurrentPackageMutation(requestSeq, target)) {
+        const unknown = unknownPackageMutation(error);
+        if (unknown !== undefined) {
+          this.packageMutationUnknown = unknown;
+          this.packageError = this.unknownPackageMutationMessage(target, unknown, errorMessage(error));
+        } else {
+          this.packageError = `Failed to ${label} on ${piPackageTargetLabel(target)}: ${friendlyPiPackageErrorMessage(errorMessage(error), target)}`;
+        }
+      }
       throw error;
     } finally {
       if (this.packageMutationSeq === requestSeq) {
@@ -812,6 +862,11 @@ export class SettingsDialog extends LitElement {
         this.saving = false;
       }
     }
+  }
+
+  private unknownPackageMutationMessage(target: PiPackageTargetContext, unknown: { mutationId: string; retryable: boolean }, message = "The package mutation outcome is unknown."): string {
+    const retryable = unknown.retryable ? "yes" : "no";
+    return `${message} for ${piPackageTargetLabel(target)}. Mutation ID: ${unknown.mutationId}. Retryable: ${retryable}. Reload the package list to reconcile the result; PI WEBUI will not repeat the package operation.`;
   }
 
   private async refreshGatewayPlugins(): Promise<string | undefined> {
@@ -984,6 +1039,8 @@ export class SettingsDialog extends LitElement {
   }
 
   private resetPackageStateForTargetChange(): void {
+    this.packageLoadAbort?.abort();
+    this.packageLoadAbort = undefined;
     const hadPackageOperation = this.packageOperation !== undefined;
     this.packageLoadRequestSeq += 1;
     this.packageMutationSeq += 1;
@@ -991,6 +1048,7 @@ export class SettingsDialog extends LitElement {
     this.packageOperation = undefined;
     this.packageMessage = "";
     this.packageError = "";
+    this.packageMutationUnknown = undefined;
     this.packagesResponse = undefined;
     if (hadPackageOperation) this.saving = false;
   }
@@ -1055,6 +1113,14 @@ export class SettingsDialog extends LitElement {
       .settings-content { padding: 14px 12px calc(18px + env(safe-area-inset-bottom)); }
     }
   `;
+}
+
+function unknownPackageMutation(error: unknown): { mutationId: string; retryable: boolean } | undefined {
+  if (!(error instanceof HttpRequestError)
+    || error.code !== "PI_PACKAGE_MUTATION_UNKNOWN"
+    || error.mutationId === undefined
+    || error.retryable === undefined) return undefined;
+  return { mutationId: error.mutationId, retryable: error.retryable };
 }
 
 function errorMessage(error: unknown): string {

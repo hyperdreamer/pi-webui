@@ -7,6 +7,7 @@ const appUrl = vi.hoisted(() => ({
 vi.mock("../appUrl", () => ({ resolveAppUrl: appUrl.resolve }));
 
 import { HttpResponseBodyError, request, requestJson } from "./http";
+import { sessionsApi, skillsConfigApi } from "./clients";
 
 type FetchLike = (url: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
@@ -28,6 +29,27 @@ describe("request errors", () => {
 
     await expect(request("api/recent-projects/e1", (value) => value))
       .rejects.toMatchObject({ message: "Recent project is registered", status: 409 });
+  });
+
+  it("preserves structured package mutation unknown-outcome fields", async () => {
+    vi.stubGlobal("fetch", vi.fn<FetchLike>(() => Promise.resolve(new Response(
+      JSON.stringify({
+        error: "Package mutation outcome is unknown",
+        code: "PI_PACKAGE_MUTATION_UNKNOWN",
+        mutationId: "mutation-1",
+        retryable: true,
+      }),
+      { status: 503, statusText: "Service Unavailable", headers: { "content-type": "application/json" } },
+    ))));
+
+    await expect(request("api/pi-packages/install", (value) => value))
+      .rejects.toMatchObject({
+        message: "Package mutation outcome is unknown",
+        status: 503,
+        code: "PI_PACKAGE_MUTATION_UNKNOWN",
+        mutationId: "mutation-1",
+        retryable: true,
+      });
   });
 
   it("preserves the status-text fallback and exposes the response status", async () => {
@@ -89,6 +111,39 @@ describe("response phases", () => {
     stubFetchResponse(erroredBodyResponse(abortSideError));
     await expect(request("api/sessions", parseRows, { signal: controller.signal }, vi.fn()))
       .rejects.toBe(abortSideError);
+  });
+});
+
+describe("abortable skill reads", () => {
+  const reads = [
+    ["installed skills catalog", (signal: AbortSignal) => skillsConfigApi.list("/repo", "remote", signal)],
+    ["session skill resources", (signal: AbortSignal) => sessionsApi.skillResources("s/1", "/repo", "remote", signal)],
+  ] as const;
+
+  it.each(reads)("forwards and honors the selection signal for %s", async (_name, read) => {
+    const controller = new AbortController();
+    const abortError = Object.assign(new Error("Request aborted"), { name: "AbortError" });
+    let rejectPending: ((reason: unknown) => void) | undefined;
+    const fetchMock = vi.fn<FetchLike>((_url, init) => new Promise((_resolve, reject) => {
+      rejectPending = reject;
+      init?.signal?.addEventListener("abort", () => {
+        reject(abortError);
+      }, { once: true });
+    }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    const pending = read(controller.signal);
+    try {
+      expect(fetchMock).toHaveBeenCalledOnce();
+      expect(fetchMock.mock.calls[0]?.[1]?.signal).toBe(controller.signal);
+
+      controller.abort();
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    } finally {
+      controller.abort();
+      rejectPending?.(abortError);
+      await pending.catch(() => undefined);
+    }
   });
 });
 

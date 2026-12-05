@@ -1,4 +1,5 @@
 import { SESSION_EXTENSION_ENTRY_LIMIT, SESSION_NOTIFICATION_LIMIT, SESSION_NOTIFICATION_MESSAGE_BYTES, SESSION_UNREAD_CATALOG_ID_MAX_LENGTH, SESSION_UNREAD_COMPLETED_AT_MAX_LENGTH, SESSION_UNREAD_CWD_MAX_LENGTH, SESSION_UNREAD_LIMIT, SESSION_UNREAD_SESSION_ID_MAX_LENGTH, type ArchiveSessionsResponse, type AuthProviderOption, type AuthProviderStatus, type AuthProvidersResponse, type AuthStatusSource, type AuthType, type CommandOption, type CommandResult, type DeleteWorkspaceFileResponse, type FileContentResponse, type FileSuggestion, type FileTreeEntry, type FileTreeResponse, type GitDiffResponse, type GitFileState, type GitStatusFile, type GitStatusResponse, type HostSpeechStatus, type HostSpeechStopResponse, type HostSpeechTerminalResult, type HostSpeechVoice, type Machine, type MachineHealth, type MachineKind, type MachineRuntime, type MachineStatus, type MessagePage, type ModelConnectionTestResponse, type ModelDiscoveryModel, type ModelDiscoveryResponse, type ModelSelectionResponse, type ModelsConfigDocument, type ModelsConfigLimitsStatusResponse, type ModelsConfigModel, type ModelsConfigProvider, type ModelsConfigSaveResponse, type MoveWorkspaceFileResponse, type OAuthFlowState, type PiWebUiAgentDirEnvSource, type PiWebUiCapability, type PiWebUiComponentStatus, type PiWebUiConfigEnvOverrides, type PiWebUiConfigResponse, type PiWebUiConfigValues, type PiWebUiInstallationInfo, type PiWebUiPluginConfigMap, type PiWebUiPluginInfo, type PiWebUiPluginsResponse, type PiWebUiPluginScope, type PiWebUiReleaseStatus, type PiWebUiRuntimeComponent, type PiWebUiRuntimeResponse, type PiWebUiServiceComponent, type PiWebUiShortcutConfig, type PiWebUiStatusMessage, type PiWebUiStatusResponse, type PiWebUiStatusSeverity, type Project, type ProjectUsageCountResponse, type ProjectUsageResponse, type ProjectUsageTotals, type QueuedSessionMessage, type RecentProjectEntry, type SavedPromptAttachment, type SessionBulkArchiveResponse, type SessionBulkDeleteArchivedResponse, type SessionBulkFailure, type SessionCleanupExecuteResponse, type SessionCleanupPreviewResponse, type SessionCleanupProjectSummary, type SessionCleanupThresholds, type SessionCleanupTotals, type SessionInfo, type SessionModel, type SessionNotification, type SessionNotificationClearReason, type SessionNotificationDismissThrough, type SessionNotificationInboxDelta, type SessionNotificationInboxEvent, type SessionNotificationInboxSnapshot, type SessionNotificationSeverity, type SessionNotificationSummary, type SessionStatus, type SessionStreamSnapshot, type SessionSystemPrompt, type SessionUnreadCatalogSnapshot, type SessionUnreadEvent, type SessionUnreadSummary, type SessionWarning, type SessionWarningSeverity, type SlashCommand, type TerminalCommandRun, type TerminalCommandRunStatus, type TerminalInfo, type ThinkingLevelsResponse, type WriteWorkspaceFileResponse, type Workspace, type WorkspaceActivity, type WorkspaceActivityResponse } from "../../../shared/apiTypes";
+import type { SessionSkillResource, SessionSkillResourcesResponse } from "../../../shared/apiTypes";
 import type { PiPackageInfo, PiPackageMutationAction, PiPackageMutationResponse, PiPackagePluginDiagnostic, PiPackagePluginInfo, PiPackagePluginResourceCounts, PiPackagePluginResourceInfo, PiPackagePluginResourceKind, PiPackagePluginScope, PiPackagePluginStatus, PiPackageScope, PiPackagePluginsResponse, PiPackagesResponse, SessionMessageForkResult, SessionTreeNavigateResult, SessionTreeNode, SessionTreeNodeKind, SessionTreeSnapshot, SystemInfoResponse, SystemMetricsResponse, SystemNetworkMetrics, SessionExtensionEntriesResponse, SessionExtensionEntry } from "../../../shared/apiTypes";
 import type { LegacyStarterModelPolicyPreference, SessionDefaultsResponse, SessionDefaultsV2Response, StarterModelPolicyPreference, StarterModelPolicyPreferenceResponse } from "../../../shared/apiTypes";
 import type { SessionOrderEntry, SessionReorderResponse } from "../../../shared/apiTypes";
@@ -1403,6 +1404,39 @@ export function parseModelConnectionTestResponse(value: unknown): ModelConnectio
   };
 }
 
+export function parseSkillResource(value: unknown): SessionSkillResource {
+  const record = requirePlainRecord(value, "session skill resource");
+  const sourceInfo = requirePlainRecord(record["sourceInfo"], "session skill resource sourceInfo");
+  return {
+    name: requireNonEmptyString(record, "name"),
+    filePath: requireNonEmptyString(record, "filePath"),
+    sourceInfo: {
+      ...optionalField("source", sourceInfo["source"] === undefined ? undefined : requireNonEmptyString(sourceInfo, "source")),
+      ...optionalField("scope", sourceInfo["scope"] === undefined ? undefined : requireNonEmptyString(sourceInfo, "scope")),
+    },
+  };
+}
+
+export function parseSessionSkillResourcesResponse(value: unknown): SessionSkillResourcesResponse {
+  const record = requirePlainRecord(value, "session skill resources response");
+  const sessionId = requireNonEmptyString(record, "sessionId");
+  const runtimeGeneration = requireNonNegativeSafeInteger(record, "runtimeGeneration");
+  const runtimeStatus = record["runtimeStatus"];
+  if (runtimeStatus !== "absent" && runtimeStatus !== "discovering" && runtimeStatus !== "ready") {
+    throw new Error("Invalid session skill resource runtime status");
+  }
+  const ready = requireBoolean(record, "ready");
+  const skills = arrayOf(parseSkillResource)(record["skills"]);
+
+  if (runtimeStatus === "absent") {
+    if (runtimeGeneration !== 0 || ready) throw new Error("Invalid absent session skill resource readiness");
+  } else if (runtimeGeneration === 0 || ready !== (runtimeStatus === "ready")) {
+    throw new Error("Invalid active session skill resource readiness");
+  }
+
+  return { sessionId, runtimeGeneration, runtimeStatus, ready, skills };
+}
+
 export function parseSkillsResponse(value: unknown): SkillsResponse {
   const record = requireRecord(value);
   return { skills: arrayOf(parseSkillInfo)(record["skills"]) };
@@ -1666,7 +1700,13 @@ export function parseSlashCommand(value: unknown): SlashCommand {
   const record = requireRecord(value);
   const source = requireString(record, "source");
   if (source !== "extension" && source !== "prompt" && source !== "skill" && source !== "builtin") throw new Error("Invalid command source");
-  return { name: requireString(record, "name"), source, ...optionalField("description", optionalString(record, "description")) };
+  const skillResource = record["skillResource"] === undefined ? undefined : parseSkillResource(record["skillResource"]);
+  return {
+    name: requireString(record, "name"),
+    source,
+    ...optionalField("description", optionalString(record, "description")),
+    ...optionalField("skillResource", skillResource),
+  };
 }
 
 export function parseFileSuggestion(value: unknown): FileSuggestion {

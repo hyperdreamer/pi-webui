@@ -17,9 +17,18 @@ export class PluginActivityDialog extends LitElement {
   @query("dialog.plugin-activity-backdrop") private nativeDialog?: HTMLDialogElement;
   @query(".plugin-activity-close") private closeButton?: HTMLButtonElement;
 
+  override connectedCallback(): void {
+    super.connectedCallback();
+    if (this.hasUpdated) this.openModal();
+  }
+
   override firstUpdated(): void {
+    this.openModal();
+  }
+
+  private openModal(): void {
     const dialog = this.nativeDialog;
-    if (dialog?.isConnected !== true) return;
+    if (dialog?.isConnected !== true || dialog.open) return;
     dialog.showModal();
     this.closeButton?.focus();
   }

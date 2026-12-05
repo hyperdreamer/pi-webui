@@ -18,7 +18,7 @@ import { ProjectStore } from "../storage/projectStore.js";
 import { WorkspaceService } from "../workspaces/workspaceService.js";
 import { MachineService } from "../machines/machineService.js";
 import { MachineStore } from "../machines/machineStore.js";
-import type { PiWebUiConfigResponse } from "../../shared/apiTypes.js";
+import type { ActiveAgentProfileDescriptor, PiWebUiConfigResponse } from "../../shared/apiTypes.js";
 
 it.each([
   ["http://pi.test:8808", 200], ["https://foreign.example", 403], ["null", 403], ["%%%", 403], [undefined, 200],
@@ -51,6 +51,7 @@ async function daemonFixture(allowedOrigins: string[] = []) {
     cleanup: unused, forceCleanup: unused, archiveMany: unused, deleteArchivedMany: unused, shell: unused, runCommand: unused,
     respondToCommand: unused, navigateTree: unused, editFromHere: unused, forkFromHere: unused, abort: unused, stop: unused,
     archive: unused, archiveTree: unused, restore: unused, reload: unused, detachParent: unused, pin: unused, unpin: unused, reorder: unused,
+    skillResources: unused,
   };
   const terminalCalls: string[] = [];
   const terminals: TerminalRouteService = {
@@ -60,7 +61,28 @@ async function daemonFixture(allowedOrigins: string[] = []) {
     continue: unused, runCommand: unused, listCommandRuns: unused, getCommandRun: unused, cancelCommandRun: unused,
   };
   const hub = new SessionEventHub(); const add = vi.spyOn(hub, "add"); const addGlobal = vi.spyOn(hub, "addGlobal");
-  const skills = new SkillsConfigService({ agentDir: root, loadSkills: () => Promise.resolve([]), fetcher: () => Promise.reject(new Error("Unexpected network")), runNpx: () => Promise.reject(new Error("Unexpected process")) });
+  const skills = new SkillsConfigService({
+    agentDir: root,
+    profileIdentity: {
+      schemaVersion: 1,
+      revision: `sha256:${"a".repeat(64)}`,
+      command: "pi",
+      dir: root,
+      sessionDirEnvKeys: ["PI_WEBUI_AGENT_SESSION_DIR"],
+    } satisfies ActiveAgentProfileDescriptor,
+    generationStore: {
+      current: () => Promise.resolve(0),
+      advanceDirectMutation: () => Promise.resolve(1),
+      acknowledge: (request) => Promise.resolve({ acknowledged: true, mutationId: request.mutationId, catalogGeneration: 1 }),
+    },
+    checkedSettingsAdapter: {
+      flushChecked: () => Promise.resolve(),
+      observeChecked: (scope, cwd) => Promise.resolve({ configurationScope: scope, cwd, configurationDigest: "a".repeat(64), observedAt: new Date().toISOString() }),
+    },
+    loadSkills: () => Promise.resolve([]),
+    fetcher: () => Promise.reject(new Error("Unexpected network")),
+    runNpx: () => Promise.reject(new Error("Unexpected process")),
+  });
   vi.spyOn(skills, "toggle").mockImplementation(() => { calls.push("toggle"); return Promise.resolve({ success: true }); });
   registerSessionRoutes(app, sessions, hub); registerTerminalRoutes(app, terminals); registerSkillsConfigRoutes(app, skills);
   return { app, root, calls, seenOrigins, get subscriptionCount() { return add.mock.calls.length + addGlobal.mock.calls.length; }, get attachCount() { return terminalCalls.filter((v) => v === "attach").length; }, get resizeCount() { return terminalCalls.filter((v) => v === "resize").length; }, get writeCount() { return terminalCalls.filter((v) => v === "write").length; }, async close() { await app.close(); add.mockRestore(); addGlobal.mockRestore(); await rm(root, { recursive: true, force: true }); } };

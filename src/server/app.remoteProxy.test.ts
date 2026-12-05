@@ -2,9 +2,11 @@ import { writeFile } from "node:fs/promises";
 import http from "node:http";
 import { join } from "node:path";
 import { Readable } from "node:stream";
+import type { FastifyReply } from "fastify";
 import { describe, expect, it, vi } from "vitest";
 import { RemoteMachineRequestError, type MachineClient } from "./machines/machineClient.js";
 import { REMOTE_HTTP_ROUTES } from "./machines/machineProxyRoutes.js";
+import { proxySessionDaemonRequest } from "./sessiond/sessionProxyRoutes.js";
 import { SESSION_REORDER_SESSION_ID_MAX_LENGTH, type PiWebUiConfigResponse } from "../shared/apiTypes.js";
 import { PI_PACKAGE_MUTATION_PROXY_TIMEOUT_MS, PI_PACKAGE_PLUGINS_OPERATION_PROXY_TIMEOUT_MS, SESSION_TREE_NAVIGATION_PROXY_TIMEOUT_MS, FEDERATED_HTTP_ROUTES } from "../shared/federatedRoutes.js";
 import { WORKSPACE_TASKS_MOVE_BODY_LIMIT_BYTES, WORKSPACE_TASKS_REPLACE_BODY_LIMIT_BYTES } from "../shared/workspaceTasksApi.js";
@@ -31,6 +33,10 @@ const EMPTY_TASK_CATALOG = { version: 1 as const, tasks: [] };
 const SESSION_LINK_ROUTE_SPECS = [
   { method: "GET", path: "/sessions/:sessionId/links" },
   { method: "GET", path: "/sessions/:sessionId/locator" },
+];
+
+const SESSION_SKILL_RESOURCE_ROUTE_SPECS = [
+  { method: "GET", path: "/sessions/:sessionId/skill-resources" },
 ];
 
 const SESSION_ARTIFACT_ROUTE_SPECS = [
@@ -93,6 +99,57 @@ const usageBody = {
 };
 const usageCountBody = { sessionCount: 2 };
 const missingRemoteRouteBody = { error: "API route not found" };
+
+describe("session daemon reconnect callbacks", () => {
+  it("logs asynchronous reconnect failures without rejecting the completed proxy response", async () => {
+    const reconnectFailure = new Error("reconnect failed");
+    const unhandledRejections: unknown[] = [];
+    const responseWrites: { statusCode: number | undefined; body: unknown }[] = [];
+    const loggedErrors: unknown[] = [];
+    const onUnhandledRejection = (reason: unknown): void => {
+      unhandledRejections.push(reason);
+    };
+    let statusCode: number | undefined;
+    const reply = {
+      raw: { destroyed: false },
+      log: { error: ({ err }: { err: unknown }) => { loggedErrors.push(err); } },
+      code(status: number) {
+        statusCode = status;
+        return reply;
+      },
+      header() {
+        return reply;
+      },
+      send(body?: unknown) {
+        responseWrites.push({ statusCode, body });
+        return reply;
+      },
+    };
+    process.on("unhandledRejection", onUnhandledRejection);
+
+    try {
+      await proxySessionDaemonRequest({
+        request: () => Promise.resolve({
+          statusCode: 200,
+          headers: { "content-type": "application/json" },
+          body: "{\"ok\":true}",
+        }),
+        connectWebSocket: () => { throw new Error("WebSocket is not used by this test"); },
+      },
+      // eslint-disable-next-line @typescript-eslint/consistent-type-assertions -- the proxy only observes these reply fields in this focused regression.
+      "/api", { method: "GET", url: "/sessiond/health" }, reply as unknown as FastifyReply, {
+        onSessionDaemonConnected: () => Promise.reject(reconnectFailure),
+      });
+      await new Promise<void>((resolve) => { setImmediate(resolve); });
+
+      expect(responseWrites).toEqual([{ statusCode: 200, body: { ok: true } }]);
+      expect(loggedErrors).toEqual([reconnectFailure]);
+      expect(unhandledRejections).toEqual([]);
+    } finally {
+      process.off("unhandledRejection", onUnhandledRejection);
+    }
+  });
+});
 
 interface RemoteSessionProxyCase {
   readonly name: string;
@@ -162,7 +219,7 @@ const REMOTE_SESSION_PROXY_CASES: readonly RemoteSessionProxyCase[] = [
 
 describe("buildApp remote machine proxy routes", () => {
   it("registers task handlers ahead of the generic proxy and translates encoded task paths", async () => {
-    expect(FEDERATED_HTTP_ROUTES).toEqual(expect.arrayContaining([...TASK_ROUTE_SPECS, ...SESSION_LINK_ROUTE_SPECS, ...SESSION_ARTIFACT_ROUTE_SPECS]));
+    expect(FEDERATED_HTTP_ROUTES).toEqual(expect.arrayContaining([...TASK_ROUTE_SPECS, ...SESSION_LINK_ROUTE_SPECS, ...SESSION_SKILL_RESOURCE_ROUTE_SPECS, ...SESSION_ARTIFACT_ROUTE_SPECS]));
     expect(REMOTE_HTTP_ROUTES).not.toEqual(expect.arrayContaining(TASK_ROUTE_SPECS));
 
     const machineId = "machine / id";
@@ -358,6 +415,44 @@ describe("buildApp remote machine proxy routes", () => {
     expect(request).toHaveBeenCalledWith("GET", "/api/projects?active=true", undefined, REPLY_OWNED_SIGNAL);
   });
 
+  it("serves skill resources from the selected remote sessiond instead of the local runtime", async () => {
+    const sessionId = "remote session";
+    const cwd = "/remote workspace";
+    const skillResources = {
+      sessionId,
+      runtimeGeneration: 9,
+      runtimeStatus: "ready",
+      ready: true,
+      skills: [{ name: "project-manager", filePath: "/remote/.pi/skills/project-manager/SKILL.md", sourceInfo: { source: "extension:project-manager", scope: "temporary" } }],
+    };
+    const request = vi.fn<MachineClient["request"]>(() => Promise.resolve({
+      statusCode: 200,
+      headers: { "content-type": "application/json" },
+      body: Readable.from([JSON.stringify(skillResources)]),
+    }));
+    const machineId = await addRemoteMachine(request);
+
+    expect(FEDERATED_HTTP_ROUTES.filter((route) => route.path === "/sessions/:sessionId/skill-resources"))
+      .toEqual([{ method: "GET", path: "/sessions/:sessionId/skill-resources" }]);
+    expect(REMOTE_HTTP_ROUTES).toContainEqual({ method: "GET", path: "/sessions/:sessionId/skill-resources" });
+
+    const response = await appTestContext.app.inject({
+      method: "GET",
+      url: `/api/machines/${machineId}/sessions/${encodeURIComponent(sessionId)}/skill-resources?cwd=${encodeURIComponent(cwd)}`,
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toEqual(skillResources);
+    expect(request).toHaveBeenCalledTimes(1);
+    expect(request).toHaveBeenCalledWith(
+      "GET",
+      `/api/sessions/${encodeURIComponent(sessionId)}/skill-resources?cwd=${encodeURIComponent(cwd)}`,
+      undefined,
+      REPLY_OWNED_SIGNAL,
+    );
+    expect(appTestContext.sessionDaemonRequests).toHaveLength(0);
+  });
+
   it("preserves the force-refresh query when proxying update checks", async () => {
     const addResponse = await appTestContext.app.inject({ method: "POST", url: "/api/machines", payload: { name: "Remote", baseUrl: "https://remote.example.test/" } });
     const remote = addResponse.json<{ id: string }>();
@@ -385,16 +480,25 @@ describe("buildApp remote machine proxy routes", () => {
     }));
     appTestContext.remoteClient = fakeRemoteClient({ request });
 
-    const listResponse = await appTestContext.app.inject({ method: "GET", url: `/api/machines/${remote.id}/pi-packages` });
-    const installBody = { source: "npm:@acme/new-tools" };
+    const cwd = "/remote workspace";
+    const listResponse = await appTestContext.app.inject({ method: "GET", url: `/api/machines/${remote.id}/pi-packages?cwd=%2Fremote%20workspace` });
+    const installBody = { cwd, source: "npm:@acme/new-tools" };
     const installResponse = await appTestContext.app.inject({ method: "POST", url: `/api/machines/${remote.id}/pi-packages/install`, payload: installBody });
+    const removeBody = { cwd, source: "npm:@acme/old-tools", scope: "project" };
+    const removeResponse = await appTestContext.app.inject({ method: "POST", url: `/api/machines/${remote.id}/pi-packages/remove`, payload: removeBody });
+    const updateBody = { cwd, source: "npm:@acme/tools" };
+    const updateResponse = await appTestContext.app.inject({ method: "POST", url: `/api/machines/${remote.id}/pi-packages/update`, payload: updateBody });
 
     expect(listResponse.statusCode).toBe(200);
-    expect(listResponse.json()).toEqual({ method: "GET", path: "/api/pi-packages" });
+    expect(listResponse.json()).toEqual({ method: "GET", path: "/api/pi-packages?cwd=%2Fremote%20workspace" });
     expect(installResponse.statusCode).toBe(200);
     expect(installResponse.json()).toEqual({ method: "POST", path: "/api/pi-packages/install", body: installBody });
-    expect(request).toHaveBeenNthCalledWith(1, "GET", "/api/pi-packages", undefined, REPLY_OWNED_SIGNAL);
+    expect(removeResponse.json()).toEqual({ method: "POST", path: "/api/pi-packages/remove", body: removeBody });
+    expect(updateResponse.json()).toEqual({ method: "POST", path: "/api/pi-packages/update", body: updateBody });
+    expect(request).toHaveBeenNthCalledWith(1, "GET", "/api/pi-packages?cwd=%2Fremote%20workspace", undefined, REPLY_OWNED_SIGNAL);
     expect(request).toHaveBeenNthCalledWith(2, "POST", "/api/pi-packages/install", installBody, { timeoutMs: PI_PACKAGE_MUTATION_PROXY_TIMEOUT_MS });
+    expect(request).toHaveBeenNthCalledWith(3, "POST", "/api/pi-packages/remove", removeBody, { timeoutMs: PI_PACKAGE_MUTATION_PROXY_TIMEOUT_MS });
+    expect(request).toHaveBeenNthCalledWith(4, "POST", "/api/pi-packages/update", updateBody, { timeoutMs: PI_PACKAGE_MUTATION_PROXY_TIMEOUT_MS });
   });
 
   it("proxies remote workspace package Plugins routes with a long package-operation timeout", async () => {

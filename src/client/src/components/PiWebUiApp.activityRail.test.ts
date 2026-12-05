@@ -1,12 +1,13 @@
 import { html, type TemplateResult } from "lit";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { sessionsApi, type Machine, type Project, type Workspace } from "../api";
+import { sessionsApi, skillsConfigApi, type Machine, type Project, type SessionInfo, type Workspace } from "../api";
 import { SessionLinksController } from "../controllers/sessionLinksController";
+import { SkillsConfigDialog } from "./SkillsConfigDialog";
 import { initialAppState, type AppState } from "../appState";
 import type { ActivityRailDisplayItem } from "../plugins/activityRail";
 import { PluginRegistry } from "../plugins/registry";
-import type { ActivityRailContext, PluginRuntimeContext, QualifiedActivityRailContribution, QualifiedContributionId } from "../plugins/types";
-import { isTemplateResult, templateValueAfterMarker } from "../templateInspection.testSupport";
+import type { ActivityRailContext, PluginRuntimeContext, PluginSessionLink, QualifiedActivityRailContribution, QualifiedContributionId } from "../plugins/types";
+import { isTemplateResult, templateValueAfterMarker, templateValuesAfterMarker } from "../templateInspection.testSupport";
 import { PiWebUiApp } from "./PiWebUiApp";
 
 const project: Project = { id: "project-a", name: "Project A", path: "/work/project-a", createdAt: "now" };
@@ -34,6 +35,85 @@ afterEach(() => {
 });
 
 describe("PiWebUiApp activity rail orchestration", () => {
+  it("wires the skill and package mutation callbacks to the current Project Manager controller", () => {
+    const app = createApp();
+    Reflect.set(app, "getBoundingClientRect", () => ({ width: 1200 }));
+    setAppState(app, selectedActivityState());
+    Reflect.set(app, "skillsConfigDialogOpen", true);
+    Reflect.set(app, "pluginsConfigDialogOpen", true);
+    Reflect.set(app, "settingsSection", "packages");
+    const staleRefresh = vi.fn().mockResolvedValue(undefined);
+    Reflect.set(app, "projectManagerSkill", { refresh: staleRefresh });
+
+    const template = app.render();
+    const skillsChanged = templateValueAfterMarker(template, ".onSkillsChanged=");
+    const packageMutationCallbacks = templateValuesAfterMarker(template, ".onPackageMutationAcknowledged=");
+    if (!isVoidCallback(skillsChanged) || packageMutationCallbacks.length !== 2 || !packageMutationCallbacks.every(isVoidCallback)) {
+      throw new Error("PiWebUiApp did not render all skill-catalog mutation callbacks");
+    }
+
+    const currentRefresh = vi.fn().mockResolvedValue(undefined);
+    Reflect.set(app, "projectManagerSkill", { refresh: currentRefresh });
+    skillsChanged();
+    for (const callback of packageMutationCallbacks) callback();
+
+    expect(staleRefresh).not.toHaveBeenCalled();
+    expect(currentRefresh).toHaveBeenCalledTimes(3);
+  });
+
+  it("performs one trailing Project Manager catalog read after a successful skills install", async () => {
+    vi.stubGlobal("document", { addEventListener: vi.fn(), removeEventListener: vi.fn() });
+    const listSkills = vi.spyOn(skillsConfigApi, "list").mockResolvedValue({ skills: [] });
+    let resolveInstall: ((value: Awaited<ReturnType<typeof skillsConfigApi.install>>) => void) | undefined;
+    const pendingInstall = new Promise<Awaited<ReturnType<typeof skillsConfigApi.install>>>((resolve) => { resolveInstall = resolve; });
+    const install = vi.spyOn(skillsConfigApi, "install").mockReturnValue(pendingInstall);
+    const app = createApp();
+    Reflect.set(app, "getBoundingClientRect", () => ({ width: 1200 }));
+    const selectedSession: SessionInfo = {
+      id: "session-a",
+      cwd: workspace.path,
+      path: "/sessions/session-a.jsonl",
+      created: "now",
+      modified: "now",
+      messageCount: 0,
+      firstMessage: "",
+    };
+    setAppState(app, { ...selectedActivityState(), selectedSession });
+    Reflect.set(app, "skillsConfigDialogOpen", true);
+    const connectSelectedFeatures: unknown = Reflect.get(app, "connectSelectedFeatures");
+    if (typeof connectSelectedFeatures !== "function") throw new Error("PiWebUiApp selected-feature connection is unavailable");
+    connectSelectedFeatures.call(app);
+
+    const controller: unknown = Reflect.get(app, "projectManagerSkill");
+    if (!isProjectManagerSkillController(controller)) throw new Error("PiWebUiApp Project Manager controller is unavailable");
+    const refresh = vi.spyOn(controller, "refresh");
+    await refresh();
+    refresh.mockClear();
+    const listStart = listSkills.mock.calls.length;
+
+    const callback = templateValueAfterMarker(app.render(), ".onSkillsChanged=");
+    if (!isVoidCallback(callback)) throw new Error("PiWebUiApp did not wire the skills mutation callback");
+    const dialog = new SkillsConfigDialog();
+    dialog.machine = remoteMachine;
+    dialog.cwd = workspace.path;
+    dialog.skillsApi = skillsConfigApi;
+    Reflect.set(dialog, "onSkillsChanged", callback);
+    const mutation = callSkillsDialogPromise(dialog, "installSkill", "owner/repo@testing");
+
+    expect(install).toHaveBeenCalledExactlyOnceWith({ cwd: workspace.path, package: "owner/repo@testing", scope: "global" }, remoteMachine.id);
+    expect(refresh).not.toHaveBeenCalled();
+    expect(listSkills.mock.calls.slice(listStart)).toEqual([]);
+
+    if (resolveInstall === undefined) throw new Error("Skills install response resolver was unavailable");
+    resolveInstall({ success: true });
+    await mutation;
+
+    expect(refresh).toHaveBeenCalledOnce();
+    const trailingCatalogReads = listSkills.mock.calls.slice(listStart).filter(([, , signal]) => signal instanceof AbortSignal);
+    expect(trailingCatalogReads).toHaveLength(1);
+    expect(trailingCatalogReads[0]).toEqual([workspace.path, remoteMachine.id, expect.any(AbortSignal)]);
+  });
+
   it("opens a visible plugin activity and restores its origin focus after closing", async () => {
     const app = createApp();
     registerActivityPlugin(app);
@@ -123,6 +203,42 @@ describe("PiWebUiApp activity rail orchestration", () => {
     expect(activeActivityId(app)).toBe("example:a");
   });
 
+  it.each([
+    { pluginId: "example", localId: "dashboard", sourcePluginId: undefined, hasGraphRefresh: false },
+    { pluginId: "example", localId: "session.graph", sourcePluginId: undefined, hasGraphRefresh: false },
+    { pluginId: "session-graph", localId: "other", sourcePluginId: undefined, hasGraphRefresh: false },
+    { pluginId: "session-graph", localId: "session.graph", sourcePluginId: "example", hasGraphRefresh: false },
+    { pluginId: "session-graph", localId: "session.graph", sourcePluginId: undefined, hasGraphRefresh: true },
+    { pluginId: "remote-session-graph", localId: "session.graph", sourcePluginId: "session-graph", hasGraphRefresh: true },
+  ])("scopes graph refresh for $pluginId:$localId with source $sourcePluginId", ({ pluginId, localId, sourcePluginId, hasGraphRefresh }) => {
+    const app = createApp();
+    let renderedContext: ActivityRailContext | undefined;
+    pluginRegistry(app).register({
+      id: pluginId,
+      ...(sourcePluginId === undefined ? {} : { sourcePluginId, machineId: remoteMachine.id }),
+      plugin: {
+        apiVersion: 1,
+        name: "Activity refresh scope",
+        activate: () => ({ contributions: { activityRailItems: [{
+          id: localId,
+          title: "Activity refresh scope",
+          icon: html`<span></span>`,
+          render: (context) => { renderedContext = context; return html`<p>Activity body</p>`; },
+        }] } }),
+      },
+    });
+    setAppState(app, selectedActivityState());
+    const contributionId: QualifiedContributionId = `${pluginId}:${localId}`;
+
+    expect("refreshSessionGraph" in createActivityRailContext(app, contributionId).host).toBe(hasGraphRefresh);
+    openActivityRailItem(app, contributionId, vi.fn());
+    renderActiveActivity(app);
+
+    expect(renderedContext).toBeDefined();
+    if (renderedContext === undefined) throw new Error("Expected a rendered activity context");
+    expect("refreshSessionGraph" in renderedContext.host).toBe(hasGraphRefresh);
+  });
+
   it("does not expose workspace scope when no workspace is selected", () => {
     const app = createApp();
     setAppState(app, {
@@ -189,6 +305,80 @@ describe("PiWebUiApp activity rail orchestration", () => {
     await expect(controller.read(link)).resolves.toMatchObject({ ok: false, error: { code } });
   });
 
+  it.each([
+    { bypassCache: false, expectedCache: undefined },
+    { bypassCache: true, expectedCache: "no-store" },
+  ])("carries file probe options through the app and real API with bypassCache=$bypassCache", async ({ bypassCache, expectedCache }) => {
+    const { controller, link } = await selectFileProbeLink();
+    const locator = vi.spyOn(sessionsApi, "locator");
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ contractVersion: 1, sessionId: "session/1", cwd: "/repo actual" }))
+      .mockResolvedValueOnce(Response.json({
+        path: "/tmp/a%20b", content: "progress\n+- done\n", size: 17,
+        modifiedAt: "2026-11-24T00:00:00.000Z", sha256: "a".repeat(64), mediaType: "text/plain", truncated: false,
+      }));
+    vi.stubGlobal("fetch", fetchMock);
+    const caller = new AbortController();
+
+    try {
+      await expect(controller.probe(link, { maxBytes: 8_192, bypassCache, signal: caller.signal })).resolves.toMatchObject({
+        ok: true, link, text: "progress\n+- done\n", bytes: 17, truncated: false, mediaType: "text/plain",
+      });
+
+      const operationSignal = locator.mock.calls[0]?.[2];
+      expect(operationSignal).toBeInstanceOf(AbortSignal);
+      expect(operationSignal?.aborted).toBe(false);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock).toHaveBeenNthCalledWith(1,
+        "http://localhost/api/machines/remote%2Fa/sessions/session%2F1/locator?cwd=%2Frepo+hint",
+        expect.objectContaining({ signal: operationSignal }),
+      );
+      expect(fetchMock).toHaveBeenNthCalledWith(2,
+        "http://localhost/api/machines/remote%2Fa/session-artifacts/session%2F1?cwd=%2Frepo+actual&path=%2Ftmp%2Fa%2520b&mode=probe&maxBytes=8192",
+        expect.objectContaining({ signal: operationSignal }),
+      );
+      expect(fetchMock.mock.calls[1]?.[1]?.cache).toBe(expectedCache);
+    } finally {
+      controller.deselected();
+    }
+  });
+
+  it.each([
+    { status: 403, code: "denied", message: "PI WEBUI is not allowed to read this path." },
+    { status: 413, code: "too-large", message: "The linked file is larger than the 2 MiB readable limit." },
+  ])("preserves file probe $code rejections with bypass enabled", async ({ status, code, message }) => {
+    const { controller, link } = await selectFileProbeLink();
+    const fetchMock = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json({ contractVersion: 1, sessionId: "session/1", cwd: "/repo actual" }))
+      .mockResolvedValueOnce(Response.json({ error: { code, message } }, { status }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      await expect(controller.probe(link, { maxBytes: 8_192, bypassCache: true })).resolves.toMatchObject({
+        ok: false, link, text: "", bytes: 0, truncated: false, error: { code, message, status },
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(fetchMock.mock.calls[1]?.[1]?.cache).toBe("no-store");
+    } finally {
+      controller.deselected();
+    }
+  });
+
+  it.each([0, 2_097_153])("rejects file probe byte limit %i before requesting with bypass enabled", async (maxBytes) => {
+    const { controller, link } = await selectFileProbeLink();
+    const fetchMock = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", fetchMock);
+
+    try {
+      await expect(controller.probe(link, { maxBytes, bypassCache: true })).resolves.toMatchObject({
+        ok: false, error: { code: "malformed", message: "The probe byte limit is invalid." },
+      });
+      expect(fetchMock).not.toHaveBeenCalled();
+    } finally {
+      controller.deselected();
+    }
+  });
+
   it("provides selected-workspace file and terminal helpers to activity contexts", () => {
     const app = createApp();
     setAppState(app, selectedActivityState());
@@ -214,6 +404,35 @@ describe("PiWebUiApp activity rail orchestration", () => {
     expect(activityRailItems(app)).toEqual([]);
 
     openActivityRailItem(app, dashboardId, vi.fn());
+
+    expect(activeActivityId(app)).toBeUndefined();
+  });
+
+  it("retains a captured same-target dialog without re-running its tray visibility predicate", () => {
+    const app = createApp();
+    const visible = vi.fn(() => true);
+    registerActivityPlugin(app, visible);
+    setAppState(app, selectedActivityState());
+    openActivityRailItem(app, dashboardId, vi.fn());
+    visible.mockReturnValue(false).mockClear();
+
+    renderActiveActivity(app);
+    reconcileActivityRailVisibility(app);
+
+    expect(activeActivityId(app)).toBe(dashboardId);
+    expect(visible).not.toHaveBeenCalled();
+    expect(activityRailItems(app)).toEqual([]);
+  });
+
+  it("closes a captured dialog when a registry entry reuses its ID with a different instance", () => {
+    const app = createApp();
+    registerActivityPlugin(app);
+    setAppState(app, selectedActivityState());
+    openActivityRailItem(app, dashboardId, vi.fn());
+    const entries = pluginRegistry(app).getActivityRailItems();
+    vi.spyOn(pluginRegistry(app), "getActivityRailItems").mockReturnValue(entries.map((entry) => ({ ...entry })));
+
+    reconcileActivityRailVisibility(app);
 
     expect(activeActivityId(app)).toBeUndefined();
   });
@@ -333,6 +552,28 @@ function createApp(): PiWebUiApp {
   return new PiWebUiApp();
 }
 
+async function selectFileProbeLink(): Promise<{ controller: SessionLinksController; link: PluginSessionLink }> {
+  const app = createApp();
+  vi.stubGlobal("document", { baseURI: "http://localhost/" });
+  vi.spyOn(sessionsApi, "links").mockResolvedValue({
+    contractVersion: 1, sessionId: "session/1", cwd: "/repo hint", seq: 1, readRevision: 1, messageCount: 1,
+    links: [{
+      id: "file\u0000file://localhost/tmp/a%20b", target: "file://localhost/tmp/a%20b", kind: "file", occurrences: 1,
+      firstOrdinal: { message: 0, part: 0, match: 0 }, lastOrdinal: { message: 0, part: 0, match: 0 },
+      sessionId: "session/1", source: { kind: "assistant" },
+    }],
+    truncated: false, oldestScannedIndex: 0,
+  });
+  const controller: unknown = Reflect.get(app, "sessionLinks");
+  if (!(controller instanceof SessionLinksController)) throw new Error("Missing session-links controller");
+  controller.selected({ machineId: "remote/a", sessionId: "session/1", cwd: "/repo hint", selectionSeq: 1 });
+  await Promise.resolve();
+  await Promise.resolve();
+  const link = controller.snapshot().links[0];
+  if (link === undefined) throw new Error("Expected an authoritative file link");
+  return { controller, link };
+}
+
 function registerActivityPlugin(
   app: PiWebUiApp,
   visible: (context: ActivityRailContext) => boolean = () => true,
@@ -385,6 +626,19 @@ function renderActiveActivity(app: PiWebUiApp): void {
   const active = activeActivityRailItem(app);
   active.activity.render(active.context);
 }
+
+async function callSkillsDialogPromise(dialog: SkillsConfigDialog, methodName: string, ...args: readonly unknown[]): Promise<void> {
+  const method: unknown = Reflect.get(dialog, methodName);
+  if (typeof method !== "function") throw new Error(`SkillsConfigDialog.${methodName} is not callable`);
+  const result: unknown = method.call(dialog, ...args);
+  if (!(result instanceof Promise)) throw new Error(`SkillsConfigDialog.${methodName} did not return a promise`);
+  await result;
+}
+
+function isProjectManagerSkillController(value: unknown): value is { refresh: () => Promise<void> } {
+  return typeof value === "object" && value !== null && typeof Reflect.get(value, "refresh") === "function";
+}
+
 function isRuntimeContextFactory(value: unknown): value is (this: PiWebUiApp, origin: string, machineId: string) => PluginRuntimeContext {
   return typeof value === "function";
 }

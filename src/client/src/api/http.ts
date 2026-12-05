@@ -1,9 +1,20 @@
 import { resolveAppUrl } from "../appUrl";
 
 export class HttpRequestError extends Error {
-  constructor(message: string, readonly status: number) {
+  readonly code?: string;
+  readonly mutationId?: string;
+  readonly retryable?: boolean;
+
+  constructor(
+    message: string,
+    readonly status: number,
+    details: { code?: string; mutationId?: string; retryable?: boolean } = {},
+  ) {
     super(message);
     this.name = "HttpRequestError";
+    if (details.code !== undefined) this.code = details.code;
+    if (details.mutationId !== undefined) this.mutationId = details.mutationId;
+    if (details.retryable !== undefined) this.retryable = details.retryable;
   }
 }
 
@@ -39,7 +50,7 @@ export async function request<T>(
   onResponse?.(response);
   if (!response.ok) {
     const body: unknown = await response.json().catch((): unknown => ({}));
-    throw new HttpRequestError(errorMessage(body) ?? response.statusText, response.status);
+    throw new HttpRequestError(errorMessage(body) ?? response.statusText, response.status, errorDetails(body));
   }
   // Callers that did not opt into phase reporting keep the existing body
   // handling contract, including `response.json()`.
@@ -75,6 +86,18 @@ function isAbortError(error: unknown): boolean {
 function errorMessage(value: unknown): string | undefined {
   if (!isRecord(value)) return undefined;
   return typeof value["error"] === "string" ? value["error"] : undefined;
+}
+
+function errorDetails(value: unknown): { code?: string; mutationId?: string; retryable?: boolean } {
+  if (!isRecord(value)) return {};
+  const code = typeof value["code"] === "string" ? value["code"] : undefined;
+  const mutationId = typeof value["mutationId"] === "string" ? value["mutationId"] : undefined;
+  const retryable = typeof value["retryable"] === "boolean" ? value["retryable"] : undefined;
+  return {
+    ...(code === undefined ? {} : { code }),
+    ...(mutationId === undefined ? {} : { mutationId }),
+    ...(retryable === undefined ? {} : { retryable }),
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

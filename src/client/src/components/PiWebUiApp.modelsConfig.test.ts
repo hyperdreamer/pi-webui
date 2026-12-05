@@ -46,6 +46,23 @@ function wiringCatalog(): ModelTierSettingsResponse {
 }
 
 describe("PiWebUiApp navigation actions", () => {
+  it.each(["/remote/workspace", undefined])("passes the selected workspace %s into package settings", (cwd) => {
+    const app = createApp();
+    Reflect.set(app, "settingsSection", "packages");
+    setAppState(app, {
+      ...initialAppState(),
+      selectedMachine: remoteMachine,
+      ...(cwd === undefined ? {} : { selectedWorkspace: {
+        id: "workspace-a", projectId: project.id, path: cwd, label: "main",
+        isMain: true, isGitRepo: true, isGitWorktree: false,
+      } }),
+    });
+    const dialog = findTemplateContaining(renderApp(app), "<settings-dialog");
+    if (dialog === undefined) throw new Error("Settings dialog was not rendered");
+    expect(templateValueAfterMarker(dialog, ".machine=")).toBe(remoteMachine);
+    expect(templateValueAfterMarker(dialog, ".cwd=")).toBe(cwd);
+  });
+
   it("opens the project dialog from the Projects section add control", () => {
     const app = createApp();
 

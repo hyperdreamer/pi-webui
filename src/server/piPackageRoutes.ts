@@ -1,16 +1,18 @@
 import type { FastifyInstance, FastifyReply } from "fastify";
 import type { PiPackageScope } from "../shared/apiTypes.js";
 import { ActiveAgentProfileAccessError } from "./activeAgentProfileProvider.js";
-import type { PiPackageService } from "./piPackageService.js";
+import { PiPackageMutationUncoordinatedError, type PiPackageService } from "./piPackageService.js";
+import { SkillCatalogReadBlockedError, SkillCatalogMutationUnknownError, SkillCatalogInvalidationOutboxPersistenceError } from "./skills/skillCatalogInvalidationOutbox.js";
+import { normalizeRequestCwd } from "./workingDirectory.js";
 
 class PiPackageRequestValidationError extends Error {}
 
 export function registerPiPackageRoutes(app: FastifyInstance, service: PiPackageService, prefix = "/api"): void {
   const routePrefix = normalizeRoutePrefix(prefix);
 
-  app.get(`${routePrefix}/pi-packages`, async (_request, reply) => {
+  app.get<{ Querystring: { cwd?: unknown } }>(`${routePrefix}/pi-packages`, async (request, reply) => {
     try {
-      return await service.list();
+      return await service.list(requiredCwd(request.query.cwd));
     } catch (error) {
       return sendPiPackageError(reply, error);
     }
@@ -18,7 +20,8 @@ export function registerPiPackageRoutes(app: FastifyInstance, service: PiPackage
 
   app.post<{ Body: unknown }>(`${routePrefix}/pi-packages/install`, async (request, reply) => {
     try {
-      return await service.install(parseRequiredSourceRequest(request.body));
+      const body = parseRequiredSourceRequest(request.body);
+      return await service.install(requiredCwd(body["cwd"]), parseRequiredSource(body["source"]));
     } catch (error) {
       return sendPiPackageError(reply, error);
     }
@@ -27,7 +30,7 @@ export function registerPiPackageRoutes(app: FastifyInstance, service: PiPackage
   app.post<{ Body: unknown }>(`${routePrefix}/pi-packages/remove`, async (request, reply) => {
     try {
       const body = requireRequestObject(request.body);
-      return await service.remove(parseRequiredSource(body["source"]), parseOptionalScope(body["scope"]));
+      return await service.remove(requiredCwd(body["cwd"]), parseRequiredSource(body["source"]), parseOptionalScope(body["scope"]));
     } catch (error) {
       return sendPiPackageError(reply, error);
     }
@@ -35,8 +38,10 @@ export function registerPiPackageRoutes(app: FastifyInstance, service: PiPackage
 
   app.post<{ Body: unknown }>(`${routePrefix}/pi-packages/update`, async (request, reply) => {
     try {
-      const source = parseOptionalUpdateSource(request.body);
-      return source === undefined ? await service.update() : await service.update(source);
+      const body = requireRequestObject(request.body);
+      const cwd = requiredCwd(body["cwd"]);
+      const source = body["source"] === undefined ? undefined : parseRequiredSource(body["source"]);
+      return source === undefined ? await service.update(cwd) : await service.update(cwd, source);
     } catch (error) {
       return sendPiPackageError(reply, error);
     }
@@ -48,12 +53,12 @@ function normalizeRoutePrefix(prefix: string): string {
   return normalized === "" ? "/api" : normalized;
 }
 
-function parseRequiredSourceRequest(body: unknown): string {
+function parseRequiredSourceRequest(body: unknown): Record<string, unknown> {
   const request = requireRequestObject(body);
   if (request["scope"] !== undefined || request["local"] !== undefined) {
     throw new PiPackageRequestValidationError("Pi package install scope is not supported; installs use Pi's default package location");
   }
-  return parseRequiredSource(request["source"]);
+  return request;
 }
 
 function parseRequiredSource(value: unknown): string {
@@ -61,11 +66,12 @@ function parseRequiredSource(value: unknown): string {
   return value.trim();
 }
 
-function parseOptionalUpdateSource(body: unknown): string | undefined {
-  if (body === undefined) return undefined;
-  const source = requireRequestObject(body)["source"];
-  if (source === undefined) return undefined;
-  return parseRequiredSource(source);
+function requiredCwd(value: unknown): string {
+  try {
+    return normalizeRequestCwd(value);
+  } catch (error) {
+    throw new PiPackageRequestValidationError(errorMessage(error));
+  }
 }
 
 function parseOptionalScope(value: unknown): PiPackageScope | undefined {
@@ -80,6 +86,20 @@ function requireRequestObject(value: unknown): Record<string, unknown> {
 }
 
 function sendPiPackageError(reply: FastifyReply, error: unknown): FastifyReply {
+  if (error instanceof SkillCatalogReadBlockedError) {
+    return reply.code(error.statusCode).send({
+      error: error.message,
+      code: error.code,
+      ...(error.mutationId === undefined ? {} : { mutationId: error.mutationId }),
+      retryable: error.retryable,
+    });
+  }
+  if (error instanceof SkillCatalogMutationUnknownError) {
+    return reply.code(503).send({ error: error.message, code: error.code, mutationId: error.mutationId, retryable: error.retryable });
+  }
+  if (error instanceof PiPackageMutationUncoordinatedError || error instanceof SkillCatalogInvalidationOutboxPersistenceError) {
+    return reply.code(503).send({ error: error.message, code: error.code, retryable: error.retryable });
+  }
   const status = error instanceof PiPackageRequestValidationError
     ? 400
     : error instanceof ActiveAgentProfileAccessError

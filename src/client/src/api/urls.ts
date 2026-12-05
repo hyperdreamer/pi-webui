@@ -16,6 +16,11 @@ export function sessionLinksPath(machineId: string, sessionId: string, cwd: stri
   return `api/machines/${encodeURIComponent(machineId)}/sessions/${encodeURIComponent(sessionId)}/links?${params.toString()}`;
 }
 
+export function sessionSkillResourcesPath(machineId: string, sessionId: string, cwd: string): string {
+  const params = new URLSearchParams({ cwd });
+  return `api/machines/${encodeURIComponent(machineId)}/sessions/${encodeURIComponent(sessionId)}/skill-resources?${params.toString()}`;
+}
+
 export function sessionLocatorPath(machineId: string, sessionId: string, cwd: string): string {
   const params = new URLSearchParams({ cwd });
   return `api/machines/${encodeURIComponent(machineId)}/sessions/${encodeURIComponent(sessionId)}/locator?${params.toString()}`;

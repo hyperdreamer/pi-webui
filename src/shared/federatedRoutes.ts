@@ -100,6 +100,7 @@ export const FEDERATED_HTTP_ROUTES = [
   { method: "GET", path: "/sessions/:sessionId/messages" },
   { method: "GET", path: "/sessions/:sessionId/links" },
   { method: "GET", path: "/sessions/:sessionId/locator" },
+  { method: "GET", path: "/sessions/:sessionId/skill-resources" },
   { method: "GET", path: "/session-artifacts/:sessionId" },
   { method: "GET", path: "/sessions/:sessionId/notifications" },
   { method: "POST", path: "/sessions/:sessionId/notifications/dismiss" },

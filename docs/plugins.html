@@ -116,8 +116,10 @@
                 <li><strong>Browser-side integrations</strong> using documented PI WEBUI plugin context helpers.</li>
               </ul>
               <p>
-                Activity Rail activities stay in a dedicated host-owned section. Below 1181px, the same visible controls
-                are available from the compact Activity Rail drawer. For the full v1 contract and older-host compatibility
+                Activity Rail activities stay in a dedicated host-owned section. A contribution may include
+                <code>badgeLabel</code> to describe its badge accessibly; the host adds that description to the activity
+                control's accessible name only while a badge is present. Below 1181px, the same visible controls are
+                available from the compact Activity Rail drawer. For the full v1 contract and older-host compatibility
                 branch, read the <a href="plugins.md">Plugin API reference</a>.
               </p>
               <p>
@@ -357,6 +359,19 @@ After editing, check the manifest endpoint and browser-console failure cases.</c
   }
 }</code></pre>
               </div>
+
+              <h3>Session Graph</h3>
+              <p>
+                <strong>Session Graph</strong> adds a <strong>Progress graph</strong> Activity Rail activity that finds
+                linked text artifacts in the selected session and displays the newest readable graph-shaped document
+                with size, digest, source, and verification evidence. The activity appears only when a session is selected,
+                the host advertises <code>sessionLinks</code>, and the Project Manager skill is discovered. A theme-aware
+                availability dot appears when the selected session has a currently resolved graph available.
+              </p>
+              <ul>
+                <li>Plugin id: <code>session-graph</code></li>
+                <li>Activity id: <code>session.graph</code></li>
+              </ul>
 
               <h3>Updates</h3>
               <p>

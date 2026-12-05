@@ -68,6 +68,51 @@ describe("skills-config-dialog machine and workspace targeting", () => {
   });
 });
 
+describe("skills-config-dialog mutation refresh", () => {
+  it.each(["toggle", "install", "update"] as const)("notifies the host after a successful parsed %s", async (mutation) => {
+    const skillsApi = {
+      list: vi.fn().mockResolvedValue({ skills: [installedSkill] }),
+      toggle: vi.fn().mockResolvedValue({ success: true }),
+      search: vi.fn().mockResolvedValue({ results: [] }),
+      install: vi.fn().mockResolvedValue({ success: true }),
+      check: vi.fn().mockResolvedValue({ updates: [] }),
+      update: vi.fn().mockResolvedValue({ success: true, skill: installedSkill }),
+    };
+    const onSkillsChanged = vi.fn().mockResolvedValue(undefined);
+    const dialog = new SkillsConfigDialog();
+    dialog.cwd = cwd;
+    dialog.skillsApi = skillsApi;
+    Reflect.set(dialog, "onSkillsChanged", onSkillsChanged);
+
+    if (mutation === "toggle") await callDialogPromise(dialog, "toggleSkill", installedSkill);
+    else if (mutation === "install") await callDialogPromise(dialog, "installSkill", "owner/repo@testing");
+    else await callDialogPromise(dialog, "updateInstalledSkill", installedSkill);
+
+    expect(onSkillsChanged).toHaveBeenCalledOnce();
+  });
+
+  it.each(["validation", "network"] as const)("does not notify the host after a %s failure", async (failure) => {
+    const skillsApi = {
+      list: vi.fn().mockResolvedValue({ skills: [installedSkill] }),
+      toggle: vi.fn().mockResolvedValue({ success: true }),
+      search: vi.fn().mockResolvedValue({ results: [] }),
+      install: vi.fn().mockRejectedValue(new Error(`${failure} failed`)),
+      check: vi.fn().mockResolvedValue({ updates: [] }),
+      update: vi.fn().mockResolvedValue({ success: true, skill: installedSkill }),
+    };
+    const onSkillsChanged = vi.fn();
+    const dialog = new SkillsConfigDialog();
+    dialog.cwd = cwd;
+    dialog.skillsApi = skillsApi;
+    Reflect.set(dialog, "onSkillsChanged", onSkillsChanged);
+
+    await callDialogPromise(dialog, "installSkill", "owner/repo@testing");
+
+    expect(onSkillsChanged).not.toHaveBeenCalled();
+    expect(skillsApi.install).toHaveBeenCalledOnce();
+  });
+});
+
 function machine(id: string): Machine {
   return {
     id,

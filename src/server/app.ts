@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,9 +14,12 @@ import { pathAccessForCwd } from "./workspaces/effectivePathAccess.js";
 import { loadEffectiveProjectUploadsConfig } from "./workspaces/projectPiWebUiConfig.js";
 import { normalizeRequestCwd } from "./workingDirectory.js";
 import { listDirectorySuggestions } from "./projects/directorySuggestions.js";
-import { SessionDaemonClient } from "../sessiond/sessionDaemonClient.js";
+import {
+  SessionDaemonCatalogInvalidationError,
+  SessionDaemonClient,
+} from "../sessiond/sessionDaemonClient.js";
 import { registerBrowserOriginGuard } from "./http/browserOriginGuard.js";
-import { registerSessionProxyRoutes, type SessionProxyDaemon } from "./sessiond/sessionProxyRoutes.js";
+import { registerSessionProxyRoutes, type SessionProxyCatalogReadGate, type SessionProxyDaemon } from "./sessiond/sessionProxyRoutes.js";
 import { registerSessionArtifactRoutes } from "./sessionArtifactRoutes.js";
 import { sessionRouteFastifyOptions } from "./sessions/sessionRouteFastifyOptions.js";
 import { registerWorkspaceExplorerRoutes } from "./workspaceExplorerRoutes.js";
@@ -31,7 +35,7 @@ import { createSpeechTranscriptionService, type SpeechInputTranscriptionService 
 import { registerSpeechInputTranscriptionRoutes } from "./speechInput/speechInputTranscriptionRoutes.js";
 import { registerSpeechInputPolishingGatewayRoute } from "./speechInput/speechInputPolishingRoutes.js";
 import { PiWebUiPluginService } from "./piWebUiPluginService.js";
-import { createActiveProfilePiPackageService, type PiPackageService } from "./piPackageService.js";
+import { createActiveProfilePiPackageService, type PiPackageMutationCoordinator, type PiPackageService } from "./piPackageService.js";
 import { createActiveProfilePiPackagePluginsConfigService, type PiPackagePluginsConfigService } from "./piPackagePluginsConfigService.js";
 import { registerPiPackagePluginsConfigRoutes } from "./piPackagePluginsConfigRoutes.js";
 import { registerPiPackageRoutes } from "./piPackageRoutes.js";
@@ -59,6 +63,16 @@ import { registerWorkspaceTasksRoutes } from "./workspaceTasks/workspaceTasksRou
 import { registerWorkspaceTasksProxyRoutes } from "./workspaceTasks/workspaceTasksProxyRoutes.js";
 import type { HostSpeech } from "./tts/hostSpeech.js";
 import type { Project, Workspace } from "./types.js";
+import { piWebUiDataDir } from "../config.js";
+import type { ActiveAgentProfileDescriptor, SkillCatalogInvalidationRequest, SkillCatalogInvalidationResponse } from "../shared/apiTypes.js";
+import { CheckedSettingsAdapter, type CheckedSettingsAdapterContract } from "./skills/checkedSettingsAdapter.js";
+import { FileCatalogGenerationStore, type CatalogGenerationStore } from "./skills/skillCatalogGenerationStore.js";
+import {
+  SkillCatalogInvalidationOutbox,
+  type SkillCatalogInvalidationOutboxContract,
+  type SkillCatalogInvalidationRecordInspection,
+  SkillCatalogReadBlockedError,
+} from "./skills/skillCatalogInvalidationOutbox.js";
 
 export interface AppDependencies {
   projects?: ProjectService;
@@ -69,6 +83,11 @@ export interface AppDependencies {
   piWebUiPlugins?: Pick<PiWebUiPluginService, "manifest" | "plugins" | "readAsset">;
   piPackages?: PiPackageService;
   piPackagePlugins?: PiPackagePluginsConfigService;
+  /** Gateway-owned durable package mutation outbox. */
+  skillCatalogInvalidationOutbox?: SkillCatalogInvalidationOutboxContract;
+  /** Shared profile-scoped generation authority backed by PI WEBUI-managed state. */
+  catalogGenerationStore?: CatalogGenerationStore;
+  checkedSettingsAdapter?: CheckedSettingsAdapterContract;
   piWebUiStatusCache?: PiWebUiStatusCache;
   config?: PiWebUiConfigService;
   /** Shared cross-process config mutation authority; defaults to one shared lazy instance. */
@@ -85,6 +104,23 @@ export interface AppDependencies {
   bodyLimit?: number;
   /** Gateway host speech service for manual text-to-speech playback. */
   hostSpeech?: HostSpeech;
+}
+
+const CATALOG_RECOVERY_RETRY_DELAYS_MS = [1_000, 2_000, 4_000, 8_000, 16_000, 30_000] as const;
+
+interface CatalogReadSnapshot {
+  profile: ActiveAgentProfileDescriptor;
+  cwd: string;
+  generation: number;
+}
+
+class CatalogReadRequestError extends Error {
+  readonly statusCode = 400;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "CatalogReadRequestError";
+  }
 }
 
 interface LocalProjectRouteOptions {
@@ -294,6 +330,228 @@ export function createGatewayConfigComposition(
   return { coordinator, config: createFilePiWebUiConfigService({ env }, coordinator) };
 }
 
+function createCatalogReadGate(
+  profiles: ActiveAgentProfileProvider,
+  outbox: SkillCatalogInvalidationOutboxContract,
+  generations: CatalogGenerationStore,
+): SessionProxyCatalogReadGate {
+  return {
+    prepare: async (requestedCwd): Promise<CatalogReadSnapshot> => {
+      let cwd: string;
+      try {
+        cwd = normalizeRequestCwd(requestedCwd);
+      } catch (error) {
+        throw new CatalogReadRequestError(error instanceof Error ? error.message : String(error));
+      }
+      const profile = structuredClone(await requireActiveAgentProfile(profiles));
+      await drainApplicableInvalidations(profile, cwd, outbox);
+      const generation = await generations.current(profile);
+      return { profile, cwd, generation };
+    },
+    verify: async (value): Promise<void> => {
+      if (!isCatalogReadSnapshot(value)) throw new Error("Catalog read snapshot is invalid");
+      const currentProfile = await requireActiveAgentProfile(profiles);
+      if (!sameAgentProfile(currentProfile, value.profile)) {
+        throw new SkillCatalogReadBlockedError(undefined, false, "The active agent profile changed while the catalog was loading.");
+      }
+      await assertNoApplicableInvalidations(value.profile, value.cwd, outbox);
+      const generation = await generations.current(value.profile);
+      if (generation !== value.generation) {
+        throw new SkillCatalogReadBlockedError(undefined, false, "The skill catalog changed while the catalog was loading.");
+      }
+      await outbox.withCatalogReadPublication(async () => {
+        await assertNoApplicableInvalidations(value.profile, value.cwd, outbox);
+        const finalGeneration = await generations.current(value.profile);
+        if (finalGeneration !== value.generation) {
+          throw new SkillCatalogReadBlockedError(undefined, false, "The skill catalog changed while the catalog was loading.");
+        }
+      });
+    },
+  };
+}
+
+async function drainApplicableInvalidations(
+  profile: ActiveAgentProfileDescriptor,
+  cwd: string,
+  outbox: SkillCatalogInvalidationOutboxContract,
+): Promise<void> {
+  const before = await outbox.listMutations(profile);
+  if (!before.some((record) => isBlockingInvalidation(record) && appliesToWorkspace(record, cwd))) return;
+  try {
+    await outbox.drain(profile, { cwd });
+  } catch {
+    // Re-read durable state below: if acknowledgement is still pending, callers
+    // must receive the typed retryable catalog barrier rather than a transport error.
+  }
+  await assertNoApplicableInvalidations(profile, cwd, outbox);
+}
+
+async function assertNoApplicableInvalidations(
+  profile: ActiveAgentProfileDescriptor,
+  cwd: string,
+  outbox: SkillCatalogInvalidationOutboxContract,
+): Promise<void> {
+  const pending = (await outbox.listMutations(profile))
+    .filter((record) => isBlockingInvalidation(record) && appliesToWorkspace(record, cwd));
+  if (pending.length === 0) return;
+  const unresolved = pending.find((record) => record.state === "UNKNOWN_COMMITTED") ?? pending[0];
+  if (unresolved === undefined) return;
+  throw new SkillCatalogReadBlockedError(unresolved.mutationId, unresolved.state === "UNKNOWN_COMMITTED");
+}
+
+function isBlockingInvalidation(record: SkillCatalogInvalidationRecordInspection): boolean {
+  return record.state === "INVOKING" || record.state === "FLUSHED" || record.state === "UNKNOWN_COMMITTED";
+}
+
+function appliesToWorkspace(record: SkillCatalogInvalidationRecordInspection, cwd: string): boolean {
+  return record.configurationScope === "global" || record.cwd === cwd;
+}
+
+function isCatalogReadSnapshot(value: unknown): value is CatalogReadSnapshot {
+  return typeof value === "object" && value !== null
+    && Reflect.get(value, "profile") !== undefined
+    && typeof Reflect.get(value, "cwd") === "string"
+    && typeof Reflect.get(value, "generation") === "number";
+}
+
+function sameAgentProfile(left: ActiveAgentProfileDescriptor, right: ActiveAgentProfileDescriptor): boolean {
+  return left.revision === right.revision
+    && left.command === right.command
+    && left.dir === right.dir
+    && left.sessionDirEnvKeys.length === right.sessionDirEnvKeys.length
+    && left.sessionDirEnvKeys.every((key, index) => key === right.sessionDirEnvKeys[index]);
+}
+
+function createLeasedProfileProvider(source: ActiveAgentProfileProvider): {
+  provider: ActiveAgentProfileProvider;
+  withProfile<T>(profile: ActiveAgentProfileDescriptor, operation: () => Promise<T>): Promise<T>;
+} {
+  let leased: ActiveAgentProfileDescriptor | undefined;
+  let tail: Promise<void> = Promise.resolve();
+  const provider: ActiveAgentProfileProvider = {
+    getActiveAgentProfile: async () => {
+      if (leased !== undefined) {
+        const profile = leased;
+        leased = undefined;
+        return { status: "available", profile };
+      }
+      return await source.getActiveAgentProfile();
+    },
+  };
+  return {
+    provider,
+    withProfile: async (profile, operation) => {
+      const previous = tail;
+      let release!: () => void;
+      tail = new Promise<void>((resolvePromise) => { release = resolvePromise; });
+      await previous.catch(() => undefined);
+      leased = structuredClone(profile);
+      try {
+        return await operation();
+      } finally {
+        leased = undefined;
+        release();
+      }
+    },
+  };
+}
+
+function gatePiPackageService(
+  service: PiPackageService,
+  gate: SessionProxyCatalogReadGate,
+  withProfile: <T>(profile: ActiveAgentProfileDescriptor, operation: () => Promise<T>) => Promise<T>,
+): PiPackageService {
+  return {
+    list: async (cwd) => {
+      const snapshot = await gate.prepare(cwd);
+      return await withProfile(getCatalogReadProfile(snapshot), async () => {
+        const result = await service.list(cwd);
+        await gate.verify(snapshot);
+        return result;
+      });
+    },
+    install: (cwd, source) => service.install(cwd, source),
+    remove: (cwd, source, scope) => service.remove(cwd, source, scope),
+    update: (cwd, source) => service.update(cwd, source),
+  };
+}
+
+function gatePiPackagePluginsService(
+  service: PiPackagePluginsConfigService,
+  gate: SessionProxyCatalogReadGate,
+  withProfile: <T>(profile: ActiveAgentProfileDescriptor, operation: () => Promise<T>) => Promise<T>,
+): PiPackagePluginsConfigService {
+  return {
+    list: async (cwd) => {
+      const snapshot = await gate.prepare(cwd);
+      return await withProfile(getCatalogReadProfile(snapshot), async () => {
+        const result = await service.list(cwd);
+        await gate.verify(snapshot);
+        return result;
+      });
+    },
+    mutate: (request) => service.mutate(request),
+  };
+}
+
+function getCatalogReadProfile(snapshot: unknown): ActiveAgentProfileDescriptor {
+  if (!isCatalogReadSnapshot(snapshot)) throw new Error("Catalog read snapshot is invalid");
+  return snapshot.profile;
+}
+
+async function acknowledgeCatalogMutation(
+  daemon: SessionProxyDaemon,
+  request: SkillCatalogInvalidationRequest,
+): Promise<SkillCatalogInvalidationResponse> {
+  if (daemon.acknowledgeSkillCatalogMutation !== undefined) return await daemon.acknowledgeSkillCatalogMutation(request);
+  const response = await daemon.request("POST", "/skills/catalog-generation", request);
+  let value: unknown;
+  try {
+    value = response.body === "" ? undefined : JSON.parse(response.body);
+  } catch {
+    throw new SessionDaemonCatalogInvalidationError("session daemon catalog invalidation response was not valid JSON", { statusCode: response.statusCode });
+  }
+  if (response.statusCode < 200 || response.statusCode >= 300) {
+    const detail = isRecord(value) ? value : {};
+    throw new SessionDaemonCatalogInvalidationError(
+      typeof detail["error"] === "string" ? detail["error"] : `session daemon catalog invalidation request returned HTTP ${String(response.statusCode)}`,
+      {
+        statusCode: response.statusCode,
+        ...(typeof detail["code"] === "string" ? { code: detail["code"] } : {}),
+        mutationId: typeof detail["mutationId"] === "string" ? detail["mutationId"] : request.mutationId,
+        ...(typeof detail["retryable"] === "boolean" ? { retryable: detail["retryable"] } : {}),
+      },
+    );
+  }
+  if (!isRecord(value) || value["mutationId"] !== request.mutationId) throw new Error("session daemon catalog invalidation response was invalid");
+  if (value["acknowledged"] === true
+    && typeof value["catalogGeneration"] === "number"
+        && Number.isSafeInteger(value["catalogGeneration"])) {
+    return {
+      acknowledged: true,
+      mutationId: request.mutationId,
+      catalogGeneration: value["catalogGeneration"],
+    };
+  }
+  if (value["acknowledged"] === false
+    && value["pending"] === true
+    && value["retryable"] === true
+    && value["code"] === "SKILLS_CATALOG_MUTATION_PENDING") {
+    return {
+      acknowledged: false,
+      mutationId: request.mutationId,
+      pending: true,
+      retryable: true,
+      code: "SKILLS_CATALOG_MUTATION_PENDING",
+    };
+  }
+  throw new Error("session daemon catalog invalidation response was invalid");
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInstance> {
   const app = Fastify({
     logger: deps.logger ?? true,
@@ -330,13 +588,102 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   const workspaceTasksWorkspacePathGate = new WorkspaceTasksWorkspacePathGate(workspaceTasks.registry, workspaceTasks.workspaceMutations);
   const readConfig = () => readEffectiveConfig(configService);
   const sessionDaemon = deps.sessionDaemon ?? new SessionDaemonClient();
+  let sessionDaemonConnected = false;
   const agentProfileProvider = deps.agentProfileProvider ?? new SessionDaemonActiveAgentProfileProvider(sessionDaemon);
+  const catalogProfileProvider = agentProfileProvider;
+  const checkedSettingsAdapter = deps.checkedSettingsAdapter ?? new CheckedSettingsAdapter();
+  // The package service owns and checks the SettingsManager flush inside mutate.
+  // The outbox uses this adapter for fresh durable evidence observations.
+  const settingsObservationAdapter = {
+    flushChecked: () => Promise.resolve(),
+    observeChecked: (scope: "global" | "project", cwd: string, agentDir: string) => checkedSettingsAdapter.observeChecked(scope, cwd, agentDir),
+  };
+  const catalogGenerationStore = deps.catalogGenerationStore ?? new FileCatalogGenerationStore({
+    dataDir: piWebUiDataDir(),
+    checkedSettingsAdapter,
+  });
+  const catalogOutbox = deps.skillCatalogInvalidationOutbox ?? new SkillCatalogInvalidationOutbox({
+    dataDir: piWebUiDataDir(),
+    checkedSettingsAdapter: settingsObservationAdapter,
+    acknowledge: async (request) => {
+      try {
+        return await acknowledgeCatalogMutation(sessionDaemon, request);
+      } catch (error) {
+        if (!isRecord(error) || typeof error["statusCode"] !== "number") sessionDaemonConnected = false;
+        throw error;
+      }
+    },
+  });
+  const catalogReadGate = createCatalogReadGate(catalogProfileProvider, catalogOutbox, catalogGenerationStore);
+  let catalogRecoveryTimer: ReturnType<typeof setTimeout> | undefined;
+  let catalogRecoveryAttempt = 0;
+  let catalogRecoveryRunning = false;
+  let catalogRecoveryDisposed = false;
+  const clearCatalogRecoveryTimer = (): void => {
+    if (catalogRecoveryTimer === undefined) return;
+    clearTimeout(catalogRecoveryTimer);
+    catalogRecoveryTimer = undefined;
+  };
+  const scheduleCatalogRecovery = (): void => {
+    if (catalogRecoveryDisposed || catalogRecoveryTimer !== undefined) return;
+    const attempt = Math.min(catalogRecoveryAttempt, CATALOG_RECOVERY_RETRY_DELAYS_MS.length - 1);
+    const delayMs = CATALOG_RECOVERY_RETRY_DELAYS_MS[attempt] ?? 30_000;
+    catalogRecoveryAttempt = Math.min(attempt + 1, CATALOG_RECOVERY_RETRY_DELAYS_MS.length - 1);
+    const timer = setTimeout(() => {
+      catalogRecoveryTimer = undefined;
+      void runCatalogRecovery();
+    }, delayMs);
+    timer.unref();
+    catalogRecoveryTimer = timer;
+  };
+  const runCatalogRecovery = async (): Promise<void> => {
+    if (catalogRecoveryDisposed || catalogRecoveryRunning) return;
+    catalogRecoveryRunning = true;
+    try {
+      if (!await catalogOutbox.hasUnresolvedMutations()) {
+        catalogRecoveryAttempt = 0;
+        clearCatalogRecoveryTimer();
+        return;
+      }
+      const recoveryProfile = await requireActiveAgentProfile(agentProfileProvider);
+      await catalogOutbox.drain(recoveryProfile);
+      catalogRecoveryAttempt = 0;
+      clearCatalogRecoveryTimer();
+    } catch (error) {
+      app.log.warn({ err: error }, "failed to recover skill catalog invalidations");
+      scheduleCatalogRecovery();
+    } finally {
+      catalogRecoveryRunning = false;
+    }
+  };
+  let packageMutationTail: Promise<void> = Promise.resolve();
+  const packageMutationCoordinator: PiPackageMutationCoordinator = {
+    executeMutation: async ({ identity, prepare, mutate }) => {
+      const previous = packageMutationTail;
+      let release!: () => void;
+      packageMutationTail = new Promise<void>((resolvePromise) => { release = resolvePromise; });
+      await previous.catch(() => undefined);
+      try {
+        const prepared = await prepare();
+        return await catalogOutbox.executeMutation({
+          identity: { ...identity, mutationId: randomUUID() },
+          mutate: () => mutate(prepared),
+        });
+      } finally {
+        release();
+      }
+    },
+  };
+  void runCatalogRecovery();
   const piWebUiPlugins = deps.piWebUiPlugins ?? new PiWebUiPluginService({
     configProvider: readConfig,
     agentDirProvider: async () => (await requireActiveAgentProfile(agentProfileProvider)).dir,
   });
-  const piPackages = deps.piPackages ?? createActiveProfilePiPackageService(agentProfileProvider);
-  const piPackagePlugins = deps.piPackagePlugins ?? createActiveProfilePiPackagePluginsConfigService(agentProfileProvider);
+  const catalogProfileLease = createLeasedProfileProvider(catalogProfileProvider);
+  const piPackages = deps.piPackages ?? createActiveProfilePiPackageService(catalogProfileLease.provider, packageMutationCoordinator);
+  const piPackagePlugins = deps.piPackagePlugins ?? createActiveProfilePiPackagePluginsConfigService(catalogProfileLease.provider, packageMutationCoordinator);
+  const gatedPiPackages = gatePiPackageService(piPackages, catalogReadGate, (profile, operation) => catalogProfileLease.withProfile(profile, operation));
+  const gatedPiPackagePlugins = gatePiPackagePluginsService(piPackagePlugins, catalogReadGate, (profile, operation) => catalogProfileLease.withProfile(profile, operation));
   const piWebUiStatusCache = deps.piWebUiStatusCache ?? createPiWebUiStatusCache(
     async ({ force }) => {
       const activeAgentProfile = await agentProfileProvider.getActiveAgentProfile();
@@ -374,10 +721,10 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   app.get("/api/pi-webui/runtime", async () => getPiWebUiRuntime(sessionDaemon));
   app.get("/api/plugins", async (_request, reply) => withProfileDependency(reply, () => piWebUiPlugins.plugins()));
   app.get("/api/machines/local/plugins", async (_request, reply) => withProfileDependency(reply, () => piWebUiPlugins.plugins()));
-  registerPiPackageRoutes(app, piPackages);
-  registerPiPackageRoutes(app, piPackages, "/api/machines/local");
-  registerPiPackagePluginsConfigRoutes(app, piPackagePlugins);
-  registerPiPackagePluginsConfigRoutes(app, piPackagePlugins, "/api/machines/local");
+  registerPiPackageRoutes(app, gatedPiPackages);
+  registerPiPackageRoutes(app, gatedPiPackages, "/api/machines/local");
+  registerPiPackagePluginsConfigRoutes(app, gatedPiPackagePlugins);
+  registerPiPackagePluginsConfigRoutes(app, gatedPiPackagePlugins, "/api/machines/local");
   const invalidatingConfigService = invalidatePiWebUiStatusOnWrite(configService, piWebUiStatusCache);
   const guardedConfigService = workspaceTasksGlobalMutationGate.decorate(invalidatingConfigService);
   registerConfigRoutes(app, guardedConfigService);
@@ -408,8 +755,18 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   registerLocalProjectRoutes(app, projects, workspaces, "/api", { config: configService });
   registerLocalProjectRoutes(app, projects, workspaces, "/api/machines/local", { config: configService });
 
-  registerSessionProxyRoutes(app, sessionDaemon);
-  registerSessionProxyRoutes(app, sessionDaemon, "/api/machines/local");
+  const onSessionDaemonConnected = (): void => {
+    if (sessionDaemonConnected) return;
+    sessionDaemonConnected = true;
+    void runCatalogRecovery();
+  };
+  const sessionProxyOptions = {
+    catalogReadGate,
+    onSessionDaemonConnected,
+    onSessionDaemonUnavailable: () => { sessionDaemonConnected = false; },
+  };
+  registerSessionProxyRoutes(app, sessionDaemon, "/api", sessionProxyOptions);
+  registerSessionProxyRoutes(app, sessionDaemon, "/api/machines/local", sessionProxyOptions);
   registerSessionArtifactRoutes(app, projects, workspaces, sessionDaemon, configService, ["/api", "/api/machines/local"]);
   registerWorkspaceExplorerRoutes(app, projects, workspaces, "/api", { config: configService, taskPathGate: workspaceTasksWorkspacePathGate, taskFiles: workspaceTasks.workspaceFiles });
   registerWorkspaceExplorerRoutes(app, projects, workspaces, "/api/machines/local", { config: configService, taskPathGate: workspaceTasksWorkspacePathGate, taskFiles: workspaceTasks.workspaceFiles });
@@ -429,7 +786,12 @@ export async function buildApp(deps: AppDependencies = {}): Promise<FastifyInsta
   registerLocalFileSuggestionRoutes(app, projects, workspaces, "/api/machines/local", { config: configService });
 
   registerTtsRoutes(app, hostSpeech);
-  app.addHook("onClose", () => hostSpeech.close());
+  app.addHook("onClose", () => {
+    catalogRecoveryDisposed = true;
+    clearCatalogRecoveryTimer();
+    catalogOutbox.dispose();
+    return hostSpeech.close();
+  });
 
   registerWorkspaceTasksProxyRoutes(app, machines);
   registerMachineProxyRoutes(app, machines);

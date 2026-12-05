@@ -2,6 +2,7 @@ import type { AuthProviderOption, CommandOption, CommandResult, FileContentRespo
 import type { LearnedSkill, MemoryEntry, SessionExtensionEntry, SessionModelPolicyResponse } from "../../shared/apiTypes";
 import type { ChatLine } from "./components/shared";
 import type { QualifiedContributionId } from "./plugins/ids";
+import type { PluginSessionGraphAvailability } from "../../plugin-api";
 import type { SelectedSessionNotificationInbox } from "./sessionNotifications";
 import type { WorkspaceUploadBatchState } from "./workspaceUploadState";
 
@@ -84,6 +85,7 @@ export interface AppState {
   selectedProject: Project | undefined;
   selectedWorkspace: Workspace | undefined;
   selectedSession: SessionInfo | undefined;
+  sessionGraphResolution?: PluginSessionGraphAvailability;
   status: SessionStatus | undefined;
   activity: SessionActivity | undefined;
   /** Thinking levels available for the selected session's current model. */

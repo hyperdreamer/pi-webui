@@ -6,6 +6,7 @@ export interface ActivityRailDisplayItem {
   title: string;
   icon: TemplateResult;
   badge?: string | number | TemplateResult | undefined;
+  badgeLabel?: string;
 }
 
 export type ActivityRailErrorPhase = "visible" | "badge" | "render";
@@ -51,6 +52,7 @@ export function visibleActivityRailItems(
       title: contribution.title,
       icon: contribution.icon,
       badge,
+      ...(contribution.badgeLabel === undefined ? {} : { badgeLabel: contribution.badgeLabel }),
     });
   }
 

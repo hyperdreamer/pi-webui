@@ -25,6 +25,13 @@ const unpinResponseBody = { ...pinResponseBody, pinned: false };
 const pinnedSessionResponseBodies: Readonly<Record<string, unknown>> = {
   "sessionsApi.pin": pinResponseBody,
   "sessionsApi.unpin": unpinResponseBody,
+  "sessionsApi.skillResources": {
+    sessionId: "s 1",
+    runtimeGeneration: 0,
+    runtimeStatus: "absent",
+    ready: false,
+    skills: [],
+  },
 };
 
 beforeEach(() => {
@@ -254,7 +261,7 @@ describe("federated route contract", () => {
     vi.stubGlobal("document", { baseURI: "https://pi.example.test/nested/pi-webui/" });
 
     expect(MACHINE_SCOPED_CLIENT_APIS.sessionsApi).toBe(sessionsApi);
-    expect(Object.keys(FEDERATED_ROUTE_SCENARIOS.sessionsApi)).toHaveLength(64);
+    expect(Object.keys(FEDERATED_ROUTE_SCENARIOS.sessionsApi)).toHaveLength(65);
 
     await runFederatedRouteScenarios({
       apis: { sessionsApi: MACHINE_SCOPED_CLIENT_APIS.sessionsApi },
@@ -501,7 +508,7 @@ describe("federated route contract", () => {
     // own shape. The row total itself is counted from the registry, so this pins execution rather
     // than restating a literal.
     const registryRowCount = scenarioRegistryRowCount(FEDERATED_ROUTE_SCENARIOS);
-    expect(registryRowCount).toBe(133);
+    expect(registryRowCount).toBe(134);
     expect(vi.mocked(fetch).mock.calls).toHaveLength(registryRowCount);
 
     const observedRoutes = uniqueHttpRoutes(

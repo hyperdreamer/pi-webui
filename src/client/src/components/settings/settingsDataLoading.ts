@@ -42,13 +42,13 @@ export async function loadGatewaySettingsData(loaders: GatewaySettingsLoaders): 
   return result;
 }
 
-export async function loadPiPackagesData(target: PiPackageTargetContext, loadPackages: (targetId: string) => Promise<PiPackagesResponse>, support?: PiPackageManagementSupport): Promise<PiPackagesLoadResult> {
+export async function loadPiPackagesData(target: PiPackageTargetContext, cwd: string, loadPackages: (cwd: string, targetId: string) => Promise<PiPackagesResponse>, support?: PiPackageManagementSupport): Promise<PiPackagesLoadResult> {
   if (isPiPackageManagementUnsupported(support)) {
     return { error: support.message ?? `Pi package management is not available on ${piPackageTargetLabel(target)}.`, skipped: true };
   }
 
   try {
-    return { packagesResponse: await loadPackages(target.id), error: "" };
+    return { packagesResponse: await loadPackages(cwd, target.id), error: "" };
   } catch (error) {
     return { error: `Failed to load Pi packages from ${piPackageTargetLabel(target)}: ${friendlyPiPackageErrorMessage(errorMessage(error), target)}` };
   }

@@ -1,6 +1,10 @@
 import { readFile, writeFile } from "node:fs/promises";
+import { resolve } from "node:path";
 import { DefaultResourceLoader, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import type {
+  ActiveAgentProfileDescriptor,
+  SkillCatalogInvalidationRequest,
+  SkillCatalogInvalidationResponse,
   SkillInstallRequest,
   SkillInstallScope,
   SkillInfo,
@@ -15,6 +19,9 @@ import type {
 import { annotateSkillsWithInstallInfo } from "./skillLock.js";
 import { runNpx, type RunNpxOptions, type RunNpxResult } from "./runNpx.js";
 import { buildSkillUpdateArgs, checkSkillUpdates, type SkillUpdateCheckOptions } from "./skillUpdates.js";
+import { canonicalJson, type CheckedSettingsAdapterContract } from "./checkedSettingsAdapter.js";
+import { CatalogGenerationConflictError, parseSkillCatalogInvalidationRequest, type CatalogGenerationStore } from "./skillCatalogGenerationStore.js";
+import { normalizeRequestCwd } from "../workingDirectory.js";
 
 const ANSI_RE = new RegExp(`${String.fromCharCode(27)}\\[[0-9;]*m`, "gu");
 const DEFAULT_SEARCH_LIMIT = 50;
@@ -41,8 +48,37 @@ interface SkillsApiResponse {
 export class SkillsConfigRequestError extends Error {}
 export class SkillsConfigNotFoundError extends Error {}
 
+export class SkillsCatalogSupersededError extends Error {
+  static readonly code = "SKILLS_CATALOG_SUPERSEDED";
+  readonly code = SkillsCatalogSupersededError.code;
+  readonly retryable = true;
+  readonly statusCode = 503;
+
+  constructor() {
+    super("A newer skill catalog read replaced this request");
+    this.name = "SkillsCatalogSupersededError";
+  }
+}
+
+interface CatalogReadWaiter {
+  resolve(value: SkillsResponse): void;
+  reject(error: unknown): void;
+  signal?: AbortSignal;
+  onAbort?: () => void;
+}
+
+interface CatalogRead {
+  key: string;
+  cwd: string;
+  generation: number;
+  waiters: Set<CatalogReadWaiter>;
+}
+
 export interface SkillsConfigServiceDependencies {
   agentDir: string;
+  profileIdentity: ActiveAgentProfileDescriptor;
+  generationStore: CatalogGenerationStore;
+  checkedSettingsAdapter: CheckedSettingsAdapterContract;
   loadSkills?: SkillLoader;
   runNpx?: NpxRunner;
   fetcher?: Fetcher;
@@ -61,6 +97,8 @@ export class SkillsConfigService {
   private readonly fetcher: Fetcher;
   private readonly skillsApiBase: string;
   private readonly githubToken: string | undefined;
+  private activeRead: CatalogRead | undefined;
+  private pendingRead: CatalogRead | undefined;
 
   constructor(private readonly dependencies: SkillsConfigServiceDependencies) {
     this.loadResourceSkills = dependencies.loadSkills ?? loadSkillsWithResourceLoader;
@@ -70,13 +108,52 @@ export class SkillsConfigService {
     this.githubToken = dependencies.githubToken;
   }
 
-  async list(cwd: string): Promise<SkillsResponse> {
-    return { skills: await this.loadedSkills(requireCwd(cwd)) };
+  async list(cwd: string, signal?: AbortSignal): Promise<SkillsResponse> {
+    const normalizedCwd = resolve(requireCwd(cwd));
+    const generation = await this.dependencies.generationStore.current(this.dependencies.profileIdentity);
+    if (signal?.aborted === true) throw abortError(signal);
+    const key = JSON.stringify([this.dependencies.agentDir, normalizedCwd, generation]);
+
+    return await new Promise<SkillsResponse>((resolveResult, rejectResult) => {
+      const waiter: CatalogReadWaiter = {
+        resolve: resolveResult,
+        reject: rejectResult,
+        ...(signal === undefined ? {} : { signal }),
+      };
+      const active = this.activeRead;
+      if (active?.key === key) {
+        this.addCatalogWaiter(active, waiter);
+        return;
+      }
+      const pending = this.pendingRead;
+      if (pending?.key === key) {
+        this.addCatalogWaiter(pending, waiter);
+        return;
+      }
+
+      const read: CatalogRead = { key, cwd: normalizedCwd, generation, waiters: new Set() };
+      this.addCatalogWaiter(read, waiter);
+      if (this.activeRead === undefined) {
+        this.startCatalogRead(read);
+        return;
+      }
+      if (this.pendingRead !== undefined) {
+        const displaced = this.pendingRead;
+        this.pendingRead = undefined;
+        this.settleCatalogRead(displaced, undefined, { error: new SkillsCatalogSupersededError() });
+      }
+      this.pendingRead = read;
+    });
+  }
+
+  async acknowledgeCatalogInvalidation(value: unknown): Promise<SkillCatalogInvalidationResponse> {
+    const request = requireInvalidationRequest(value, this.dependencies.profileIdentity);
+    return await this.dependencies.generationStore.acknowledge(request);
   }
 
   async toggle(value: unknown): Promise<SkillMutationResponse> {
     const request = parseSkillToggleRequest(value);
-    const skill = (await this.loadedSkills(request.cwd)).find((item) => item.filePath === request.filePath);
+    const skill = (await this.list(request.cwd)).skills.find((item) => item.filePath === request.filePath);
     if (skill === undefined) throw new SkillsConfigNotFoundError("Skill not found in the selected workspace");
     if (!isSkillMarkdownPath(skill.filePath)) throw new SkillsConfigRequestError("Only SKILL.md files can be toggled");
 
@@ -89,6 +166,7 @@ export class SkillsConfigService {
     }
 
     await writeFile(skill.filePath, updateDisableModelInvocation(content, request.disableModelInvocation), "utf8");
+    await this.advanceMutationGeneration();
     return { success: true };
   }
 
@@ -127,15 +205,16 @@ export class SkillsConfigService {
       if (!/Installation complete|Installed \d+ skill/u.test(output)) {
         throw new Error(output.slice(-300) || "Install failed");
       }
-      return { success: true };
     } catch (error) {
       throw new Error(npxErrorMessage(error), { cause: error });
     }
+    await this.advanceMutationGeneration();
+    return { success: true };
   }
 
   async check(value: unknown): Promise<SkillsCheckResponse> {
     const request = parseSkillCheckRequest(value);
-    const installs = (await this.loadedSkills(request.cwd))
+    const installs = (await this.list(request.cwd)).skills
       .flatMap((skill) => skill.install === undefined ? [] : [skill.install])
       .filter((install) => request.package === undefined || (install.package === request.package && install.scope === request.scope));
 
@@ -147,31 +226,87 @@ export class SkillsConfigService {
 
   async update(value: unknown): Promise<SkillUpdateResponse> {
     const request = parseSkillUpdateRequest(value);
-    const skills = await this.loadedSkills(request.cwd);
+    const skills = (await this.list(request.cwd)).skills;
     const skill = skills.find((item) => item.install?.package === request.package && item.install.scope === request.scope);
     if (skill?.install === undefined) throw new SkillsConfigNotFoundError("Installed skill not found");
     if (!skill.install.canCheckForUpdates) throw new SkillsConfigRequestError("This skill cannot be updated automatically");
 
+    let output: string;
     try {
-      const { stdout, stderr } = await this.npx(buildSkillUpdateArgs(skill.install), {
+      const result = await this.npx(buildSkillUpdateArgs(skill.install), {
         timeout: 60_000,
         ...(request.scope === "project" ? { cwd: request.cwd } : {}),
         env: { ...process.env, FORCE_COLOR: "0" },
       });
-      const updatedSkill = (await this.loadedSkills(request.cwd)).find((item) => item.install?.package === request.package && item.install.scope === request.scope);
-      return {
-        success: true,
-        ...(updatedSkill === undefined ? {} : { skill: updatedSkill }),
-        output: `${stdout}${stderr}`.slice(-500),
-      };
+      output = `${result.stdout}${result.stderr}`;
     } catch (error) {
       throw new Error(npxErrorMessage(error), { cause: error });
     }
+    await this.advanceMutationGeneration();
+    const updatedSkills = (await this.list(request.cwd)).skills;
+    const updatedSkill = updatedSkills.find((item) => item.install?.package === request.package && item.install.scope === request.scope);
+    return {
+      success: true,
+      ...(updatedSkill === undefined ? {} : { skill: updatedSkill }),
+      output: output.slice(-500),
+    };
   }
 
   private async loadedSkills(cwd: string): Promise<SkillInfo[]> {
     const skills = await this.loadResourceSkills(cwd, this.dependencies.agentDir);
     return annotateSkillsWithInstallInfo(skills, { cwd, agentDir: this.dependencies.agentDir });
+  }
+
+  private async advanceMutationGeneration(): Promise<void> {
+    await this.dependencies.generationStore.advanceDirectMutation(this.dependencies.profileIdentity);
+  }
+
+  private addCatalogWaiter(read: CatalogRead, waiter: CatalogReadWaiter): void {
+    if (waiter.signal?.aborted === true) {
+      waiter.reject(abortError(waiter.signal));
+      return;
+    }
+    read.waiters.add(waiter);
+    if (waiter.signal === undefined) return;
+    waiter.onAbort = () => {
+      if (!read.waiters.delete(waiter)) return;
+      settleCatalogWaiter(waiter, undefined, abortError(waiter.signal));
+      if (this.pendingRead === read && read.waiters.size === 0) this.pendingRead = undefined;
+    };
+    waiter.signal.addEventListener("abort", waiter.onAbort, { once: true });
+    if (isSignalAborted(waiter.signal)) waiter.onAbort();
+  }
+
+  private startCatalogRead(read: CatalogRead): void {
+    this.activeRead = read;
+    void this.executeCatalogRead(read);
+  }
+
+  private async executeCatalogRead(read: CatalogRead): Promise<void> {
+    let skills: SkillInfo[] | undefined;
+    let failure: { error: unknown } | undefined;
+    try {
+      skills = await this.loadedSkills(read.cwd);
+      const currentGeneration = await this.dependencies.generationStore.current(this.dependencies.profileIdentity);
+      if (currentGeneration !== read.generation) throw new SkillsCatalogSupersededError();
+    } catch (error) {
+      failure = { error };
+    }
+
+    if (this.activeRead === read) this.activeRead = undefined;
+    this.settleCatalogRead(read, failure === undefined && skills !== undefined ? { skills } : undefined, failure);
+    const next = this.pendingRead;
+    this.pendingRead = undefined;
+    if (next !== undefined && next.waiters.size > 0) this.startCatalogRead(next);
+  }
+
+  private settleCatalogRead(read: CatalogRead, result: SkillsResponse | undefined, failure: { error: unknown } | undefined): void {
+    for (const waiter of [...read.waiters]) {
+      read.waiters.delete(waiter);
+      if (waiter.signal?.aborted === true) settleCatalogWaiter(waiter, undefined, abortError(waiter.signal));
+      else if (failure !== undefined) settleCatalogWaiter(waiter, undefined, failure.error);
+      else if (result !== undefined) settleCatalogWaiter(waiter, result, undefined);
+    }
   }
 
   private skillUpdateCheckOptions(): SkillUpdateCheckOptions {
@@ -283,6 +418,39 @@ function parseSkillUpdateRequest(value: unknown): Required<Pick<SkillUpdateReque
     package: requiredString(record, "package"),
     scope,
   };
+}
+
+function isSignalAborted(signal: AbortSignal): boolean {
+  return signal.aborted;
+}
+
+function abortError(signal?: AbortSignal): Error {
+  const reason: unknown = signal?.reason;
+  return reason instanceof Error ? reason : new DOMException("The operation was aborted", "AbortError");
+}
+
+function settleCatalogWaiter(waiter: CatalogReadWaiter, value: SkillsResponse | undefined, error: unknown): void {
+  if (waiter.signal !== undefined && waiter.onAbort !== undefined) {
+    waiter.signal.removeEventListener("abort", waiter.onAbort);
+    delete waiter.onAbort;
+  }
+  if (error !== undefined) waiter.reject(error);
+  else if (value !== undefined) waiter.resolve(value);
+}
+
+function requireInvalidationRequest(value: unknown, activeProfile: ActiveAgentProfileDescriptor): SkillCatalogInvalidationRequest {
+  const request = parseSkillCatalogInvalidationRequest(value);
+  if (canonicalJson(request.profileIdentity) !== canonicalJson(activeProfile)) {
+    throw new CatalogGenerationConflictError("SKILLS_CATALOG_MUTATION_ID_CONFLICT", "Catalog invalidation profile does not match the active session daemon profile");
+  }
+  let canonicalCwd: string;
+  try {
+    canonicalCwd = normalizeRequestCwd(request.cwd);
+  } catch (error) {
+    throw new CatalogGenerationConflictError("SKILLS_CATALOG_MUTATION_ID_CONFLICT", errorMessage(error));
+  }
+  if (canonicalCwd !== request.cwd) throw new CatalogGenerationConflictError("SKILLS_CATALOG_MUTATION_ID_CONFLICT", "Catalog invalidation cwd must be canonical");
+  return request;
 }
 
 function requireCwd(cwd: string): string {

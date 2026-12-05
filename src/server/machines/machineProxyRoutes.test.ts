@@ -82,6 +82,7 @@ describe("machine proxy route budgets", () => {
     expect(calls["/package-plugins"]?.timeoutMs).toBe(PI_PACKAGE_PLUGINS_OPERATION_PROXY_TIMEOUT_MS);
     expect(calls["/pi-packages/install"]?.timeoutMs).toBe(PI_PACKAGE_MUTATION_PROXY_TIMEOUT_MS);
     expect(calls["/sessions/tree/navigate"]?.timeoutMs).toBe(SESSION_TREE_NAVIGATION_PROXY_TIMEOUT_MS);
+    expect(calls["/sessions/:sessionId/skill-resources"]?.signal).toBeInstanceOf(AbortSignal);
     // The stored machine value reaches ordinary reads and the move route, which has
     // no operation override left.
     expect(calls["/projects"]?.timeoutMs).toBe(90_000);
@@ -423,8 +424,9 @@ async function proxyEachRouteWithStoredTimeout(storedTimeoutMs: number): Promise
 
   await invoke(routeSpec("POST", "/skills/search"), `/api/machines/${REMOTE_MACHINE_ID}/skills/search`, { query: "remote" });
   await invoke(routeSpec("POST", "/package-plugins"), `/api/machines/${REMOTE_MACHINE_ID}/package-plugins`, { cwd: "/repo", source: "npm:@acme/tools", action: "disable" });
-  await invoke(routeSpec("POST", "/pi-packages/install"), `/api/machines/${REMOTE_MACHINE_ID}/pi-packages/install`, { source: "npm:@acme/tools" });
+  await invoke(routeSpec("POST", "/pi-packages/install"), `/api/machines/${REMOTE_MACHINE_ID}/pi-packages/install`, { cwd: "/repo", source: "npm:@acme/tools" });
   await invoke(routeSpec("POST", "/sessions/:sessionId/tree/navigate"), `/api/machines/${REMOTE_MACHINE_ID}/sessions/session-1/tree/navigate`, { cwd: "/repo", targetId: "entry-1" });
+  await invoke(routeSpec("GET", "/sessions/:sessionId/skill-resources"), `/api/machines/${REMOTE_MACHINE_ID}/sessions/session-1/skill-resources?cwd=%2Frepo`, undefined);
   await invoke(WORKSPACE_TASKS_FEDERATED_HTTP_ROUTES[2], `/api/machines/${REMOTE_MACHINE_ID}/projects/project-1/workspaces/workspace-1/workspace-tasks/move`, moveTaskRequest());
   await invoke(routeSpec("GET", "/projects"), `/api/machines/${REMOTE_MACHINE_ID}/projects`, undefined);
   await invoke(routeSpec("GET", "/config"), `/api/machines/${REMOTE_MACHINE_ID}/config`, undefined);

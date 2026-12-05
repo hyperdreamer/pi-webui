@@ -1,20 +1,27 @@
 import type {
   ActivityRailContext,
-  PluginSessionArtifactResult,
+  PluginSessionGraphAvailability,
+  PluginSessionGraphResolution,
   PluginSessionLink,
-  PluginSessionLinkSnapshot,
-  PluginSessionLinks,
 } from "@hyperdreamer/pi-webui/plugin-api";
-import { createCachedGraphResolver, resolveLatestGraph, type GraphResolution } from "./graphResolver.js";
 
 export const sessionLinkedGraphTagName = "session-linked-graph";
+
+type GraphResolution = PluginSessionGraphResolution;
 
 interface ElementState {
   readonly kind: "idle" | "loading" | "empty" | "ready" | "error" | "incomplete";
   readonly resolution?: GraphResolution;
   readonly message?: string;
-  readonly incompleteReason?: PluginSessionLinkSnapshot["incompleteReason"];
+  readonly incompleteReason?: GraphResolution["incompleteReason"] | "scan-budget" | "journal-overflow";
   readonly incompleteSnapshot?: boolean;
+}
+
+interface PreservedView {
+  readonly graphKey: string | undefined;
+  readonly focusedAction: string | undefined;
+  readonly scrollLeft: number;
+  readonly preScrollLeft: number;
 }
 
 export function defineSessionLinkedGraphElement(): void {
@@ -34,16 +41,8 @@ const BaseElement: typeof HTMLElement = typeof HTMLElement === "undefined" ? noo
 
 class SessionLinkedGraphElement extends BaseElement {
   private contextValue: ActivityRailContext | undefined;
-  private service: PluginSessionLinks | undefined;
-  private unsubscribe: (() => void) | undefined;
-  private snapshotValue: PluginSessionLinkSnapshot | undefined;
-  private state: ElementState = { kind: "idle" };
-  private connected = false;
-  private operationRevision = 0;
-  private operationController: AbortController | undefined;
-  private refreshGeneration = 0;
-  private refreshInFlightToken: number | undefined;
-  private readonly classificationCache = new Map<string, { text: string; signals: number }>();
+  private state: ElementState = stateForAvailability(undefined);
+  private renderedGraphKey: string | undefined;
   private readonly root: ShadowRoot;
 
   constructor() {
@@ -52,178 +51,50 @@ class SessionLinkedGraphElement extends BaseElement {
   }
 
   set context(value: ActivityRailContext | undefined) {
-    const previousSessionId = this.contextSessionId();
-    // Tests and older hosts may omit machine from the runtime context.
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-    const previousMachineId = this.contextValue?.machine?.id;
-    const nextService = value?.sessionLinks;
-    const identityChanged = nextService !== this.service;
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-    const selectionChanged = previousSessionId !== selectedSessionId(value) || previousMachineId !== value?.machine?.id;
+    const previous = this.captureView();
     this.contextValue = value;
-    if (!identityChanged && !selectionChanged) {
-      this.render();
-      return;
-    }
-    this.stopOperation();
-    this.classificationCache.clear();
-    this.cancelRefresh();
-    if (identityChanged) {
-      this.unsubscribe?.();
-      this.unsubscribe = undefined;
-      this.service = nextService;
-    }
-    this.snapshotValue = nextService?.snapshot();
-    this.state = stateForSnapshot(this.snapshotValue);
-    if (this.connected && identityChanged && nextService !== undefined) this.subscribe(nextService);
-    this.render();
-    if (this.connected) void this.resolveCurrent(false);
+    this.state = stateForAvailability(value?.sessionGraphResolution);
+    this.render(previous);
   }
 
   connectedCallback(): void {
-    if (this.connected) return;
-    this.connected = true;
-    const service = this.contextValue?.sessionLinks;
-    if (service !== undefined) {
-      this.service = service;
-      this.snapshotValue = service.snapshot();
-      this.state = stateForSnapshot(this.snapshotValue);
-      this.subscribe(service);
-    }
-    this.render();
-    void this.resolveCurrent(false);
+    if (this.root.querySelector("main") === null) this.render();
   }
 
   disconnectedCallback(): void {
-    if (!this.connected) return;
-    this.connected = false;
-    this.stopOperation();
-    this.cancelRefresh();
-    this.unsubscribe?.();
-    this.unsubscribe = undefined;
+    // The host owns graph resolution and no element-local subscription needs cleanup.
   }
 
-  private subscribe(service: PluginSessionLinks): void {
-    this.unsubscribe = service.subscribe(() => {
-      if (!this.connected || this.service !== service) return;
-      const next = service.snapshot();
-      if (next.revision === this.snapshotValue?.revision) return;
-      if (next.sessionId !== this.snapshotValue?.sessionId || next.branchEpoch !== this.snapshotValue.branchEpoch || next.machineId !== this.snapshotValue.machineId) {
-        this.classificationCache.clear();
-      }
-      this.snapshotValue = next;
-      this.state = stateForSnapshot(next);
-      this.stopOperation();
-      const refreshPending = this.refreshInFlightToken !== undefined;
-      this.render();
-      this.contextValue?.host.requestRender();
-      if (!refreshPending) void this.resolveCurrent(false);
-    });
-  }
-
-  private async resolveCurrent(bypassCache: boolean): Promise<void> {
-    const service = this.service;
-    const snapshot = this.snapshotValue;
-    const context = this.contextValue;
-    if (!this.connected || service === undefined || snapshot === undefined || context === undefined) return;
-    if (snapshot.status !== "ready" && snapshot.status !== "incomplete") return;
-    if (this.contextSessionId() !== snapshot.sessionId) return;
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-    const machineId = context.machine?.id;
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-    if (machineId !== undefined && machineId !== snapshot.machineId) return;
-
-    const revision = ++this.operationRevision;
-    const controller = new AbortController();
-    this.operationController?.abort();
-    this.operationController = controller;
-    this.state = { kind: "loading" };
-    this.render();
-    const sessionId = snapshot.sessionId;
-    const branchEpoch = snapshot.branchEpoch;
-    const read = async (link: PluginSessionLink): Promise<PluginSessionArtifactResult> => {
-      return await service.read(link, bypassCache ? { bypassCache: true, signal: controller.signal } : { signal: controller.signal });
+  private captureView(): PreservedView {
+    const frame = this.root.querySelector<HTMLElement>(".graph-frame");
+    const pre = this.root.querySelector<HTMLElement>(".graph-frame pre");
+    return {
+      graphKey: this.renderedGraphKey,
+      focusedAction: focusIdentity(this.root.activeElement),
+      scrollLeft: frame?.scrollLeft ?? 0,
+      preScrollLeft: pre?.scrollLeft ?? 0,
     };
-
-    try {
-      const resolveGraph = createCachedGraphResolver({
-        cache: this.classificationCache,
-        bypassCache,
-        isCurrent: () => this.isCurrentOperation(revision, service, sessionId, branchEpoch, controller),
-      });
-      let resolution = await resolveGraph(snapshot, (link, options) => service.probe(link, { ...options, signal: controller.signal }), read);
-      if (!this.isCurrentOperation(revision, service, sessionId, branchEpoch, controller)) return;
-      if (resolution.status === "ready" && resolution.artifact === undefined && resolution.link !== undefined) {
-        const selectedResolution = resolution;
-        const selectedLink: PluginSessionLink = resolution.link;
-        const artifact = await read(selectedLink);
-        if (!this.isCurrentOperation(revision, service, sessionId, branchEpoch, controller)) return;
-        if (!artifact.ok) {
-          resolution = { status: "error", error: artifact.error };
-        } else {
-          const hydrated = await resolveLatestGraph(
-            { ...snapshot, links: [selectedLink] },
-            (link) => Promise.resolve({ ok: true as const, link, text: artifact.text, bytes: artifact.size, truncated: true }),
-            () => Promise.resolve(artifact),
-          );
-          resolution = hydrated.status === "ready"
-            ? {
-              ...hydrated,
-              ...(selectedResolution.title === undefined ? {} : { title: selectedResolution.title }),
-              ...(selectedResolution.newerUnreadable === undefined ? {} : { newerUnreadable: selectedResolution.newerUnreadable }),
-            }
-            : hydrated;
-        }
-      }
-      if (!this.isCurrentOperation(revision, service, sessionId, branchEpoch, controller)) return;
-      if (resolution.status === "error" && resolution.error?.code === "stale") return;
-      this.state = resolution.status === "ready"
-        ? { kind: "ready", resolution, ...(snapshot.status === "incomplete" ? { incompleteSnapshot: true, ...(snapshot.incompleteReason === undefined ? {} : { incompleteReason: snapshot.incompleteReason }) } : {}) }
-        : resolution.status === "error"
-          ? { kind: "error", resolution }
-          : resolution.status === "incomplete"
-            ? { kind: "incomplete", resolution, ...(resolution.incompleteReason === undefined ? {} : { incompleteReason: resolution.incompleteReason }) }
-            : snapshot.status === "incomplete"
-              ? { kind: "incomplete", resolution, ...(snapshot.incompleteReason === undefined ? {} : { incompleteReason: snapshot.incompleteReason, message: snapshot.incompleteReason }) }
-              : { kind: "empty", resolution };
-      this.render();
-    } catch (error) {
-      if (!this.isCurrentOperation(revision, service, sessionId, branchEpoch, controller)) return;
-      this.state = { kind: "error", message: formatError(error) };
-      this.render();
-    }
   }
 
-  private isCurrentOperation(
-    revision: number,
-    service: PluginSessionLinks,
-    sessionId: string,
-    branchEpoch: number,
-    controller: AbortController,
-  ): boolean {
-    const current = this.snapshotValue;
-    return this.connected
-      && revision === this.operationRevision
-      && service === this.service
-      && !controller.signal.aborted
-      && current?.sessionId === sessionId
-      && current.branchEpoch === branchEpoch
-      && this.contextSessionId() === sessionId;
-  }
+  private render(previous = this.captureView()): void {
+    const nextGraphKey = graphKey(this.state);
+    if (nextGraphKey !== undefined && nextGraphKey === previous.graphKey && this.root.querySelector(".graph-frame") !== null) return;
 
-  private stopOperation(): void {
-    this.operationRevision += 1;
-    this.operationController?.abort();
-    this.operationController = undefined;
-  }
-
-  private contextSessionId(): string | undefined {
-    return selectedSessionId(this.contextValue);
-  }
-
-  private render(): void {
     this.root.innerHTML = `${styles()}<main class="session-graph">${renderState(this.state)}</main>`;
     this.bindActions();
+    this.renderedGraphKey = nextGraphKey;
+
+    const frame = this.root.querySelector<HTMLElement>(".graph-frame");
+    if (frame !== null) frame.scrollLeft = previous.scrollLeft;
+    const pre = this.root.querySelector<HTMLElement>(".graph-frame pre");
+    if (pre !== null) pre.scrollLeft = previous.preScrollLeft;
+
+    const focused = actionForIdentity(this.root, previous.focusedAction);
+    if (focused !== null) {
+      focused.focus();
+    } else if (previous.focusedAction !== undefined) {
+      this.root.querySelector<HTMLElement>("[data-graph-heading]")?.focus();
+    }
   }
 
   private bindActions(): void {
@@ -232,7 +103,7 @@ class SessionLinkedGraphElement extends BaseElement {
       const target = this.state.resolution?.link?.target;
       if (target !== undefined) window.open(target, "_blank", "noopener,noreferrer");
     });
-    this.root.querySelector<HTMLButtonElement>("[data-refresh]")?.addEventListener("click", () => { void this.refresh(); });
+    this.root.querySelector<HTMLButtonElement>("[data-refresh]")?.addEventListener("click", () => { this.refresh(); });
   }
 
   private async copyPath(): Promise<void> {
@@ -250,77 +121,112 @@ class SessionLinkedGraphElement extends BaseElement {
     }
   }
 
-  private async refresh(): Promise<void> {
-    const service = this.service;
-    if (service === undefined) return;
-    const refreshToken = ++this.refreshGeneration;
-    this.refreshInFlightToken = refreshToken;
-    this.stopOperation();
-    try {
-      await service.refresh();
-      if (!this.isCurrentRefresh(service, refreshToken)) return;
-      this.snapshotValue = service.snapshot();
-      this.state = stateForSnapshot(this.snapshotValue);
-      this.render();
-      void this.resolveRefresh(service, refreshToken);
-    } catch (error) {
-      if (!this.isCurrentRefresh(service, refreshToken)) return;
-      this.cancelRefresh();
-      this.state = { kind: "error", message: formatError(error) };
-      this.render();
-    }
+  private refresh(): void {
+    const refreshSessionGraph = this.contextValue?.host.refreshSessionGraph;
+    if (refreshSessionGraph === undefined) return;
+    void Promise.resolve().then(() => refreshSessionGraph()).catch(() => undefined);
   }
-
-  private async resolveRefresh(service: PluginSessionLinks, refreshToken: number): Promise<void> {
-    while (this.isCurrentRefresh(service, refreshToken)) {
-      const revision = this.snapshotValue?.revision;
-      await this.resolveCurrent(true);
-      if (!this.isCurrentRefresh(service, refreshToken)) return;
-      if (this.snapshotValue?.revision === revision) {
-        this.cancelRefresh();
-        return;
-      }
-    }
-  }
-
-  private isCurrentRefresh(service: PluginSessionLinks, refreshToken: number): boolean {
-    return this.connected && service === this.service && this.refreshInFlightToken === refreshToken;
-  }
-
-  private cancelRefresh(): void {
-    this.refreshInFlightToken = undefined;
-  }
-
 }
 
-function selectedSessionId(context: ActivityRailContext | undefined): string | undefined {
-  const selected = context?.state.selectedSession;
-  if (typeof selected !== "object" || selected === null || !("id" in selected) || typeof selected.id !== "string") return undefined;
-  return selected.id;
+function stateForAvailability(availability: PluginSessionGraphAvailability | undefined): ElementState {
+  const resolution = availability?.resolution;
+  if (availability?.status === "error") {
+    return { kind: "error", ...(resolution === undefined ? {} : { resolution }) };
+  }
+  if (availability?.status === "empty" && availability.sourceSnapshot?.status === "incomplete") {
+    return {
+      kind: "incomplete",
+      ...(resolution === undefined ? {} : { resolution }),
+      incompleteSnapshot: true,
+      ...(availability.sourceSnapshot.incompleteReason === undefined ? {} : { incompleteReason: availability.sourceSnapshot.incompleteReason }),
+    };
+  }
+
+  if (resolution?.status === "ready" && resolution.link !== undefined && resolution.text !== undefined) {
+    const sourceSnapshot = availability?.sourceSnapshot;
+    return {
+      kind: "ready",
+      resolution,
+      ...(sourceSnapshot?.status === "incomplete"
+        ? {
+            incompleteSnapshot: true,
+            ...(sourceSnapshot.incompleteReason === undefined ? {} : { incompleteReason: sourceSnapshot.incompleteReason }),
+          }
+        : {}),
+    };
+  }
+
+  if (availability === undefined || availability.status === "idle") return { kind: "idle" };
+  if (availability.status === "loading") return { kind: "loading", ...(resolution === undefined ? {} : { resolution }) };
+  if (availability.status === "empty") return { kind: "empty", ...(resolution === undefined ? {} : { resolution }) };
+  if (resolution?.status === "incomplete") {
+    return {
+      kind: "incomplete",
+      resolution,
+      ...(resolution.incompleteReason === undefined ? {} : { incompleteReason: resolution.incompleteReason }),
+    };
+  }
+  return {
+    kind: "incomplete",
+    ...(resolution === undefined ? {} : { resolution }),
+    ...(resolution?.incompleteReason === undefined ? {} : { incompleteReason: resolution.incompleteReason }),
+  };
 }
 
-function stateForSnapshot(snapshot: PluginSessionLinkSnapshot | undefined): ElementState {
-  if (snapshot === undefined || snapshot.status === "idle") return { kind: "idle" };
-  if (snapshot.status === "loading") return { kind: "loading" };
-  if (snapshot.status === "error") return { kind: "error", message: "The session or file service is unavailable." };
-  if (snapshot.status === "incomplete") {
-    return snapshot.incompleteReason === undefined
-      ? { kind: "incomplete" }
-      : { kind: "incomplete", message: snapshot.incompleteReason };
-  }
-  return { kind: "loading" };
+function graphKey(state: ElementState): string | undefined {
+  if (state.kind !== "ready" || state.resolution?.status !== "ready" || state.resolution.link === undefined) return undefined;
+  const { link, artifact } = state.resolution;
+  return JSON.stringify({
+    text: state.resolution.text,
+    link: {
+      id: link.id,
+      target: link.target,
+      label: link.label,
+      sessionId: link.sessionId,
+      source: link.source,
+      verification: link.verification,
+    },
+    artifact: artifact === undefined ? undefined : { size: artifact.size, sha256: artifact.sha256 },
+    verified: state.resolution.verified,
+    title: state.resolution.title,
+    newerUnreadable: state.resolution.newerUnreadable !== undefined,
+    incompleteSnapshot: state.incompleteSnapshot,
+    incompleteReason: state.incompleteReason,
+    message: state.message,
+  });
+}
+
+function focusIdentity(element: Element | null): string | undefined {
+  if (!(element instanceof HTMLElement)) return undefined;
+  return element.dataset["focusId"];
+}
+
+function actionForIdentity(root: ShadowRoot, identity: string | undefined): HTMLElement | null {
+  if (identity === undefined) return null;
+  if (identity === "copy-path") return root.querySelector<HTMLElement>("[data-copy-path]");
+  if (identity === "open-url") return root.querySelector<HTMLElement>("[data-open-url]");
+  if (identity === "refresh") return root.querySelector<HTMLElement>("[data-refresh]");
+  return null;
 }
 
 function renderState(state: ElementState): string {
-  if (state.kind === "idle") return `<section class="empty-state"><h2>Session graph</h2><p>Select a session to find a progress graph.</p></section>`;
-  if (state.kind === "loading") return `<section class="loading-state" aria-busy="true"><div class="skeleton"></div><div class="skeleton short"></div><p>Loading progress graph...</p></section>`;
-  if (state.kind === "empty") return `<section class="empty-state"><h2>No progress graph found</h2><p>Linked artifacts did not contain a graph.</p></section>`;
+  if (state.kind === "idle") return `<section class="empty-state"><h2 data-graph-heading tabindex="-1">Session graph</h2><p>Select a session to find a progress graph.</p></section>`;
+  if (state.kind === "loading") return `<section class="loading-state" aria-busy="true"><h2 data-graph-heading tabindex="-1">Session graph</h2><div class="skeleton"></div><div class="skeleton short"></div><p>Loading progress graph...</p></section>`;
+  if (state.kind === "empty") return `<section class="empty-state"><h2 data-graph-heading tabindex="-1">No progress graph found</h2><p>Linked artifacts did not contain a graph.</p></section>`;
   if (state.kind === "error") {
     const message = capabilityErrorMessage(state.resolution?.error, state.resolution?.link) ?? state.message ?? "The session or file service is unavailable.";
-    return `<section class="error-state" role="alert"><h2>Progress graph unavailable</h2><p>${escapeHtml(message)}</p><button type="button" data-refresh>Refresh</button></section>`;
+    const retainsGraph = state.resolution?.status === "ready" && state.resolution.link !== undefined && state.resolution.text !== undefined;
+    const refresh = retainsGraph ? "" : `<button type="button" data-refresh data-focus-id="refresh">Refresh</button>`;
+    const feedback = `<section class="error-state" role="alert"><h2 data-graph-heading tabindex="-1">Progress graph unavailable</h2><p>${escapeHtml(message)}</p>${refresh}</section>`;
+    return retainsGraph
+      ? `<section class="source-error-state">${feedback}${renderReadyState(state)}</section>`
+      : feedback;
   }
-  if (state.kind === "incomplete") return `<section class="incomplete-state" role="status"><h2>Graph search incomplete</h2><p>${escapeHtml(state.resolution?.incompleteReason ?? state.incompleteReason ?? state.message ?? "The graph search reached its budget.")}</p><button type="button" data-refresh>Refresh</button></section>`;
+  if (state.kind === "incomplete") return `<section class="incomplete-state" role="status"><h2 data-graph-heading tabindex="-1">Graph search incomplete</h2><p>${escapeHtml(state.resolution?.incompleteReason ?? state.incompleteReason ?? state.message ?? "The graph search reached its budget.")}</p><button type="button" data-refresh data-focus-id="refresh">Refresh</button></section>`;
+  return renderReadyState(state);
+}
 
+function renderReadyState(state: ElementState): string {
   const resolution = state.resolution;
   if (resolution?.status !== "ready" || resolution.link === undefined || resolution.text === undefined) return "";
   const link = resolution.link;
@@ -343,18 +249,18 @@ function renderState(state: ElementState): string {
     ${link.verification === undefined ? "" : `<div><dt>Expected digest</dt><dd>${escapeHtml(link.verification.digest)}</dd></div><div><dt>Expected fingerprint</dt><dd>${escapeHtml(link.verification.fingerprint ?? "none")}</dd></div><div><dt>Evidence ordinal</dt><dd>${String(link.verification.ordinal.message)}.${String(link.verification.ordinal.part)}.${String(link.verification.ordinal.match)}</dd></div>`}
   </dl>`;
   const action = isHttpUrl(link.target)
-    ? `<button type="button" data-open-url>Open</button>`
+    ? `<button type="button" data-open-url data-focus-id="open-url">Open</button>`
     : "";
   return `<section class="ready-state">
     <div class="metadata-rail">
-      <h2>${escapeHtml(resolution.title ?? "Progress graph")}</h2>
+      <h2 data-graph-heading tabindex="-1">${escapeHtml(resolution.title ?? "Progress graph")}</h2>
       ${incomplete}
       ${verification}
       ${newer}
       ${metadata}
-      <button type="button" data-copy-path>Copy path</button>
+      <button type="button" data-copy-path data-focus-id="copy-path">Copy path</button>
       ${action}
-      <button type="button" data-refresh>Refresh</button>
+      <button type="button" data-refresh data-focus-id="refresh">Refresh</button>
       ${state.message === undefined ? "" : `<p class="action-message" role="status">${escapeHtml(state.message)}</p>`}
     </div>
     <div class="graph-frame">
@@ -394,33 +300,29 @@ function capabilityErrorMessage(
   }
 }
 
-function formatError(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
 function escapeHtml(value: string): string {
   return value.replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll(">", "&gt;").replaceAll('"', "&quot;").replaceAll("'", "&#39;");
 }
 
 function styles(): string {
   return `<style>
-    :host { display: block; color: var(--text-primary, inherit); }
+    :host { display: block; color: var(--pi-text); }
     .ready-state { display: grid; grid-template-columns: minmax(190px, 212px) minmax(0, 1fr); gap: 1rem; min-width: 0; }
     .metadata-rail { min-width: 190px; max-width: 212px; display: flex; flex-direction: column; gap: .55rem; }
     .metadata-rail h2 { margin: 0; font-size: 1rem; }
     .metadata-rail button { align-self: flex-start; }
     .artifact-metadata, .artifact-metadata dd, .verification-warning { min-width: 0; overflow-wrap: anywhere; }
     .graph-frame { position: relative; min-width: 0; overflow: hidden; }
-    .graph-frame pre { margin: 0; overflow-x: auto; padding: .75rem; border-radius: .5rem; background: var(--surface-raised, #20242b); white-space: pre; }
-    .scroll-hint { display: block; margin-bottom: .35rem; color: var(--text-secondary, #aab2bf); font-size: .8rem; }
-    .edge-fade { position: absolute; top: 1.5rem; right: 0; bottom: 0; width: 1.25rem; pointer-events: none; background: linear-gradient(90deg, transparent, var(--surface-raised, #20242b)); }
+    .graph-frame pre { margin: 0; overflow-x: auto; padding: .75rem; border: 1px solid var(--pi-border-muted); border-radius: .5rem; background: var(--pi-bg); color: var(--pi-text); white-space: pre; }
+    .scroll-hint { display: block; margin-bottom: .35rem; color: var(--pi-text-secondary); font-size: .8rem; }
+    .edge-fade { position: absolute; top: 1.5rem; right: 0; bottom: 0; width: 1.25rem; pointer-events: none; background: linear-gradient(90deg, transparent, var(--pi-bg)); }
     @media (max-width: 719px) {
       .ready-state { grid-template-columns: minmax(0, 1fr); }
       .metadata-rail { min-width: 0; max-width: none; }
     }
-    .skeleton { height: 1rem; width: 70%; margin: .5rem 0; border-radius: .25rem; background: var(--surface-raised, #303640); }
+    .skeleton { height: 1rem; width: 70%; margin: .5rem 0; border-radius: .25rem; background: var(--pi-surface); }
     .skeleton.short { width: 40%; }
-    .verification-warning, .newer-unreadable { color: var(--text-warning, #d99b28); }
-    .error-state { color: var(--text-danger, #e06c75); }
+    .verification-warning, .newer-unreadable { color: var(--pi-warning); }
+    .error-state { color: var(--pi-danger); }
   </style>`;
 }

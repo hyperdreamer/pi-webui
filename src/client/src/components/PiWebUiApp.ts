@@ -2,7 +2,7 @@ import { LitElement, html, type TemplateResult } from "lit";
 import { repeat } from "lit/directives/repeat.js";
 import { keyed } from "lit/directives/keyed.js";
 import { customElement, query, state } from "lit/decorators.js";
-import { configApi, effectiveWorkspaceUploadFolder, modelTiersApi, projectsApi, sessionsApi, speechInputApi, terminalsApi, workspacesApi, workspaceEffectiveUploadFolder, type GitStatusResponse, type Machine, type MachineHealth, type MachineRuntime, type PiWebUiConfigValues, type PiWebUiShortcutConfig, type Project, type RecentProjectEntry, type SessionCleanupExecuteResponse, type SessionCleanupPreviewResponse, type SessionCleanupRequest, type SessionInfo, type SessionReorderRequest, type SessionTreeNavigateResult, type SessionTreeSummaryChoice, type SpeechInputSettingsResponse, type TerminalCommandRun, type TerminalUiEvent, type Workspace } from "../api";
+import { configApi, effectiveWorkspaceUploadFolder, modelTiersApi, projectsApi, sessionsApi, skillsConfigApi, speechInputApi, terminalsApi, workspacesApi, workspaceEffectiveUploadFolder, type GitStatusResponse, type Machine, type MachineHealth, type MachineRuntime, type PiWebUiConfigValues, type PiWebUiShortcutConfig, type Project, type RecentProjectEntry, type SessionCleanupExecuteResponse, type SessionCleanupPreviewResponse, type SessionCleanupRequest, type SessionInfo, type SessionReorderRequest, type SessionTreeNavigateResult, type SessionTreeSummaryChoice, type SpeechInputSettingsResponse, type TerminalCommandRun, type TerminalUiEvent, type Workspace } from "../api";
 import { HttpRequestError } from "../api/http";
 import type { AppAction } from "../actions";
 import { closesActionPaletteAfterRun } from "../actions";
@@ -29,6 +29,8 @@ import { ProjectCatalogController } from "../controllers/projectCatalogControlle
 import { RecentProjectController } from "../controllers/recentProjectController";
 import { ProjectActivityOwnershipCoordinator } from "../controllers/projectActivityOwnershipCoordinator";
 import { PiWebUiStatusController } from "../controllers/piWebUiStatusController";
+import { createProjectManagerSkillController, type ProjectManagerSkillController } from "../controllers/projectManagerSkillController";
+import { createSessionGraphAvailabilityController, type SessionGraphAvailabilityController } from "../controllers/sessionGraphAvailabilityController";
 import { SessionLinksController, probeSessionLinkUrl, readSessionLinkUrl } from "../controllers/sessionLinksController";
 import { SessionController, isClientPendingStartSessionInfo, type StarterModelPolicyConfirmedEvent, type StarterModelPolicySubstitutionEvent } from "../controllers/sessionController";
 import { SessionNotificationController } from "../controllers/sessionNotificationController";
@@ -43,7 +45,7 @@ import { SessionStorageSessionSelectionMemory } from "../controllers/sessionSele
 import { SessionStorageTerminalSelectionMemory } from "../controllers/terminalSelection";
 import { SessionStorageWorkspaceSelectionMemory } from "../controllers/workspaceSelection";
 import { KeyboardShortcutDispatcher } from "../keyboardShortcuts";
-import { selectedMachineId } from "../controllers/types";
+import { selectedFeatureTargetKey, selectedMachineId, type SelectedFeatureTarget } from "../controllers/types";
 import { browserAppUrlContext } from "../appUrl";
 import { resolveTranscriptFilePreviewUrl, transcriptFileLinkContext, type TranscriptFileLinkContext } from "../transcriptFileLinks";
 import { StarterModelPolicyPreferenceWriter, type StarterModelPolicyPreferenceWriteScope } from "../controllers/starterModelPolicyPreferenceWriter";
@@ -126,7 +128,7 @@ import type { AppMobileMainTab, AppMobileMainTabIcon } from "./appShell/AppMobil
 import { shouldShowMachinesSection, type AppNavigationPanel, type NavigationFocusTarget } from "./appShell/AppNavigationPanel";
 import "./appShell/AppPanelEdgeControl";
 import "./appShell/AppRefreshControl";
-import "./ActivityRail";
+import { ActivityRail } from "./ActivityRail";
 import "./PluginActivityDialog";
 import "./GitUpdateManagerPanel";
 import { DEFAULT_RAIL_ORDER, readRailOrder, writeRailOrder, type ReorderableRailItem } from "../activityRailOrder";
@@ -152,6 +154,8 @@ const LEARNED_SKILLS_ACTIVITY_RAIL_LOCAL_ID: LocalContributionId = "workspace.le
 const LEARNED_SKILLS_ACTIVITY_RAIL_ID: QualifiedContributionId = "workspace-learned-skills:workspace.learned-skills";
 const WORKSPACE_TASKS_PLUGIN_ID: PluginId = "workspace-tasks";
 const WORKSPACE_TASKS_LOCAL_ID: LocalContributionId = "workspace.tasks";
+const SESSION_GRAPH_PLUGIN_ID: PluginId = "session-graph";
+const SESSION_GRAPH_LOCAL_ID: LocalContributionId = "session.graph";
 const MIN_RESIZABLE_CHAT_WIDTH_PX = 320;
 const PANEL_EDGE_COLUMNS_WIDTH_PX = 2;
 const DESKTOP_SIDE_BY_SIDE_MEDIA_QUERY = "(min-width: 1181px)";
@@ -218,6 +222,13 @@ interface ActiveActivityRailItem extends ResolvedActivityRailItem {
   generation: number;
 }
 
+interface CapturedActivityRailDialog {
+  readonly contributionId: QualifiedContributionId;
+  readonly contribution: QualifiedActivityRailContribution;
+  readonly generation: number;
+  readonly target: SelectedFeatureTarget;
+}
+
 interface NotificationSurfaceState {
   focusControl: NotificationSurfaceControl | undefined;
   focusInside: boolean;
@@ -248,13 +259,19 @@ interface ProjectWorkTarget {
 
 @customElement("pi-webui-app")
 export class PiWebUiApp extends LitElement {
-  @state() private state: AppState = initialAppState();
+  @state() private state: AppState & { projectManagerSkillInstalled?: boolean | undefined } = initialAppState();
   @query("chat-view") private chatView?: ChatView;
   @query("prompt-editor") private promptEditor?: PromptEditor;
   @query("app-navigation-panel") private navigationPanel?: AppNavigationPanel;
   @query("#navigation-panel") private navigationPanelFrame?: HTMLElement;
   @query("#workspace-panel") private workspacePanelFrame?: HTMLElement;
   @query("session-notification-tray") private notificationTray?: SessionNotificationTray;
+  @query("activity-rail") private activityRail?: ActivityRail;
+
+  private projectManagerSkill: ProjectManagerSkillController | undefined;
+  private sessionGraphAvailability: SessionGraphAvailabilityController | undefined;
+  private selectedFeaturesConnected = false;
+  private selectedFeatureTargetIdentity: string | undefined;
 
   private readonly createBrowserNotificationController: (options: BrowserNotificationControllerOptions) => BrowserNotificationControllerPort;
   private browserNotifications: BrowserNotificationControllerPort | undefined;
@@ -309,12 +326,13 @@ export class PiWebUiApp extends LitElement {
   });
   private readonly sessionLinks: SessionLinksController = new SessionLinksController({
     links: (machineId, sessionId, cwd, signal) => sessionsApi.links({ id: sessionId, cwd }, machineId, signal),
-    artifactProbe: async (link, maxBytes, signal) => {
+    artifactProbe: async (link, maxBytes, options) => {
       const snapshot = this.sessionLinks.snapshot();
+      const signal = options?.signal;
       try {
         const locator = await sessionsApi.locator({ id: link.sessionId, cwd: snapshot.sessionCwd }, snapshot.machineId, signal);
         if (locator.sessionId !== link.sessionId) return { ok: false, link, text: "", bytes: 0, truncated: false, error: { code: "session-mismatch" as const, message: "The session identity changed." } };
-        return await sessionsApi.artifactProbe(link, snapshot.machineId, locator.cwd, maxBytes, signal);
+        return await sessionsApi.artifactProbe(link, snapshot.machineId, locator.cwd, maxBytes, options);
       } catch (error) {
         signal?.throwIfAborted();
         const code = error instanceof HttpRequestError && error.status === 409 ? "session-mismatch" : error instanceof HttpRequestError && error.status === 404 ? "not-found" : "unavailable";
@@ -347,6 +365,12 @@ export class PiWebUiApp extends LitElement {
       notifications: this.notifications,
       selectedSessionObserver: this.sessionLinks,
       onSelectedSessionReady: ({ machineId, session }) => {
+        const target = this.selectedFeatureTarget();
+        if (target?.machineId === machineId && target.sessionId === session.id
+          && target.workspacePath === session.cwd && target.archived === (session.archived === true)) {
+          this.synchronizeSelectedFeatureTarget();
+          this.projectManagerSkill?.notifySelectedSessionRuntimeReady();
+        }
         void this.commitReadyChatAfterRender(machineId, session);
       },
       replacePromptEditorDraft: async ({ machineId, sessionId, text, restored, unrestorableImageCount }) => {
@@ -660,6 +684,7 @@ export class PiWebUiApp extends LitElement {
   private compactActivityRailLauncher: HTMLElement | undefined;
   @state() private activeActivityRailId: QualifiedContributionId | undefined;
   private activeActivityRailGeneration = 0;
+  private capturedActivityRailDialog: CapturedActivityRailDialog | undefined;
   private activityRailRestoreFocus: (() => void) | undefined;
   @state() private settingsSection: SettingsSection | undefined = readSettingsSection();
   @state() private shortcutConfig: PiWebUiShortcutConfig = {};
@@ -673,6 +698,12 @@ export class PiWebUiApp extends LitElement {
     void this.renegotiateUnreadMachines();
     this.appShell.repairViewportPosition();
     this.retryPendingRemoteRouteRestoreSoon();
+  };
+  private readonly onSelectedFeaturesVisibilityChange = (): void => {
+    if (!this.selectedFeaturesConnected) return;
+    this.synchronizeSelectedFeatureTarget();
+    this.synchronizeSessionGraphOwnership();
+    if (document.visibilityState === "visible") void this.projectManagerSkill?.refresh();
   };
   private readonly onSystemLightThemeChange = () => {
     if (this.themePreference.auto) this.applyPreferredTheme(false);
@@ -717,6 +748,8 @@ export class PiWebUiApp extends LitElement {
   };
 
   protected override willUpdate(): void {
+    this.synchronizeSelectedFeatureTarget();
+    this.synchronizeSessionGraphOwnership();
     this.toggleAttribute("pwa-display-mode", this.appShell.isPwaDisplayMode);
     this.syncSessionWarningVisibility();
     this.syncStarterNotice();
@@ -851,6 +884,7 @@ export class PiWebUiApp extends LitElement {
 
   override connectedCallback(): void {
     super.connectedCallback();
+    this.connectSelectedFeatures();
     this.connectSpeechInputSettings();
     this.hostSpeech.select(hostSpeechSelection(this.state));
     void this.hostSpeech.refreshStatus();
@@ -879,6 +913,7 @@ export class PiWebUiApp extends LitElement {
   }
 
   override disconnectedCallback(): void {
+    this.disconnectSelectedFeatures();
     this.disconnectSpeechInputSettings();
     this.finishTerminalModalPointerInteraction();
     this.hostSpeech.dispose();
@@ -924,6 +959,92 @@ export class PiWebUiApp extends LitElement {
     this.workspaceTasks.observe(false);
     this.workspaceTasks.dispose();
     super.disconnectedCallback();
+  }
+
+  private connectSelectedFeatures(): void {
+    if (this.selectedFeaturesConnected || typeof document === "undefined") return;
+    this.selectedFeaturesConnected = true;
+    this.projectManagerSkill = createProjectManagerSkillController({
+      catalog: skillsConfigApi,
+      sessionResources: (sessionId, cwd, machineId, signal) => sessionsApi.skillResources(sessionId, cwd, machineId, signal),
+      onChange: (projectManagerSkillInstalled) => {
+        if (!this.selectedFeaturesConnected) return;
+        this.state = { ...this.state, projectManagerSkillInstalled };
+        this.synchronizeSessionGraphOwnership();
+      },
+      onBackgroundError: (error) => { console.warn("Failed to refresh Project Manager skill availability", error); },
+    });
+    document.addEventListener("visibilitychange", this.onSelectedFeaturesVisibilityChange);
+    this.synchronizeSelectedFeatureTarget();
+    this.synchronizeSessionGraphOwnership();
+  }
+
+  private disconnectSelectedFeatures(): void {
+    if (!this.selectedFeaturesConnected) return;
+    this.selectedFeaturesConnected = false;
+    document.removeEventListener("visibilitychange", this.onSelectedFeaturesVisibilityChange);
+    this.projectManagerSkill?.dispose();
+    this.projectManagerSkill = undefined;
+    this.sessionGraphAvailability?.dispose();
+    this.sessionGraphAvailability = undefined;
+    this.selectedFeatureTargetIdentity = undefined;
+    this.state = { ...this.state, projectManagerSkillInstalled: undefined, sessionGraphResolution: { status: "idle" } };
+  }
+
+  private activityRailTarget(): SelectedFeatureTarget {
+    return {
+      machineId: selectedMachineId(this.state),
+      projectId: this.state.selectedProject?.id ?? "",
+      workspaceId: this.state.selectedWorkspace?.id ?? "",
+      workspacePath: this.state.selectedWorkspace?.path ?? "",
+      sessionId: this.state.selectedSession?.id ?? "",
+      archived: this.state.selectedSession?.archived === true,
+    };
+  }
+
+  private selectedFeatureTarget(): SelectedFeatureTarget | undefined {
+    if (this.state.selectedProject === undefined || this.state.selectedWorkspace === undefined || this.state.selectedSession === undefined) return undefined;
+    return this.activityRailTarget();
+  }
+
+  private synchronizeSelectedFeatureTarget(): void {
+    if (!this.selectedFeaturesConnected) return;
+    const target = this.selectedFeatureTarget();
+    const key = target === undefined ? undefined : selectedFeatureTargetKey(target);
+    if (this.selectedFeatureTargetIdentity === key) return;
+    this.selectedFeatureTargetIdentity = key;
+    this.state = { ...this.state, projectManagerSkillInstalled: undefined };
+    this.projectManagerSkill?.setTarget(target);
+    this.sessionGraphAvailability?.setTarget(target, target === undefined ? undefined : this.sessionLinks);
+  }
+
+  private isSessionGraphContribution(activity: QualifiedActivityRailContribution): boolean {
+    return (activity.sourcePluginId ?? activity.pluginId) === SESSION_GRAPH_PLUGIN_ID
+      && activity.localId === SESSION_GRAPH_LOCAL_ID;
+  }
+
+  private synchronizeSessionGraphOwnership(): void {
+    if (!this.selectedFeaturesConnected) return;
+    const target = this.selectedFeatureTarget();
+    const contribution = this.plugins.getActivityRailItems().find((activity) => this.isSessionGraphContribution(activity)
+      && isActivityRailItemVisible(activity, this.createActivityRailContext(activity.id), this.reportActivityRailError));
+    const active = this.activeActivityRailItem();
+    const railVisible = target !== undefined && contribution !== undefined;
+    const dialogVisible = target !== undefined && active !== undefined && this.isSessionGraphContribution(active.activity);
+    if (!railVisible && !dialogVisible) {
+      const controller = this.sessionGraphAvailability;
+      this.sessionGraphAvailability = undefined;
+      controller?.dispose();
+      return;
+    }
+    this.sessionGraphAvailability ??= createSessionGraphAvailabilityController({
+      onChange: (sessionGraphResolution) => {
+        if (!this.selectedFeaturesConnected) return;
+        this.state = { ...this.state, sessionGraphResolution };
+      },
+    });
+    this.sessionGraphAvailability.setTarget(target, this.sessionLinks);
+    this.sessionGraphAvailability.setOwners({ railVisible, dialogVisible, documentVisible: document.visibilityState === "visible" });
   }
 
   private connectBrowserNotifications(): void {
@@ -1058,6 +1179,8 @@ export class PiWebUiApp extends LitElement {
     const previousPolicyComposerScope = activePolicyComposerScope(previous);
     const previousStarterSelectionScope = starterModelPolicySelectionScope(previous);
     this.state = next;
+    this.synchronizeSelectedFeatureTarget();
+    this.synchronizeSessionGraphOwnership();
     if (this.notificationEnvironmentError !== undefined && selectedChatIdentity(previous) === selectedChatIdentity(next)) {
       const machineId = selectedMachineId(next);
       const health = next.machineStatuses[machineId];
@@ -4128,6 +4251,8 @@ export class PiWebUiApp extends LitElement {
     const activityRailGeneration = this.activeActivityRailId === contributionId
       ? this.activeActivityRailGeneration
       : undefined;
+    const isSessionGraph = this.plugins.getActivityRailItems()
+      .some((activity) => activity.id === contributionId && this.isSessionGraphContribution(activity));
     const createContext = (origin: string): InternalActivityRailContext => installActivityRailScope({
       ...this.createPluginRuntimeContextForOrigin(origin, machine.id),
       machine,
@@ -4138,8 +4263,16 @@ export class PiWebUiApp extends LitElement {
           terminal: this.createWorkspacePanelTerminal(workspace, machine.id, origin),
         },
       }),
+      ...(this.state.sessionGraphResolution === undefined ? {} : { sessionGraphResolution: this.state.sessionGraphResolution }),
       host: {
         requestRender: () => { this.requestUpdate(); },
+        ...(isSessionGraph ? {
+          refreshSessionGraph: async () => {
+            if (activityRailGeneration !== undefined && this.activeActivityRailItem()?.generation === activityRailGeneration) {
+              await this.sessionGraphAvailability?.refresh();
+            }
+          },
+        } : {}),
         close: () => {
           if (activityRailGeneration !== undefined) {
             this.closeActivityRailItem(contributionId, activityRailGeneration);
@@ -4170,18 +4303,28 @@ export class PiWebUiApp extends LitElement {
   }
 
   private activeActivityRailItem(): ActiveActivityRailItem | undefined {
-    const id = this.activeActivityRailId;
-    if (id === undefined) return undefined;
-    const resolved = this.resolveActivityRailItem(id);
-    return resolved === undefined ? undefined : { ...resolved, generation: this.activeActivityRailGeneration };
+    const captured = this.capturedActivityRailDialog;
+    if (captured === undefined || this.activeActivityRailId !== captured.contributionId
+      || selectedFeatureTargetKey(captured.target) !== selectedFeatureTargetKey(this.activityRailTarget())) return undefined;
+    const activity = this.plugins.getActivityRailItems().find((item) => item.id === captured.contributionId);
+    if (activity !== captured.contribution) return undefined;
+    return { activity, context: this.createActivityRailContext(activity.id), generation: captured.generation };
   }
 
   private openActivityRailItem(id: QualifiedContributionId, restoreFocus: () => void): void {
-    if (this.resolveActivityRailItem(id) === undefined) return;
+    const resolved = this.resolveActivityRailItem(id);
+    if (resolved === undefined) return;
     this.closeCompactActivityRail();
     this.activityRailRestoreFocus = restoreFocus;
     this.activeActivityRailGeneration += 1;
+    this.capturedActivityRailDialog = {
+      contributionId: id,
+      contribution: resolved.activity,
+      generation: this.activeActivityRailGeneration,
+      target: this.activityRailTarget(),
+    };
     this.activeActivityRailId = id;
+    this.synchronizeSessionGraphOwnership();
   }
 
   private resolveActivityRailItem(id: QualifiedContributionId): ResolvedActivityRailItem | undefined {
@@ -4196,9 +4339,11 @@ export class PiWebUiApp extends LitElement {
     if (this.activeActivityRailId !== id || this.activeActivityRailGeneration !== generation) return;
     const restoreFocus = this.activityRailRestoreFocus;
     this.activityRailRestoreFocus = undefined;
+    this.capturedActivityRailDialog = undefined;
     this.activeActivityRailId = undefined;
+    this.synchronizeSessionGraphOwnership();
     if (restoreFocus !== undefined) void this.updateComplete.then(() => {
-      if (this.activeActivityRailId === undefined) restoreFocus();
+      if (this.activeActivityRailId === undefined && this.activeActivityRailGeneration === generation) restoreFocus();
     });
   }
 
@@ -4231,8 +4376,12 @@ export class PiWebUiApp extends LitElement {
       return;
     }
     const compactLauncher = this.compactActivityRailLauncher;
-    if (compactLauncher?.isConnected === true) {
+    if (!this.appShell.isDesktopActivityRailLayout && compactLauncher?.isConnected === true) {
       compactLauncher.focus();
+      return;
+    }
+    if (this.appShell.isDesktopActivityRailLayout) {
+      this.activityRail?.focusSettingsButton();
       return;
     }
     this.currentCompactActivityRailLauncher()?.focus();
@@ -6102,16 +6251,16 @@ export class PiWebUiApp extends LitElement {
         ></machine-dialog>` : null}
         ${this.sessionCleanupDialog !== undefined ? html`<session-cleanup-dialog .canCleanup=${this.canCleanupSessions()} .unavailableMessage=${this.sessionCleanupUnavailableMessage()} .preview=${this.sessionCleanupDialog.preview} .previewRequest=${this.sessionCleanupDialog.previewRequest} .result=${this.sessionCleanupDialog.result} .loading=${this.sessionCleanupDialog.loading === true} .running=${this.sessionCleanupDialog.running === true} .error=${this.sessionCleanupDialog.error ?? ""} .onPreview=${(request: SessionCleanupRequest) => { void this.previewSessionCleanup(request); }} .onRun=${(request: SessionCleanupRequest) => { void this.runSessionCleanup(request); }} .onForceCleanup=${() => { void this.runForceSessionCleanup(); }} .forceCleanupResult=${this.sessionCleanupDialog.forceCleanupResult} .runningForce=${this.sessionCleanupDialog.runningForce === true} .onClose=${() => { this.closeSessionCleanupDialog(); }}></session-cleanup-dialog>` : null}
         ${this.modelsConfigDialogOpen ? html`<models-config-dialog .machine=${state.selectedMachine} .onClose=${() => { this.modelsConfigDialogOpen = false; }} .onConfigureAuth=${() => { void this.auth.openLogin(); }} .onSaved=${() => { this.handleModelsConfigSaved(); }}></models-config-dialog>` : null}
-        ${this.skillsConfigDialogOpen && state.selectedWorkspace !== undefined ? html`<skills-config-dialog .machine=${state.selectedMachine} .cwd=${state.selectedWorkspace.path} .onClose=${() => { this.skillsConfigDialogOpen = false; }}></skills-config-dialog>` : null}
-        ${this.pluginsConfigDialogOpen && state.selectedWorkspace !== undefined ? html`<plugins-config-dialog .machine=${state.selectedMachine} .cwd=${state.selectedWorkspace.path} .session=${state.selectedSession} .onClose=${() => { this.pluginsConfigDialogOpen = false; }} .onReloaded=${() => this.sessions.refreshSelectedSession(state.selectedSession?.id)}></plugins-config-dialog>` : null}
+        ${this.skillsConfigDialogOpen && state.selectedWorkspace !== undefined ? html`<skills-config-dialog .machine=${state.selectedMachine} .cwd=${state.selectedWorkspace.path} .onSkillsChanged=${() => this.projectManagerSkill?.refresh()} .onClose=${() => { this.skillsConfigDialogOpen = false; }}></skills-config-dialog>` : null}
+        ${this.pluginsConfigDialogOpen && state.selectedWorkspace !== undefined ? html`<plugins-config-dialog .machine=${state.selectedMachine} .cwd=${state.selectedWorkspace.path} .session=${state.selectedSession} .onPackageMutationAcknowledged=${() => this.projectManagerSkill?.refresh()} .onClose=${() => { this.pluginsConfigDialogOpen = false; }} .onReloaded=${() => this.sessions.refreshSelectedSession(state.selectedSession?.id)}></plugins-config-dialog>` : null}
         ${this.systemPromptDialogOpen && state.selectedSession !== undefined ? html`<system-prompt-dialog .machine=${state.selectedMachine} .session=${state.selectedSession} .onClose=${() => { this.systemPromptDialogOpen = false; }}></system-prompt-dialog>` : null}
         ${state.themeDialog !== undefined ? html`<command-picker title=${state.themeDialog.title} .options=${state.themeDialog.options} .selectedValue=${state.themeDialog.selectedValue} .onPick=${(value: string) => { this.pickTheme(value); }} .onCancel=${() => { this.setState({ themeDialog: undefined }); }}></command-picker>` : null}
         ${state.authDialog !== undefined ? html`<auth-dialog .state=${state.authDialog} .onChooseMethod=${(authType: "oauth" | "api_key") => { void this.auth.chooseLoginMethod(authType); }} .onSelectProvider=${(providerId: string, authType: "oauth" | "api_key") => { void this.auth.selectLoginProvider(providerId, authType); }} .onApiKeyInput=${(value: string) => { this.auth.updateApiKey(value); }} .onSaveApiKey=${() => { void this.auth.saveApiKey(); }} .onLogoutProvider=${(providerId: string) => { void this.auth.logoutProvider(providerId); }} .onOAuthInput=${(value: string) => { this.auth.updateOAuthInput(value); }} .onOAuthRespond=${(value?: string) => { void this.auth.respondOAuth(value); }} .onOAuthCancel=${() => { void this.auth.cancelOAuth(); }} .onCancel=${() => { this.auth.closeDialog(); }}></auth-dialog>` : null}
-        ${activeActivity === undefined ? null : html`<plugin-activity-dialog .activity=${activeActivity.activity} .context=${activeActivity.context} .onClose=${() => { this.closeActivityRailItem(activeActivity.activity.id, activeActivity.generation); }} .onReportError=${this.reportActivityRailError}></plugin-activity-dialog>`}
+        ${activeActivity === undefined ? null : keyed(activeActivity.generation, html`<plugin-activity-dialog .activity=${activeActivity.activity} .context=${activeActivity.context} .onClose=${() => { this.closeActivityRailItem(activeActivity.activity.id, activeActivity.generation); }} .onReportError=${this.reportActivityRailError}></plugin-activity-dialog>`)}
         ${gitUpdateManagerWorkspace === undefined ? null : html`<git-update-manager-panel .workspace=${gitUpdateManagerWorkspace} .machineId=${selectedMachineId(state)} .onStatusChange=${(gitStatus: GitStatusResponse) => { this.applyGitUpdateManagerStatus(gitUpdateManagerWorkspace, selectedMachineId(state), gitStatus); }} .onClose=${this.handleCloseGitUpdateManagerPanel}></git-update-manager-panel>`}
         ${this.terminalModalOpen ? this.renderTerminalModal() : null}
         ${keyed(this.recentProjectDialogGeneration, this.renderRecentProjectDialog())}
-        ${this.settingsSection !== undefined ? html`<settings-dialog .section=${this.settingsSection} .machine=${state.selectedMachine} .machineRuntime=${this.selectedMachineRuntime()} .actions=${this.getDefaultActions()} .speechInputSettings=${this.speechInputSettings} .speechInputSettingsRequestSeq=${this.speechInputSettingsRequestSeq} .isSpeechInputSettingsRequestCurrent=${this.isSpeechInputSettingsRequestCurrent} .showHostSpeechSettings=${selectedMachineId(state) === "local"} .browserNotificationState=${this.browserNotifications?.snapshot} .onSetBrowserNotificationsEnabled=${(enabled: boolean) => this.browserNotifications?.setEnabled(enabled) ?? Promise.resolve()} .onTestBrowserNotification=${() => this.browserNotifications?.sendTestNotification() ?? Promise.resolve("blocked" as const)} .hostSpeechStatus=${selectedMachineId(state) === "local" ? this.hostSpeech.snapshot.status : undefined} .hostSpeechStatusLoading=${selectedMachineId(state) === "local" && this.hostSpeech.snapshot.loadingStatus} .onReloadHostSpeech=${selectedMachineId(state) === "local" ? () => this.hostSpeech.refreshStatus() : undefined} .onNavigate=${(section: SettingsSection) => { this.navigateSettings(section); }} .onClose=${() => { this.closeSettings(); }} .onConfigSaved=${(config: PiWebUiConfigValues) => { this.applyClientConfig(config); }} .onSpeechInputSettingsLoaded=${(response: SpeechInputSettingsResponse) => { this.handleSpeechInputSettingsLoaded(response); }} .onSpeechInputSettingsSaved=${(response: SpeechInputSettingsResponse) => { this.handleSpeechInputSettingsSaved(response); }} .onModelTiersSaved=${(machineId: string, response: ModelTierSettingsResponse) => { this.handleModelTiersSaved(machineId, response); }} .onRefreshMachineRuntime=${async (machineId: string) => { await this.machines.refreshMachineRuntime(machineId); }}></settings-dialog>` : null}
+        ${this.settingsSection !== undefined ? html`<settings-dialog .section=${this.settingsSection} .machine=${state.selectedMachine} .cwd=${state.selectedWorkspace?.path} .machineRuntime=${this.selectedMachineRuntime()} .actions=${this.getDefaultActions()} .speechInputSettings=${this.speechInputSettings} .speechInputSettingsRequestSeq=${this.speechInputSettingsRequestSeq} .isSpeechInputSettingsRequestCurrent=${this.isSpeechInputSettingsRequestCurrent} .showHostSpeechSettings=${selectedMachineId(state) === "local"} .browserNotificationState=${this.browserNotifications?.snapshot} .onSetBrowserNotificationsEnabled=${(enabled: boolean) => this.browserNotifications?.setEnabled(enabled) ?? Promise.resolve()} .onTestBrowserNotification=${() => this.browserNotifications?.sendTestNotification() ?? Promise.resolve("blocked" as const)} .hostSpeechStatus=${selectedMachineId(state) === "local" ? this.hostSpeech.snapshot.status : undefined} .hostSpeechStatusLoading=${selectedMachineId(state) === "local" && this.hostSpeech.snapshot.loadingStatus} .onReloadHostSpeech=${selectedMachineId(state) === "local" ? () => this.hostSpeech.refreshStatus() : undefined} .onNavigate=${(section: SettingsSection) => { this.navigateSettings(section); }} .onClose=${() => { this.closeSettings(); }} .onConfigSaved=${(config: PiWebUiConfigValues) => { this.applyClientConfig(config); }} .onSpeechInputSettingsLoaded=${(response: SpeechInputSettingsResponse) => { this.handleSpeechInputSettingsLoaded(response); }} .onSpeechInputSettingsSaved=${(response: SpeechInputSettingsResponse) => { this.handleSpeechInputSettingsSaved(response); }} .onModelTiersSaved=${(machineId: string, response: ModelTierSettingsResponse) => { this.handleModelTiersSaved(machineId, response); }} .onPackageMutationAcknowledged=${() => this.projectManagerSkill?.refresh()} .onRefreshMachineRuntime=${async (machineId: string) => { await this.machines.refreshMachineRuntime(machineId); }}></settings-dialog>` : null}
       </div>
       <div
         class=${`notification-surface ${this.appShell.isDesktopActivityRailLayout ? "desktop" : "sheet"}`}

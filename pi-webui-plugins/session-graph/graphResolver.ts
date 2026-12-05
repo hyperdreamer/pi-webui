@@ -4,7 +4,9 @@ import type {
   PluginSessionLink,
   PluginSessionLinkSnapshot,
   PluginSessionLinks,
+  PluginSessionProbeOptions,
   PluginSessionProbeResult,
+  PluginSessionGraphResolution,
 } from "@hyperdreamer/pi-webui/plugin-api";
 
 const PROBE_BUDGET = 24;
@@ -24,17 +26,7 @@ interface Failure {
   readonly status?: number;
 }
 
-export interface GraphResolution {
-  status: "empty" | "ready" | "error" | "incomplete";
-  link?: PluginSessionLink;
-  text?: string;
-  artifact?: PluginSessionArtifactResult & { ok: true };
-  verified?: boolean;
-  title?: "latest graph" | "latest readable graph";
-  newerUnreadable?: { target: string; code: PluginSessionArtifactErrorCode };
-  error?: { code: PluginSessionArtifactErrorCode; message: string; status?: number };
-  incompleteReason?: "probe-budget" | "read-budget";
-}
+export type GraphResolution = PluginSessionGraphResolution;
 
 interface ClassificationOptions {
   cache: Map<string, { text: string; signals: number }>;
@@ -69,7 +61,11 @@ async function resolveGraph(
   for (const link of candidates) {
     if (probeCount >= PROBE_BUDGET) return incomplete("probe-budget");
     probeCount += 1;
-    const probeResult = await probe(link, { maxBytes: PROBE_BYTES });
+    const probeOptions: PluginSessionProbeOptions = {
+      maxBytes: PROBE_BYTES,
+      ...(options?.bypassCache === true ? { bypassCache: true } : {}),
+    };
+    const probeResult = await probe(link, probeOptions);
     if (!probeResult.ok) {
       const failure = failureFromProbe(probeResult);
       failures.push(failure);
@@ -80,7 +76,9 @@ async function resolveGraph(
 
     if (readCount >= READ_BUDGET) return incomplete("read-budget");
     readCount += 1;
-    const artifact = await read(link);
+    const artifact = options?.bypassCache === true
+      ? await read(link, { bypassCache: true })
+      : await read(link);
     if (!artifact.ok) return errorResult(artifact.error, link);
 
     const key = JSON.stringify([link.target, artifact.sha256, artifact.size, artifact.modifiedAt ?? ""]);
