@@ -776,3 +776,14 @@ function isGlobalKeyDownHandler(value: unknown): value is GlobalKeyDownHandler {
 function isChatObscuredMethod(value: unknown): value is IsChatObscured {
   return typeof value === "function";
 }
+
+describe("activity rail element registration", () => {
+  it("registers the activity-rail custom element when the app module loads", () => {
+    // The app shell renders <activity-rail>; if PiWebUiApp imports the component
+    // in a type-only position, the module is elided, the element is never defined,
+    // and the browser renders an unknown tag with zero width, removing the whole
+    // rail instead of only a plugin item.
+    expect(customElements.get("activity-rail")).toBeDefined();
+    expect(PiWebUiApp).toBeDefined();
+  });
+});
