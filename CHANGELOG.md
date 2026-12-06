@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.34.1
+
+### Patch Changes
+
+- 5c0ad42: Keep recoverable session-notification refresh failures in the notification tray without leaving a stale app-wide error banner.
+
 ## 1.34.0
 
 ### Minor Changes
