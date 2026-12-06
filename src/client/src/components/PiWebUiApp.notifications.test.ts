@@ -447,6 +447,42 @@ describe("PiWebUiApp selected-session notification surface", () => {
     expect(inboxRead).not.toHaveBeenCalled();
   });
 
+  it("keeps a refresh failure in the notification surface and preserves an unrelated app error after recovery", async () => {
+    const syntheticSession: SessionInfo = {
+      ...session,
+      id: "synthetic-notification-refresh-7e4c9f1d",
+      path: "/sessions/synthetic-notification-refresh-7e4c9f1d.jsonl",
+    };
+    const unrelatedAppError = "Unrelated app error";
+    const inboxRead = vi.spyOn(api, "notificationInbox")
+      .mockRejectedValueOnce(new Error("Session not found"))
+      .mockResolvedValueOnce(snapshot([notification(1)], 1, syntheticSession));
+    const app = await mountApp({
+      ...selectedState(syntheticSession),
+      selectedNotificationInbox: undefined,
+    });
+    const controller = appNotifications(app);
+    controller.prepareSelectedSession(syntheticSession, "local");
+    patchAppState(app, { error: unrelatedAppError });
+
+    await controller.refreshSelectedSession(syntheticSession, "local");
+    const tray = await openNotifications(app);
+    expect(inboxRead).toHaveBeenCalledExactlyOnceWith({ id: syntheticSession.id, cwd: syntheticSession.cwd }, "local");
+    expect(controller.failureMessage).toContain("Session not found");
+    expect(tray.shadowRoot?.querySelector("[role='alert']")?.textContent).toContain("Session not found");
+    expect(tray.shadowRoot?.querySelector<HTMLButtonElement>(".notification-retry")).not.toBeNull();
+    expect(app.shadowRoot?.querySelector(".error")?.textContent).toBe(unrelatedAppError);
+
+    await controller.refreshSelectedSession(syntheticSession, "local");
+    await renderNotifications(app);
+    expect(inboxRead).toHaveBeenCalledTimes(2);
+    expect(currentAppState(app).selectedNotificationInbox).toMatchObject({ sessionId: syntheticSession.id, cwd: syntheticSession.cwd, status: "fresh" });
+    expect(controller.failureMessage).toBeUndefined();
+    expect(app.shadowRoot?.querySelector(".error")?.textContent).toBe(unrelatedAppError);
+    expect(app.shadowRoot?.querySelector(".error")?.textContent).not.toContain("Failed to refresh notifications");
+    expect(tray.shadowRoot?.querySelector("[role='alert']")).toBeNull();
+  });
+
   it("removes a failed Retry alert when the same selected machine recovers", async () => {
     const remote: Machine = { ...machine, id: "remote", name: "Remote", kind: "remote" };
     const offline = { machineId: "remote", ok: false, checkedAt: "before", status: "offline" as const };

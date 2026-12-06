@@ -357,7 +357,6 @@ export class SessionNotificationController {
         if (!this.ownsRefreshPass(operation, join)) continue;
         this.reconcileFailedJoin(target, base, join.events);
         this.failure = `Failed to refresh notifications for session ${target.sessionId}: ${errorMessage(error)}`;
-        this.setState({ error: this.failure });
         this.onBackgroundError(`Failed to refresh notifications for session ${target.sessionId}`, error);
         this.publishProjection();
         // A failed invalidation remains available for Retry. A subscription
