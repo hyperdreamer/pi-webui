@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.35.0
+
+### Minor Changes
+
+- a993db7: Upgrade the supported Pi core and coding agent dependencies to the 1.10.0 release (`^1.10.0` and `>=1.10.0 <2`).
+
 ## 1.34.1
 
 ### Patch Changes
