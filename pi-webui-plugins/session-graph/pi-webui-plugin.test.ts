@@ -3,6 +3,8 @@
 /* eslint-disable @typescript-eslint/consistent-type-assertions, @typescript-eslint/require-await, @typescript-eslint/unbound-method */
 
 import type { TemplateResult } from "lit";
+import { readFileSync } from "node:fs";
+import { URL as NodeURL } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   ActivityRailContext,
@@ -17,7 +19,7 @@ import type {
 } from "@hyperdreamer/pi-webui/plugin-api";
 import { createSessionGraphAvailabilityController } from "../../src/client/src/controllers/sessionGraphAvailabilityController";
 import { defineSessionLinkedGraphElement } from "./linkedGraphElement.js";
-import { BUILD_U } from "./graphFixtures.testSupport.js";
+import { BUILD_U, PM_U, PIPES, SOURCE_STRING } from "./graphFixtures.testSupport.js";
 import plugin from "./pi-webui-plugin.js";
 
 const F = "f".repeat(64);
@@ -167,6 +169,8 @@ describe("session graph Activity Rail plugin", () => {
     const graphBytes = new TextEncoder().encode(graphText).byteLength;
     expect(graphArtifact(graphLink, graphText).text).toBe(BUILD_U);
     expect(graphArtifact(graphLink, graphText).size).toBe(graphBytes);
+    expect(graphText).not.toContain("Render: #12");
+    expect(graphText).not.toContain("SESSION SOURCE");
     const resolution = readyResolution(graphLink, graphText);
     expect(resolution.status).toBe("ready");
     expect(resolution.text).toBe(BUILD_U);
@@ -178,6 +182,77 @@ describe("session graph Activity Rail plugin", () => {
     expect(plugin.activate({ apiVersion: 1, pluginId: "session-graph", html: stubTag, svg: stubTag, capabilities: {} }).contributions).toEqual({});
     const activity = activatePlugin().contributions.activityRailItems?.[0];
     expect(activity).toMatchObject({ id: "session.graph", title: "Progress graph" });
+  });
+
+  it("publishes graph-free content as Option A empty through the real host projection", async () => {
+    const links = fakeLinks();
+    links.probe = vi.fn<PluginSessionLinks["probe"]>(async (candidate) => ({
+      ok: true,
+      link: candidate,
+      text: PIPES,
+      bytes: new TextEncoder().encode(PIPES).byteLength,
+      truncated: false,
+    }));
+    links.read = vi.fn<PluginSessionLinks["read"]>(async (candidate) => graphArtifact(candidate, SOURCE_STRING));
+    const controller = createSessionGraphAvailabilityController();
+    controller.setTarget(graphTarget, links);
+    controller.setOwners({ railVisible: true, dialogVisible: true, documentVisible: true });
+    await vi.waitFor(() => { expect(controller.snapshot().status).toBe("empty"); });
+    const projection = controller.snapshot();
+    const activity = activatePlugin().contributions.activityRailItems?.[0];
+    if (activity?.visible === undefined || activity.badge === undefined) throw new Error("Expected Activity Rail callbacks");
+    const context = activityContext(projection, { requestRender: vi.fn(), close: vi.fn() }, links);
+    expect(activity.visible(context)).toBe(true);
+    expect(activity.badge(context)).toBeUndefined();
+    const element = mountGraph(projection, context.host, links);
+    expect(element.shadowRoot?.querySelector(".empty-state h2")?.textContent).toBe("No progress graph found");
+    expect(element.shadowRoot?.querySelector(".empty-state p")?.textContent).toBe("Linked artifacts did not contain a graph.");
+    expect(element.shadowRoot?.textContent).not.toContain("import sys");
+    expect(element.shadowRoot?.textContent).not.toContain("Build progress");
+    controller.dispose();
+  });
+
+  it("publishes one complete BUILD-U result to both badge and dialog", async () => {
+    const links = fakeLinks();
+    links.probe = vi.fn<PluginSessionLinks["probe"]>(async (candidate) => ({
+      ok: true,
+      link: candidate,
+      text: BUILD_U,
+      bytes: new TextEncoder().encode(BUILD_U).byteLength,
+      truncated: false,
+    }));
+    links.read = vi.fn<PluginSessionLinks["read"]>(async (candidate) => graphArtifact(candidate, BUILD_U));
+    const controller = createSessionGraphAvailabilityController();
+    controller.setTarget(graphTarget, links);
+    controller.setOwners({ railVisible: true, dialogVisible: true, documentVisible: true });
+    await vi.waitFor(() => { expect(controller.snapshot().status).toBe("ready"); });
+    const projection = controller.snapshot();
+    const activity = activatePlugin().contributions.activityRailItems?.[0];
+    if (activity?.visible === undefined || activity.badge === undefined) throw new Error("Expected graph contribution");
+    const context = activityContext(projection, { requestRender: vi.fn(), close: vi.fn() }, links);
+    expect(activity.visible(context)).toBe(true);
+    const badge = activity.badge(context);
+    if (badge === undefined || typeof badge !== "object" || !("strings" in badge)) throw new Error("Expected availability dot");
+    const badgeMarkup = badge.strings.join("");
+    expect((badgeMarkup.match(/class="activity-rail-availability-dot"/gu) ?? [])).toHaveLength(1);
+    expect(badgeMarkup).toContain('aria-hidden="true"');
+    const rendered = activity.render(context);
+    expect(rendered.values).toContain(context);
+    const element = mountGraph(projection, context.host, links);
+    expect(element.shadowRoot?.querySelector("pre")?.textContent).toBe(BUILD_U);
+    expect(context.sessionGraphResolution).toBe(projection);
+    controller.dispose();
+  });
+
+  it("keeps the complete PM-U presentation after PM parsing is owned by the host", () => {
+    const element = mountGraph({ status: "ready", resolution: readyResolution(graphLink, PM_U) });
+    expect(element.shadowRoot?.querySelector("pre")?.textContent).toBe(PM_U);
+    element.remove();
+  });
+
+  it("rejects resolver ownership in the graph element source", () => {
+    const source = readFileSync(new NodeURL("./linkedGraphElement.ts", import.meta.url), "utf8");
+    expect(source).not.toMatch(/resolveLatestGraph|sessionLinks\.(?:probe|read|snapshot)/u);
   });
 
   it("shows the activity and badge from the selected session and shared host projection", () => {

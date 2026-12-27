@@ -441,12 +441,14 @@ function readyGraphResolution(link: PluginSessionLink = pmFullRenderLink, text =
 function mountProjectedGraph(
   sessionGraphResolution: PluginSessionGraphAvailability,
   host: { refreshSessionGraph?: () => Promise<void> } = { refreshSessionGraph: vi.fn(async () => undefined) },
+  sessionLinks?: PluginSessionLinks,
 ): { element: SessionLinkedGraphTestElement; host: typeof host } {
   const element = document.createElement("session-linked-graph") as SessionLinkedGraphTestElement;
   element.context = {
     state: { selectedSession: { id: "session-1" } },
     host,
     sessionGraphResolution,
+    ...(sessionLinks === undefined ? {} : { sessionLinks }),
   } as unknown as ActivityRailContext;
   document.body.append(element);
   return { element, host };
@@ -618,6 +620,35 @@ describe("session-linked-graph host projection", () => {
       expect(refreshSessionGraph).toHaveBeenCalledTimes(refreshable ? 1 : 0);
       element.remove();
     }
+  });
+
+  it("keeps the element presentation-only and renders the exact empty copy", async () => {
+    const snapshot = vi.fn(() => snapshotFor(pmFullRenderTarget));
+    const subscribe = vi.fn(() => () => undefined);
+    const probe = vi.fn<PluginSessionLinks["probe"]>(async (candidate) => graphProbe(candidate, BUILD_U));
+    const read = vi.fn<PluginSessionLinks["read"]>(async (candidate) => graphArtifact(candidate, BUILD_U));
+    const links = { snapshot, subscribe, refresh: vi.fn(async () => undefined), probe, read } as unknown as PluginSessionLinks;
+    const refreshSessionGraph = vi.fn(async () => undefined);
+    const { element } = mountProjectedGraph({ status: "ready", resolution: readyGraphResolution() }, { refreshSessionGraph }, links);
+    expect(snapshot).not.toHaveBeenCalled();
+    expect(subscribe).not.toHaveBeenCalled();
+    expect(probe).not.toHaveBeenCalled();
+    expect(read).not.toHaveBeenCalled();
+    element.shadowRoot?.querySelector<HTMLButtonElement>("[data-refresh]")?.click();
+    await settleGraphElement();
+    expect(refreshSessionGraph).toHaveBeenCalledOnce();
+    expect(element.shadowRoot?.querySelector("pre")?.textContent).toBe(BUILD_U);
+
+    const empty = mountProjectedGraph({ status: "empty", resolution: { status: "empty" } });
+    expect(empty.element.shadowRoot?.querySelector(".empty-state h2")?.textContent).toBe("No progress graph found");
+    expect(empty.element.shadowRoot?.querySelector(".empty-state p")?.textContent).toBe("Linked artifacts did not contain a graph.");
+    expect(empty.element.shadowRoot?.textContent).not.toContain("import sys");
+    expect(empty.element.shadowRoot?.textContent).not.toContain("Build progress");
+  });
+
+  it("rejects resolver ownership in the graph element source", () => {
+    const source = readFileSync(new NodeURL("./linkedGraphElement.ts", import.meta.url), "utf8");
+    expect(source).not.toMatch(/resolveLatestGraph|sessionLinks\.(?:probe|read|snapshot)/u);
   });
 
   it("keeps the graph layout and supported theme tokens", () => {
