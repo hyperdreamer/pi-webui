@@ -8,7 +8,9 @@ import type {
   PluginSessionLinkSnapshot,
   PluginSessionLinks,
   PluginSessionProbeOptions,
+  PluginSessionProbeResult,
 } from "@hyperdreamer/pi-webui/plugin-api";
+import { BUILD_U } from "../../../../pi-webui-plugins/session-graph/graphFixtures.testSupport.js";
 import type { SelectedFeatureTarget } from "./types";
 import { createSessionGraphAvailabilityController, graphLinkSetKey } from "./sessionGraphAvailabilityController";
 
@@ -20,7 +22,6 @@ const target: SelectedFeatureTarget = {
   sessionId: "session-1",
   archived: false,
 };
-const graphText = "progress\n├─ item\nPROGRESS done: 1/1";
 
 function link(overrides: Partial<PluginSessionLink> = {}): PluginSessionLink {
   return {
@@ -52,21 +53,31 @@ function snapshot(overrides: Partial<PluginSessionLinkSnapshot> = {}): PluginSes
   };
 }
 
-function artifactFor(candidate: PluginSessionLink): PluginSessionArtifactResult & { ok: true } {
+function completeBuildArtifact(candidate: PluginSessionLink): Extract<PluginSessionArtifactResult, { readonly ok: true }> {
   return {
     ok: true,
     link: candidate,
-    text: graphText,
-    size: graphText.length,
+    text: BUILD_U,
+    size: new TextEncoder().encode(BUILD_U).byteLength,
     sha256: "a".repeat(64),
     fetchedAt: "now",
+  };
+}
+
+function completeBuildProbe(candidate: PluginSessionLink): PluginSessionProbeResult {
+  return {
+    ok: true,
+    link: candidate,
+    text: BUILD_U,
+    bytes: new TextEncoder().encode(BUILD_U).byteLength,
+    truncated: false,
   };
 }
 
 function resolution(status: PluginSessionGraphResolution["status"] = "ready"): PluginSessionGraphResolution {
   if (status !== "ready") return { status };
   const candidate = link();
-  return { status, link: candidate, text: graphText, artifact: artifactFor(candidate) };
+  return { status, link: candidate, text: BUILD_U, artifact: completeBuildArtifact(candidate) };
 }
 
 function deferred<T>(): { promise: Promise<T>; resolve(value: T): void; reject(error: unknown): void } {
@@ -144,11 +155,11 @@ function createLinks(initial: PluginSessionLinkSnapshot = snapshot()): TestLinks
     refresh: () => Promise.resolve(),
     probe: (candidate, options) => {
       probeCalls.push({ link: candidate, options });
-      return Promise.resolve({ ok: true, link: candidate, text: graphText, bytes: graphText.length, truncated: false });
+      return Promise.resolve(completeBuildProbe(candidate));
     },
     read: (candidate, options) => {
       readCalls.push({ link: candidate, options });
-      return Promise.resolve(artifactFor(candidate));
+      return Promise.resolve(completeBuildArtifact(candidate));
     },
     publish: (value) => {
       current = value;

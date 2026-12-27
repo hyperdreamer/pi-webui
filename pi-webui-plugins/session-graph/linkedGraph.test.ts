@@ -17,11 +17,12 @@ import type {
 import { createSessionGraphAvailabilityController } from "../../src/client/src/controllers/sessionGraphAvailabilityController";
 import { defineSessionLinkedGraphElement } from "./linkedGraphElement.js";
 import { createCachedGraphResolver, resolveLatestGraph } from "./graphResolver.js";
+import type { GraphResolution } from "./graphResolver.js";
+import { CORE_GRAPH_FIXTURES, BUILD_U, BUILD_A, SOURCE_STRING, PIPES, type GraphFixture } from "./graphFixtures.testSupport.js";
 
 const F = "f".repeat(64);
 const D = "d".repeat(64);
 const pmFullRenderTarget = `/abs/state/reports/progress-12-main-${F}-${D}.txt`;
-const pmFullRenderText = `Render: #12 | boundary: ready | mode: full\n│ SESSION SOURCE\n├─ Design ····· done\n└─ Lanes 0/9 pending\nPROGRESS done: 3/4`;
 const pmFullRenderLink: PluginSessionLink = {
   id: `file\u0000${pmFullRenderTarget}`,
   target: pmFullRenderTarget,
@@ -36,10 +37,7 @@ const pmFullRenderLink: PluginSessionLink = {
   verification: { digest: D, fingerprint: F, ordinal: { message: 12, part: 0, match: 0 } },
 };
 const pmCitationMessage = `[graph](${pmFullRenderTarget})\nFingerprint: sha256:${F}`;
-const nonPmGraphText = `Build progress
-├─ contracts done
-└─ tests pending
-PROGRESS done: 3/4`;
+const nonPmGraphText = BUILD_U;
 const extensionlessGraphTarget = "/tmp/latest-graph";
 const urlGraphTarget = "https://graphs.example.test/latest";
 const graphlessPmNamedText = "A report containing ordinary prose.";
@@ -87,8 +85,8 @@ const graphArtifact = (link: PluginSessionLink, text: string, sha256 = "a".repea
 });
 
 const newerNonGraphLinks = Array.from({ length: 13 }, (_, index) => linkFor(`/tmp/newer-${String(index)}.txt`, 30 - index));
-const probeText = vi.fn(async (link: PluginSessionLink) => ({ ok: true, link, text: nonPmGraphText, bytes: nonPmGraphText.length, truncated: false }));
-const readGraph = vi.fn(async (link: PluginSessionLink) => graphArtifact(link, link.target === pmFullRenderTarget ? pmFullRenderText : nonPmGraphText));
+const probeText = vi.fn(async (link: PluginSessionLink) => graphProbe(link, BUILD_U));
+const readGraph = vi.fn(async (link: PluginSessionLink) => graphArtifact(link, BUILD_U));
 
 function errorProbe(link: PluginSessionLink, code: PluginSessionArtifactErrorCode): PluginSessionProbeResult {
   return { ok: false, link, text: "", bytes: 0, truncated: false, error: { code, message: code } };
@@ -102,13 +100,31 @@ function graphProbe(link: PluginSessionLink, text = nonPmGraphText, truncated = 
   return { ok: true, link, text, bytes: new TextEncoder().encode(text).byteLength, truncated };
 }
 
+async function resolveFixture(fixture: GraphFixture): Promise<GraphResolution> {
+  const candidate = linkFor(`/tmp/fixture-${fixture.id}`, 1);
+  return resolveLatestGraph(
+    snapshotWith([candidate]),
+    async (link) => graphProbe(link, fixture.text),
+    async (link) => graphArtifact(link, fixture.text),
+  );
+}
+
+async function resolveText(text: string): Promise<GraphResolution> {
+  const candidate = linkFor("/tmp/generic-order-case", 1);
+  return resolveLatestGraph(
+    snapshotWith([candidate]),
+    async (link) => graphProbe(link, text),
+    async (link) => graphArtifact(link, text),
+  );
+}
+
 defineSessionLinkedGraphElement();
 
 type SessionLinkedGraphTestElement = HTMLElement & {
   context?: ActivityRailContext;
 };
 
-function readyGraphResolution(link: PluginSessionLink = pmFullRenderLink, text = pmFullRenderText): PluginSessionGraphResolution {
+function readyGraphResolution(link: PluginSessionLink = pmFullRenderLink, text = BUILD_U): PluginSessionGraphResolution {
   return {
     status: "ready",
     link,
@@ -308,7 +324,7 @@ describe("session-linked-graph host projection", () => {
     expect(style).toContain("color: var(--pi-text)");
     expect(style).toMatch(/linear-gradient\([^)]*var\(--pi-bg\)/u);
     expect(style).not.toMatch(/--surface-raised|--text-primary|--text-secondary|--text-warning|--text-danger/u);
-    expect(element.shadowRoot?.querySelector("pre")?.textContent).toContain("\n│ SESSION SOURCE\n");
+    expect(element.shadowRoot?.querySelector("pre")?.textContent).toBe(BUILD_U);
     expect(element.shadowRoot?.querySelector("pre")?.style.whiteSpace).toBe("pre");
     expect(style).toContain("overflow-x: auto");
     expect(style).toContain("grid-template-columns: minmax(190px, 212px)");
@@ -430,9 +446,9 @@ describe("resolveLatestGraph", () => {
   it("finds an older graph after newer non-graph links", async () => {
     const newer = newerNonGraphLinks.slice(0, 7);
     const probe = vi.fn(async (link: PluginSessionLink) => link === pmFullRenderLink
-      ? graphProbe(link, pmFullRenderText, true)
+      ? graphProbe(link, BUILD_U, true)
       : graphProbe(link, "ordinary prose", false));
-    const read = vi.fn(async (link: PluginSessionLink) => graphArtifact(link, link === pmFullRenderLink ? pmFullRenderText : "ordinary prose"));
+    const read = vi.fn(async (link: PluginSessionLink) => graphArtifact(link, link === pmFullRenderLink ? BUILD_U : "ordinary prose"));
 
     const result = await resolveLatestGraph(snapshotWith([...newer, pmFullRenderLink]), probe, read);
 
@@ -447,7 +463,7 @@ describe("resolveLatestGraph", () => {
 
   it("falls back to an older graph after more than twelve newer probe failures", async () => {
     const probe = vi.fn(async (link: PluginSessionLink) => link === pmFullRenderLink
-      ? graphProbe(link, pmFullRenderText)
+      ? graphProbe(link, BUILD_U)
       : errorProbe(link, "unsupported"));
     const result = await resolveLatestGraph(snapshotWith([...newerNonGraphLinks, pmFullRenderLink]), probe, readGraph);
     expect(result.status).toBe("ready");
@@ -459,7 +475,7 @@ describe("resolveLatestGraph", () => {
   it("accepts extensionless and non-PM graph content", async () => {
     expect((await resolveLatestGraph(snapshotFor(extensionlessGraphTarget), probeText, readGraph)).status).toBe("ready");
     const nonPm = linkFor("/tmp/non-pm-graph", 2);
-    const result = await resolveLatestGraph(snapshotWith([nonPm]), probeText, readGraph);
+    const result = await resolveLatestGraph(snapshotWith([nonPm]), async (link) => graphProbe(link, BUILD_A), async (link) => graphArtifact(link, BUILD_A));
     expect(result.status).toBe("ready");
     expect(result.link).toBe(nonPm);
   });
@@ -536,16 +552,13 @@ describe("resolveLatestGraph", () => {
     expect(read).toHaveBeenCalledExactlyOnceWith(link);
   });
 
-  it("reads truncated graph prefixes and classifies the full artifact", async () => {
-    const link = linkFor("/tmp/large-graph.txt", 4);
-    const fullText = `${nonPmGraphText}\n${"graph detail ".repeat(700)}`;
-    const probe = vi.fn(async (candidate: PluginSessionLink) => graphProbe(candidate, nonPmGraphText, true));
-    const read = vi.fn(async (candidate: PluginSessionLink) => graphArtifact(candidate, fullText));
-
+  it("rejects a graph-like probe when the full read is SOURCE-STRING", async () => {
+    const link = linkFor("/tmp/graph-like-source", 4);
+    const probe = vi.fn(async (candidate: PluginSessionLink) => graphProbe(candidate, BUILD_U, true));
+    const read = vi.fn(async (candidate: PluginSessionLink) => graphArtifact(candidate, SOURCE_STRING));
     const result = await resolveLatestGraph(snapshotWith([link]), probe, read);
-
-    expect(result).toMatchObject({ status: "ready", link, text: fullText });
-    expect(read).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({ status: "empty" });
+    expect(read).toHaveBeenCalledExactlyOnceWith(link);
   });
 
   it("treats a newer accepted-text full-read failure as terminal", async () => {
@@ -561,7 +574,7 @@ describe("resolveLatestGraph", () => {
     const newerDenied = linkFor("/tmp/newer-denied.txt", 30);
     const probeDeniedThenGraph = vi.fn(async (link: PluginSessionLink) => link === newerDenied
       ? errorProbe(link, "denied")
-      : graphProbe(link, pmFullRenderText));
+      : graphProbe(link, BUILD_U));
     const result = await resolveLatestGraph(snapshotWith([newerDenied, pmFullRenderLink]), probeDeniedThenGraph, readGraph);
     expect(result).toMatchObject({ status: "ready", title: "latest readable graph", newerUnreadable: { target: newerDenied.target, code: "denied" } });
   });
@@ -592,8 +605,8 @@ describe("resolveLatestGraph", () => {
 
   it("stops at the read cap for complete prose before reaching an older graph", async () => {
     const newer = Array.from({ length: 24 }, (_, index) => linkFor(`/tmp/prose-${String(index)}`, 100 - index));
-    const probe = vi.fn(async (link: PluginSessionLink) => graphProbe(link, link === pmFullRenderLink ? pmFullRenderText : "ordinary prose"));
-    const read = vi.fn(async (link: PluginSessionLink) => graphArtifact(link, link === pmFullRenderLink ? pmFullRenderText : "ordinary prose"));
+    const probe = vi.fn(async (link: PluginSessionLink) => graphProbe(link, link === pmFullRenderLink ? BUILD_U : "ordinary prose"));
+    const read = vi.fn(async (link: PluginSessionLink) => graphArtifact(link, link === pmFullRenderLink ? BUILD_U : "ordinary prose"));
 
     const result = await resolveLatestGraph(snapshotWith([...newer, pmFullRenderLink]), probe, read);
 
@@ -625,35 +638,107 @@ describe("resolveLatestGraph", () => {
     expect(result).toMatchObject({ status: "ready", link: final });
   });
 
-  it.each([
-    ["| progress.done", [true, true, false, true]],
-    ["/tmp/progress-12.txt", [true, false, false, true]],
-    ["https://example.test/progress.done", [true, false, false, true]],
-    ["A report named progress-12.txt containing ordinary prose.", [true, false, false, true]],
-    ["/tmp/ordinary.txt | done: 1", [false, true, false, true]],
-    ["/tmp/ordinary.txt", [false, false, false, false]],
-    ["graph #12", [true, false, false, false]],
-  ] as const)("classifies the original content with the specified signal expressions %s", async (text, expectedSignals) => {
-    const signals = [
-      /\bgraph\s*#\d+\b|\bprogress\b/iu.test(text),
-      /│|├─|└─|\+-|\|/u.test(text),
-      /\[[^\]\r\n]*[░#][^\]\r\n]*\]|\b(?:100|[1-9]?\d)%\b/u.test(text),
-      /\bPROGRESS\b|\b(?:done|pending|running|blocked)\s*[:=]?\s*\d+(?:\s*\/\s*\d+)?\b/iu.test(text),
-    ];
-    expect(signals).toEqual(expectedSignals);
-    const candidate = linkFor("/tmp/classifier.txt", 1);
-    const result = await resolveLatestGraph(snapshotWith([candidate]), async (link) => graphProbe(link, text), async (link) => graphArtifact(link, text));
-    expect(result.status).toBe(expectedSignals.filter(Boolean).length >= 2 ? "ready" : "empty");
+  it.each(CORE_GRAPH_FIXTURES.filter(({ expected }) => expected === "empty"))("rejects the complete non-graph fixture $id", async (fixture) => {
+    const result = await resolveFixture(fixture);
+    expect(result.status).toBe("empty");
+    expect(result.link).toBeUndefined();
+    expect(result.title).toBeUndefined();
   });
 
-  it("requires two independent graph signals and leaves title absent for graphless results", async () => {
-    const singleSignalTexts = [
+  it.each(CORE_GRAPH_FIXTURES.filter(({ expected }) => expected === "ready"))("accepts the complete generic graph fixture $id", async (fixture) => {
+    const result = await resolveFixture(fixture);
+    expect(result.status).toBe("ready");
+    expect(result.text).toBe(fixture.text);
+    expect(result.artifact?.text).toBe(fixture.text);
+  });
+
+  it("removes exactly one leading BOM for classification and preserves both BOM code points in ready text", async () => {
+    const single = CORE_GRAPH_FIXTURES.find(({ id }) => id === "BOM-BUILD-U");
+    const doubled = CORE_GRAPH_FIXTURES.find(({ id }) => id === "DOUBLE-BOM-BUILD-U");
+    const payload = CORE_GRAPH_FIXTURES.find(({ id }) => id === "BOM-PAYLOAD-BUILD-U");
+    if (single === undefined || doubled === undefined || payload === undefined) throw new Error("Missing pinned BOM fixture");
+    expect((await resolveFixture(single)).text).toBe(single.text);
+    expect(doubled.text.startsWith("\uFEFF\uFEFFBuild progress")).toBe(true);
+    expect(await resolveFixture(doubled)).toEqual({ status: "empty" });
+    const ready = await resolveFixture(payload);
+    expect(ready.status).toBe("ready");
+    expect(ready.text).toBe("\uFEFFBuild progress\n├─ contracts \uFEFFdone\n└─ tests pending\nPROGRESS done: 3/4\n");
+    expect(ready.artifact?.text).toBe(payload.text);
+    expect(ready.text?.match(/\uFEFF/gu)).toHaveLength(2);
+  });
+
+  it.each([
+    ["named numeric fraction", "├─ contracts done\n└─ tests pending\nPROGRESS done: 3/4\n", "ready"],
+    ["named total suffix", "├─ contracts done\n└─ tests pending\nPROGRESS done: 3/total\n", "ready"],
+    ["equals named field", "├─ contracts done\n└─ tests pending\nPROGRESS done = 3/4\n", "ready"],
+    ["multiple numeric fields", "├─ contracts done\n└─ tests pending\nPROGRESS done: 3/4 | pending: 1/4\n", "ready"],
+    ["case-insensitive heading", "pRoGrEsS graph\n├─ contracts done\n└─ tests pending\n", "ready"],
+    ["exact-case meter prefix", "├─ contracts done\n└─ tests pending\nProgress [██] 100%\n", "ready"],
+    ["lowercase meter prefix is rejected", "├─ contracts done\n└─ tests pending\nprogress [██] 100%\n", "empty"],
+    ["meter prefix requires its literal space", "├─ contracts done\n└─ tests pending\nProgress[██] 100%\n", "empty"],
+    ["one selected rail between rows", "Build progress\n├─ contracts done\n│\n└─ tests pending\n", "ready"],
+    ["multiple selected rails between rows", "Build progress\n├─ contracts done\n│\n│\n└─ tests pending\n", "ready"],
+    ["selected rail run after the final row is rejected", "Build progress\n├─ contracts done\n└─ tests pending\n│\n│\n", "empty"],
+    ["rail from the other family is rejected", "Build progress\n+- contracts done\n│\n+- tests pending\n", "empty"],
+    ["additional Unicode branch-marker dashes are allowed", "Build progress\n├── contracts done\n└── tests pending\n", "ready"],
+    ["wrong Unicode branch-marker dash is rejected", "Build progress\n├- contracts done\n└─ tests pending\n", "empty"],
+    ["evidence after all rows", "Build progress\n├─ contracts done\n└─ tests pending\nPROGRESS done: 3/4\n", "ready"],
+    ["evidence before final row", "Build progress\n├─ contracts done\nPROGRESS done: 3/4\n└─ tests pending\n", "empty"],
+    ["mixed tree row families", "Build progress\n├─ contracts done\n+- tests pending\n", "empty"],
+    ["mixed meter cell families", "├─ contracts done\n└─ tests pending\n[##██]\n", "empty"],
+    ["bare total suffix", "├─ contracts done\n└─ tests pending\nPROGRESS 3/total\n", "empty"],
+    ["ASCII rule with Unicode rows", "Build progress\n---\n├─ contracts done\n└─ tests pending\n", "empty"],
+    ["Unicode closing rule with ASCII rows", "Build progress\n+- contracts done\n+- tests pending\n───\n", "empty"],
+    ["LF separators remain valid", "Build progress\n├─ contracts done\n└─ tests pending\n", "ready"],
+    ["CRLF separators remain valid", "Build progress\r\n├─ contracts done\r\n└─ tests pending\r\n", "ready"],
+    ["lone CR is rejected as a control", "Build progress\r├─ contracts done\n└─ tests pending\n", "empty"],
+    ["positive zero-padded graph number", "Graph #0007\n├─ contracts done\n└─ tests pending\n", "ready"],
+    ["zero graph number", "Graph #0000\n├─ contracts done\n└─ tests pending\n", "empty"],
+  ] as const)("pins generic summary order and syntax for %s", async (_name, text, expected) => {
+    expect((await resolveText(text)).status).toBe(expected);
+  });
+
+  it.each([
+    ["outer whitespace and trailing spaces", " \nBuild progress  \n├─ contracts done \n└─ tests pending  \n \n", "ready"],
+    ["plain outer fence", "```\nBuild progress\n├─ contracts done\n└─ tests pending\n```\n", "ready"],
+    ["plaintext outer fence", "```plaintext\nBuild progress\n├─ contracts done\n└─ tests pending\n```\n", "ready"],
+    ["unclosed fence", "```text\nBuild progress\n├─ contracts done\n└─ tests pending\n", "empty"],
+    ["nested fence", "```text\n```\nBuild progress\n├─ contracts done\n└─ tests pending\n```\n```\n", "empty"],
+    ["second fenced block", "```\nBuild progress\n├─ contracts done\n└─ tests pending\n```\n```\nBuild progress\n├─ contracts done\n└─ tests pending\n```\n", "empty"],
+    ["Unicode opening and closing rules", "Graph\n───\n├─ contracts done\n└─ tests pending\n───\n", "ready"],
+    ["ASCII rules and selected rails", "Graph\n---\n+- contracts done\n|\n|\n+- tests pending\n---\n", "ready"],
+    ["summary after closing rule", "───\n├─ contracts done\n└─ tests pending\n───\ndone 3, pending=1\n", "ready"],
+    ["two-space and dot summary separators", "├─ contracts done\n└─ tests pending\ncomplete:3  total:4 · unknown:0\n", "ready"],
+    ["empty branch label", "Graph\n├─  \n└─ tests pending\n", "empty"],
+    ["status words confined to labels", "├─ progress done: 3/4 | 75%\n└─ progress pending: 1/4\n", "empty"],
+    ["prose percentage", "├─ contracts done\n└─ tests pending\nThe work is 50% complete\n", "empty"],
+    ["single meter cell", "├─ contracts done\n└─ tests pending\n[█]\n", "empty"],
+    ["out-of-range meter percentage", "├─ contracts done\n└─ tests pending\n[██] 101%\n", "empty"],
+    ["rule before final row", "Graph\n├─ contracts done\n───\n└─ tests pending\n", "empty"],
+    ["rule after summary", "Graph\n├─ contracts done\n└─ tests pending\ndone:3/4\n───\n", "empty"],
+    ["tab in label", "Graph\n├─ contracts\tdone\n└─ tests pending\n", "empty"],
+    ["NUL in label", "Graph\n├─ contracts\u0000done\n└─ tests pending\n", "empty"],
+    ["DEL in label", "Graph\n├─ contracts\u007fdone\n└─ tests pending\n", "empty"],
+    ["unpaired high surrogate", "Graph\n├─ contracts\ud800done\n└─ tests pending\n", "empty"],
+    ["unpaired low surrogate", "Graph\n├─ contracts\udc00done\n└─ tests pending\n", "empty"],
+    ["Unicode scalar and literal escaped payload", "Graph\n├─ contracts 🧪\n└─ tests \\u{0009}\n", "ready"],
+    ["Unicode line separator inside a label", "Graph\n├─ contracts\u2028done\n└─ tests pending\n", "ready"],
+    ["Unicode paragraph separator inside an ASCII label", "Graph\n+- contracts\u2029done\n+- tests pending\n", "ready"],
+  ] as const)("pins complete generic envelope and payload for %s", async (_name, text, expected) => {
+    const result = await resolveText(text);
+    expect(result.status).toBe(expected);
+    if (expected === "ready") expect(result.text).toBe(text);
+  });
+
+  it("requires complete graph layout and independent evidence and leaves title absent for graphless results", async () => {
+    const graphlessTexts = [
       "graph #12",
       "│ one branch",
       "[░░]",
       "done: 1/2",
+      PIPES,
     ];
-    for (const text of singleSignalTexts) {
+    for (const text of graphlessTexts) {
       const link = linkFor(`/tmp/${String(text.length)}.txt`, 10);
       const result = await resolveLatestGraph(snapshotWith([link]), async (candidate) => graphProbe(candidate, text), async (candidate) => graphArtifact(candidate, text));
       expect(result).toMatchObject({ status: "empty" });
@@ -744,6 +829,6 @@ describe("resolveLatestGraph", () => {
 
   it("preserves the exact fixture evidence inputs", () => {
     expect(pmCitationMessage).toContain(F);
-    expect(pmFullRenderText).toContain("PROGRESS done: 3/4");
+    expect(BUILD_U).toContain("PROGRESS done: 3/4");
   });
 });

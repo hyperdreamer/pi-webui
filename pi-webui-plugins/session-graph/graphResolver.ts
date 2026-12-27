@@ -13,10 +13,20 @@ const PROBE_BUDGET = 24;
 const READ_BUDGET = 8;
 const PROBE_BYTES = 8192;
 
-const GRAPH_HEADER = /\bgraph\s*#\d+\b|\bprogress\b/iu;
-const GRAPH_BRANCH = /│|├─|└─|\+-|\|/u;
-const GRAPH_METER = /\[[^\]\r\n]*[░#][^\]\r\n]*\]|\b(?:100|[1-9]?\d)%\b/u;
-const GRAPH_SUMMARY = /\bPROGRESS\b|\b(?:done|pending|running|blocked)\s*[:=]?\s*\d+(?:\s*\/\s*\d+)?\b/iu;
+const TREE_FIELD_NAMES = "done|complete|total|pending|running|waiting|blocked|failed|unknown";
+const TREE_FIELD_SOURCE = String.raw`(?:[0-9]+/[0-9]+|(?:${TREE_FIELD_NAMES})(?:[ ]*(?::|=)[ ]*|[ ]+)[0-9]+(?:/(?:[0-9]+|total))?)`;
+const TREE_SEPARATOR_SOURCE = String.raw`(?:,[ ]*|[ ]{2,}| · | \| )`;
+const TREE_SUMMARY = new RegExp(String.raw`^(?:PROGRESS )?${TREE_FIELD_SOURCE}(?:${TREE_SEPARATOR_SOURCE}${TREE_FIELD_SOURCE})*$`, "iu");
+const TREE_METER = /^(?:Progress )?\[(?:[█▓░]{2,}|[#+-]{2,})\](?: (?:100|[0-9]{1,2})%)?$/u;
+const TREE_HEADING = /^(?:#{1,6} )?(?:progress|progress graph|build progress|graph(?: #(?=[0-9]*[1-9])[0-9]+)?)$/iu;
+const TREE_RULE = /^(?:─{3,}|-{3,})$/u;
+
+type TreeFamily = "unicode" | "ascii";
+
+interface TreeBranch {
+  readonly family: TreeFamily;
+  readonly label: string;
+}
 
 interface Failure {
   readonly link: PluginSessionLink;
@@ -121,12 +131,127 @@ async function resolveGraph(
 }
 
 function graphSignals(text: string): number {
-  let count = 0;
-  if (GRAPH_HEADER.test(text)) count += 1;
-  if (GRAPH_BRANCH.test(text)) count += 1;
-  if (GRAPH_METER.test(text)) count += 1;
-  if (GRAPH_SUMMARY.test(text)) count += 1;
-  return count;
+  return classifyCompleteArtifact(text) ? 2 : 0;
+}
+
+function classifyCompleteArtifact(text: string): boolean {
+  const lines = normalizeClassificationLines(text);
+  if (lines === undefined) return false;
+  const block = unwrapOuterFence(lines);
+  return block !== undefined && parseGenericTree(block);
+}
+
+function inlineDependencySpacingIsValid(line: string): boolean {
+  const membership = /^(?: {2}│ {4}[✓●◐○✗?·◈] | {4}\| {4}(?:\[(?:x|>|~| |!|\?|r)\]|\.) )(.+)$/u.exec(line);
+  const body = membership?.[1];
+  if (body === undefined) return true;
+  const token = /( +)needs(?= |$)/u.exec(body);
+  if (token === null) return true;
+  if (token[1] !== "   ") return false;
+  const afterNeeds = body.slice(token.index + token[0].length);
+  return afterNeeds.startsWith(" ") && /[^ ]/u.test(afterNeeds);
+}
+
+function normalizeClassificationLines(text: string): string[] | undefined {
+  const view = text.startsWith("\uFEFF") ? text.slice(1) : text;
+  const rawLines = view.split(/\r\n|\n/u);
+  // Validate physical membership rows before trailing-space normalization can hide an empty clause.
+  if (!rawLines.every(inlineDependencySpacingIsValid)) return undefined;
+  const lines = rawLines.map((line) => line.replace(/ +$/u, ""));
+  for (const line of lines) {
+    for (const character of line) {
+      const codePoint = character.codePointAt(0);
+      if (codePoint === undefined || codePoint <= 0x1f || codePoint === 0x7f || (codePoint >= 0xd800 && codePoint <= 0xdfff)) return undefined;
+    }
+  }
+  while (lines[0] === "") lines.shift();
+  while (lines.at(-1) === "") lines.pop();
+  return lines.length === 0 ? undefined : lines;
+}
+
+function unwrapOuterFence(lines: readonly string[]): readonly string[] | undefined {
+  const first = lines[0];
+  if (first === undefined) return undefined;
+  if (!first.startsWith("```")) return lines.some((line) => line.startsWith("```")) ? undefined : lines;
+  if (!/^```(?:text|plaintext)?$/u.test(first) || lines.at(-1) !== "```") return undefined;
+  const body = lines.slice(1, -1);
+  return body.length > 0 && body.every((line) => !line.startsWith("```")) ? body : undefined;
+}
+
+function printablePayload(value: string): boolean {
+  if (value.length === 0 || !/[^ ]/u.test(value)) return false;
+  for (const character of value) {
+    const codePoint = character.codePointAt(0);
+    if (codePoint === undefined || codePoint <= 0x1f || codePoint === 0x7f || (codePoint >= 0xd800 && codePoint <= 0xdfff)) return false;
+  }
+  return true;
+}
+
+function parseTreeBranch(line: string): TreeBranch | undefined {
+  const unicode = /^[ \u2502]*(?:├─+|└─+) (.+)$/su.exec(line);
+  if (unicode !== null) {
+    const label = unicode[1];
+    return label !== undefined && printablePayload(label) ? { family: "unicode", label } : undefined;
+  }
+  const ascii = /^[ |]*\+-+ (.+)$/su.exec(line);
+  if (ascii === null) return undefined;
+  const label = ascii[1];
+  return label !== undefined && printablePayload(label) ? { family: "ascii", label } : undefined;
+}
+
+function isTreeEvidenceLine(line: string): boolean {
+  return TREE_SUMMARY.test(line) || TREE_METER.test(line);
+}
+
+function treeRuleMatchesFamily(line: string, family: TreeFamily): boolean {
+  return family === "unicode" ? /^─{3,}$/u.test(line) : /^-{3,}$/u.test(line);
+}
+
+function parseGenericTree(lines: readonly string[]): boolean {
+  let index = 0;
+  const hasHeading = TREE_HEADING.test(lines[0] ?? "");
+  if (hasHeading) index += 1;
+  const openingRule = TREE_RULE.test(lines[index] ?? "") ? lines[index] : undefined;
+  if (openingRule !== undefined) index += 1;
+  const first = parseTreeBranch(lines[index] ?? "");
+  if (first === undefined) return false;
+
+  const family = first.family;
+  if (openingRule !== undefined && !treeRuleMatchesFamily(openingRule, family)) return false;
+  let rowCount = 0;
+  let evidenceSeen = false;
+  let closingRuleSeen = false;
+  while (index < lines.length) {
+    const line = lines[index] ?? "";
+    const branch = parseTreeBranch(line);
+    if (branch !== undefined) {
+      if (evidenceSeen || closingRuleSeen || branch.family !== family) return false;
+      rowCount += 1;
+      index += 1;
+      continue;
+    }
+    const rail = family === "unicode" ? /^ *│ *$/u : /^ *\| *$/u;
+    if (!evidenceSeen && rowCount > 0 && rail.test(line)) {
+      let nextBranchIndex = index;
+      while (rail.test(lines[nextBranchIndex] ?? "")) nextBranchIndex += 1;
+      if (parseTreeBranch(lines[nextBranchIndex] ?? "")?.family !== family) return false;
+      index = nextBranchIndex;
+      continue;
+    }
+    if (!evidenceSeen && rowCount >= 2 && !closingRuleSeen && TREE_RULE.test(line)) {
+      if (!treeRuleMatchesFamily(line, family)) return false;
+      closingRuleSeen = true;
+      index += 1;
+      continue;
+    }
+    if (rowCount >= 2 && isTreeEvidenceLine(line)) {
+      evidenceSeen = true;
+      index += 1;
+      continue;
+    }
+    return false;
+  }
+  return rowCount >= 2 && (hasHeading || evidenceSeen);
 }
 
 function compareOrdinal(left: PluginSessionLink["lastOrdinal"], right: PluginSessionLink["lastOrdinal"]): number {

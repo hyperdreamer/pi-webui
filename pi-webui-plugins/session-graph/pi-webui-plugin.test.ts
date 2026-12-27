@@ -17,12 +17,13 @@ import type {
 } from "@hyperdreamer/pi-webui/plugin-api";
 import { createSessionGraphAvailabilityController } from "../../src/client/src/controllers/sessionGraphAvailabilityController";
 import { defineSessionLinkedGraphElement } from "./linkedGraphElement.js";
+import { BUILD_U } from "./graphFixtures.testSupport.js";
 import plugin from "./pi-webui-plugin.js";
 
 const F = "f".repeat(64);
 const D = "d".repeat(64);
 const pmFullRenderTarget = `/abs/state/reports/progress-12-main-${F}-${D}.txt`;
-const pmFullRenderText = `Render: #12 | boundary: ready | mode: full\n│ SESSION SOURCE\n├─ Design ····· done\n└─ Lanes 0/9 pending\nPROGRESS done: 3/4`;
+const graphText: string = BUILD_U;
 const urlGraphTarget = "https://graphs.example.test/latest";
 
 function stubTag(strings: TemplateStringsArray, ...values: unknown[]): TemplateResult {
@@ -64,7 +65,7 @@ function graphSnapshot(overrides: Partial<PluginSessionLinkSnapshot> = {}): Plug
   };
 }
 
-function graphArtifact(candidate: PluginSessionLink, text = pmFullRenderText): Extract<PluginSessionArtifactResult, { ok: true }> {
+function graphArtifact(candidate: PluginSessionLink, text: string = graphText): Extract<PluginSessionArtifactResult, { readonly ok: true }> {
   return {
     ok: true,
     link: candidate,
@@ -75,7 +76,7 @@ function graphArtifact(candidate: PluginSessionLink, text = pmFullRenderText): E
   };
 }
 
-function readyResolution(candidate = graphLink, text = pmFullRenderText): PluginSessionGraphResolution {
+function readyResolution(candidate: PluginSessionLink = graphLink, text: string = graphText): PluginSessionGraphResolution {
   return {
     status: "ready",
     link: candidate,
@@ -101,8 +102,8 @@ function fakeLinks(initial = graphSnapshot()): PluginSessionLinks & { publish(ne
     probe: vi.fn(async (candidate: PluginSessionLink): Promise<PluginSessionProbeResult> => ({
       ok: true,
       link: candidate,
-      text: pmFullRenderText,
-      bytes: new TextEncoder().encode(pmFullRenderText).byteLength,
+      text: graphText,
+      bytes: new TextEncoder().encode(graphText).byteLength,
       truncated: false,
     })),
     read: vi.fn(async (candidate: PluginSessionLink) => graphArtifact(candidate)),
@@ -162,6 +163,15 @@ describe("session graph Activity Rail plugin", () => {
     document.body.replaceChildren();
   });
 
+  it("uses the complete generic artifact for the plugin positive fixture", () => {
+    const graphBytes = new TextEncoder().encode(graphText).byteLength;
+    expect(graphArtifact(graphLink, graphText).text).toBe(BUILD_U);
+    expect(graphArtifact(graphLink, graphText).size).toBe(graphBytes);
+    const resolution = readyResolution(graphLink, graphText);
+    expect(resolution.status).toBe("ready");
+    expect(resolution.text).toBe(BUILD_U);
+  });
+
   it("exports the plugin boundary and gates activation on sessionLinks", () => {
     expect(plugin.apiVersion).toBe(1);
     expect(plugin.name).toBe("Session Graph");
@@ -203,7 +213,7 @@ describe("session graph Activity Rail plugin", () => {
     const open = vi.spyOn(window, "open").mockImplementation(() => null);
     const element = mountGraph({ status: "ready", resolution: readyResolution() });
 
-    expect(element.shadowRoot?.querySelector("pre")?.textContent).toContain("PROGRESS done: 3/4");
+    expect(element.shadowRoot?.querySelector("pre")?.textContent).toBe(BUILD_U);
     expect(element.shadowRoot?.querySelector("[data-open-url]")).toBeNull();
     expect(element.shadowRoot?.querySelector("pre")?.style.whiteSpace).toBe("pre");
     expect(element.shadowRoot?.textContent).toContain("↔ scroll");
@@ -233,12 +243,13 @@ describe("session graph Activity Rail plugin", () => {
       [{ status: "empty", resolution: { status: "empty" } }, "No progress graph found"],
       [{ status: "error", resolution: { status: "error", error: { code: "unavailable", message: "unavailable" } } }, "Progress graph unavailable"],
       [{ status: "incomplete", resolution: { status: "incomplete", incompleteReason: "read-budget" } }, "Graph search incomplete"],
-      [{ status: "ready", resolution: readyResolution() }, "PROGRESS done: 3/4"],
+      [{ status: "ready", resolution: readyResolution(graphLink, BUILD_U) }, BUILD_U],
     ];
 
     for (const [projection, expected] of cases) {
       const element = mountGraph(projection, undefined, links);
-      expect(element.shadowRoot?.textContent).toContain(expected);
+      if (projection.status === "ready") expect(element.shadowRoot?.querySelector("pre")?.textContent).toBe(BUILD_U);
+      else expect(element.shadowRoot?.textContent).toContain(expected);
       element.remove();
     }
     expect(links.snapshot).not.toHaveBeenCalled();
@@ -304,7 +315,7 @@ describe("session graph Activity Rail plugin", () => {
       sourceSnapshot: { status: "incomplete", incompleteReason: "journal-overflow" },
     });
 
-    expect(element.shadowRoot?.querySelector("pre")?.textContent).toContain("PROGRESS done: 3/4");
+    expect(element.shadowRoot?.querySelector("pre")?.textContent).toBe(BUILD_U);
     expect(element.shadowRoot?.querySelector("[data-graph-heading]")?.textContent).toBe("latest readable graph");
     expect(element.shadowRoot?.querySelector(".newer-unreadable")?.textContent).toBe("newer artifact unreadable");
     expect(element.shadowRoot?.querySelector(".search-incomplete")?.textContent).toContain("journal-overflow");
