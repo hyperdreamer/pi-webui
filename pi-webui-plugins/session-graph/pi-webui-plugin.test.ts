@@ -198,6 +198,7 @@ describe("session graph Activity Rail plugin", () => {
     controller.setTarget(graphTarget, links);
     controller.setOwners({ railVisible: true, dialogVisible: true, documentVisible: true });
     await vi.waitFor(() => { expect(controller.snapshot().status).toBe("empty"); });
+    expect(controller.snapshot().resolution?.status).toBe("empty");
     const projection = controller.snapshot();
     const activity = activatePlugin().contributions.activityRailItems?.[0];
     if (activity?.visible === undefined || activity.badge === undefined) throw new Error("Expected Activity Rail callbacks");
