@@ -6,7 +6,7 @@ The Progress graph viewer must show a genuine linked progress graph. When a comp
 
 The user selected option A with the reply "Use A" on 2026-12-24. Keep the icon visible under its existing eligibility rules. Show its availability dot only when the shared controller reports a ready graph. The dialog displays "No progress graph found" and "Linked artifacts did not contain a graph." for an empty result.
 
-The selected mockup is retained at `assets/2026-12-24-progress-graph-options.png`. Its left panel records option A. Its right panel records the alternative considered during collaboration.
+The selected option A behavior is the authoritative UI contract from collaboration. The mockup is not a runtime input or an implementation dependency.
 
 ## Reproduced defect
 
@@ -122,7 +122,9 @@ The public plugin API and the existing empty, error, incomplete, loading, and re
 
 ## Architecture and scope
 
-The main change belongs in `pi-webui-plugins/session-graph/graphResolver.ts`. Keep helpers local and intention-revealing. Update `src/client/src/controllers/sessionGraphAvailabilityController.ts` only if the cache value type needs to reflect the new classifier. Use the existing plugin and element boundaries for UI coverage.
+The main classifier change belongs in `pi-webui-plugins/session-graph/graphResolver.ts`. Keep helpers local and intention-revealing. Update `src/client/src/controllers/sessionGraphAvailabilityController.ts` only if the cache value type needs to reflect the new classifier. Use the existing plugin and element boundaries for UI coverage.
+
+The URL artifact adapter in `src/client/src/controllers/sessionLinksController.ts` must decode UTF-8 with BOM preservation so a ready URL result can return the original artifact text required by the complete-artifact contract. This adapter change only preserves transport bytes and does not classify content. Add a URL regression that supplies a leading UTF-8 BOM and verifies the ready result retains the BOM.
 
 This fix affects browser graph classification and its normal web/UI reload path. It requires no session-daemon runtime changes or PM integration. The PM-shaped compatibility grammar remains confined to content classification in `graphResolver.ts`. Include a patch Changeset when implementing the user-visible correction.
 
@@ -132,7 +134,7 @@ This fix affects browser graph classification and its normal web/UI reload path.
 2. A newer unrelated source file is skipped and an older genuine graph is selected within budget.
 3. Full Unicode and ASCII PM outputs, PM workflow-only outputs, non-PM Build progress trees, extensionless artifacts, and URL artifacts remain ready.
 4. Classification uses complete artifact bytes even when the probe prefix appears graph-like or differs from the final read.
-5. The uncached and cached resolver paths agree, including refresh and changed artifact contents. A bypass refresh sends `bypassCache` to both probe and read and observes `no-store` for URL operations.
+5. The uncached and cached resolver paths agree, including refresh and changed artifact contents. A bypass refresh sends `bypassCache` to both probe and read and observes `no-store` for URL operations. URL artifacts with a leading UTF-8 BOM preserve that BOM in a ready result.
 6. A real availability-controller integration with graph-free artifacts publishes empty. An eligible plugin keeps its icon visible, omits the availability dot, and renders the existing empty text without unrelated file content.
 7. A real availability-controller integration with a valid graph publishes ready, supplies the availability dot, and renders that graph.
 8. Existing budget, failure, verification, stale-result, and navigation tests continue to pass.
@@ -143,9 +145,9 @@ Replace classifier tests that reproduce production regexes with independent expe
 
 Each fixture below is the entire artifact, with no omitted prefix or suffix. Multiline `text` blocks include a final LF. The JSON vectors encode the exact complete text using JSON string escapes. Their expected statuses assume one successfully probed and completely read candidate, a completed scan, and no service failure or exhausted budget. Test expectations must be literal `ready` or `empty` values. They must not be derived by copying classifier expressions, counting signals, or calling the classifier to create an expected value. A ready result preserves the complete original text. An empty result has no selected link or graph title.
 
-The PM-U and PM-A snapshots match the installed `project-manager` skill's golden fixtures at `tests/fixtures/ledgers/full-unicode-78.txt` and `full-ascii-78.txt`, with SHA-256 values `10e3cbbe07b3a43df2be15e6786705a3a4b0686811701b93e17261db1ca98ca2` and `d9e30a3bb133d1599a23ebd64f421cc0b5d1fed6c5ffc647cb555ad01f161143`. The installed renderer at `scripts/lib/render.mjs` has SHA-256 `84cfef369b245761abe92184b9470c7d90f6dabf24a156d212c536f6877fc156`. These citations record repair evidence. Implementation tests must copy the literal artifact bytes into repository fixtures and require no installed skill or host path.
+The PM-U and PM-A snapshots match the installed `project-manager` skill's golden fixtures at `tests/fixtures/ledgers/full-unicode-78.txt` and `full-ascii-78.txt`, with SHA-256 values `10e3cbbe07b3a43df2be15e6786705a3a4b0686811701b93e17261db1ca98ca2` and `d9e30a3bb133d1599a23ebd64f421cc0b5d1fed6c5ffc647cb555ad01f161143`. The installed renderer at `scripts/lib/render.mjs` has SHA-256 `8af41363069385f60353ff47ba88b5a5f1a7e0d5b7b59f9bca74854bfe626b7c`. These citations record the current fixture and renderer evidence. Implementation tests must copy the literal artifact bytes into repository fixtures and require no installed skill or host path.
 
-The following `PM-SDD-U` and `PM-SDD-A` artifacts are complete Unicode and ASCII outputs from that installed renderer. Each includes available SDD records, an unavailable record with wrapped reason text, available records both with and without the optional previous-state and typed-event hashes, wrapped hash lines, and the final snapshot marker and digest. Treat both complete artifacts as ready. Include both in uncached, cold-cache, and warm-cache resolver coverage.
+The following `PM-SDD-U` and `PM-SDD-A` artifacts are complete Unicode and ASCII compatibility fixtures for the PM-SDD grammar. They are pinned literal artifacts that exercise the accepted renderer-shaped content contract, including available SDD records, an unavailable record with wrapped reason text, available records both with and without the optional previous-state and typed-event hashes, wrapped hash lines, and the final snapshot marker and digest. The current installed renderer does not emit these PM-SDD records, so the fixtures do not claim current-renderer provenance. Treat both complete artifacts as ready. Include both in uncached, cold-cache, and warm-cache resolver coverage.
 
 The embedded PM-SDD artifacts are pinned below by SHA-256 of their exact UTF-8 bytes. Hash only the content between each fixture's `text` fences, including its final LF and excluding the fences and surrounding Markdown. The `LIVE SDD SNAPSHOT SHA-256` value describes the renderer's SDD evidence model. Use the following pins when verifying the copied fixture bytes.
 
