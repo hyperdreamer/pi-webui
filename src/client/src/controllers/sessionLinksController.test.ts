@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { createCachedGraphResolver, resolveLatestGraph } from "../../../../pi-webui-plugins/session-graph/graphResolver";
+import { BUILD_U } from "../../../../pi-webui-plugins/session-graph/graphFixtures.testSupport.js";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { canonicalSessionLinkTarget, extractSessionLinks, projectVisibleParts } from "../../../shared/sessionLinks";
 import type { SessionLinksResponse, SessionUiEvent } from "../../../shared/apiTypes";
@@ -7,6 +8,7 @@ import { SessionController, type SelectedSessionObserver } from "./sessionContro
 import { SessionSocket } from "../sessionSocket";
 import { initialAppState } from "../appState";
 import { defaultApi, EmitSocket, FakeSocket, oldSession, status, workspace, type AppState } from "./sessionController.testSupport";
+import type { PluginSessionLink, PluginSessionLinkSnapshot, PluginSessionProbeOptions } from "@hyperdreamer/pi-webui/plugin-api";
 import { SessionLinksController, probeSessionLinkUrl, readSessionLinkUrl, type SessionLinksControllerDependencies } from "./sessionLinksController";
 
 const authoritative: SessionLinksResponse = {
@@ -202,6 +204,115 @@ describe("SessionLinksController", () => {
     expect(controller.snapshot().status).toBe("ready");
   });
 
+  describe("URL artifact BOM preservation", () => {
+    const urlLink: PluginSessionLink = {
+      id: "url\u0000https://graphs.example.test/bom",
+      target: "https://graphs.example.test/bom",
+      kind: "url",
+      occurrences: 1,
+      firstOrdinal: { message: 1, part: 0, match: 0 },
+      lastOrdinal: { message: 1, part: 0, match: 0 },
+      sessionId: "session-1",
+      branchEpoch: 1,
+      source: { kind: "assistant" },
+    };
+    const graphPrefix = "\uFEFF" + BUILD_U.slice(0, BUILD_U.indexOf("pending"));
+    const prefixTextBytes = new TextEncoder().encode(graphPrefix).byteLength;
+    const asciiPadding = 8191 - prefixTextBytes;
+    if (asciiPadding < 0) throw new Error("Graph prefix exceeds streaming probe boundary");
+    const fullText = graphPrefix + "x".repeat(asciiPadding) + "€" + "x".repeat(9000) + "\nPROGRESS done: 3/4\n";
+    const bodyBytes = new TextEncoder().encode(fullText);
+    const expectedPrefix = graphPrefix + "x".repeat(asciiPadding);
+    const glyphBytes = new TextEncoder().encode("├");
+    const glyphStart = bodyBytes.findIndex((_, offset) => glyphBytes.every((byte, index) => bodyBytes[offset + index] === byte));
+    if (glyphStart < 0) throw new Error("Expected the UTF-8 branch glyph in the real response bytes");
+    const snapshot: PluginSessionLinkSnapshot = {
+      status: "ready", machineId: "local", sessionId: "session-1", sessionCwd: "/repo",
+      messageCount: 1, branchEpoch: 1, revision: 1, links: [urlLink], truncated: false,
+    };
+    const mockFetch = () => {
+      const fetchMock = vi.fn<typeof fetch>(() => {
+        const cuts = [glyphStart + 1, glyphStart + 2, 8192, bodyBytes.byteLength];
+        const chunks: Uint8Array[] = [];
+        let start = 0;
+        for (const end of cuts) {
+          if (end > start) chunks.push(bodyBytes.slice(start, end));
+          start = end;
+        }
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const chunk of chunks) controller.enqueue(chunk);
+            controller.close();
+          },
+        });
+        return Promise.resolve(new Response(body, {
+          status: 200, headers: { "content-type": "text/plain; charset=utf-8" },
+        }));
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      return fetchMock;
+    };
+
+    afterEach(() => { vi.unstubAllGlobals(); });
+
+    it("preserves a leading BOM in an 8192-byte truncated streaming URL probe", async () => {
+      const fetchMock = mockFetch();
+      const signal = new AbortController().signal;
+      const options = { maxBytes: 8192, signal } satisfies PluginSessionProbeOptions;
+      expect(bodyBytes.byteLength).toBeGreaterThan(8192);
+      expect([...bodyBytes.subarray(0, 3)]).toEqual([0xef, 0xbb, 0xbf]);
+      const probe = await probeSessionLinkUrl(urlLink, options.maxBytes, { signal: options.signal });
+      if (!probe.ok) throw new Error("Expected the truncated streaming URL probe");
+      expect(probe).toMatchObject({ ok: true, bytes: 8193, truncated: true, mediaType: "text/plain" });
+      expect(probe.text).toBe(expectedPrefix);
+      expect(probe.text.startsWith("\uFEFFBuild progress")).toBe(true);
+      expect(probe.text.charCodeAt(0)).toBe(0xfeff);
+      expect(new TextEncoder().encode(probe.text).byteLength).toBeLessThanOrEqual(8192);
+      expect(probe.text).toBe(expectedPrefix);
+      expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ cache: "default", credentials: "omit", redirect: "follow" });
+      expect(fetchMock.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+    });
+
+    it("preserves the full URL BOM independently and returns the original complete graph text", async () => {
+      const fetchMock = mockFetch();
+      const signal = new AbortController().signal;
+      const artifact = await readSessionLinkUrl(urlLink, false, signal);
+      expect(artifact.ok).toBe(true);
+      if (!artifact.ok) throw new Error("Expected the complete BOM URL artifact");
+      expect(artifact.text).toBe(fullText);
+      expect(artifact.text.startsWith("\uFEFFBuild progress")).toBe(true);
+      expect(artifact.text.charCodeAt(0)).toBe(0xfeff);
+      expect(artifact.size).toBe(bodyBytes.byteLength);
+      expect(artifact.sha256).toBe(createHash("sha256").update(bodyBytes).digest("hex"));
+      const probe = vi.fn(() => Promise.resolve({ ok: true, link: urlLink, text: expectedPrefix, bytes: 8193, truncated: true, mediaType: "text/plain" }));
+      const read = vi.fn(() => Promise.resolve(artifact));
+      const result = await resolveLatestGraph(snapshot, probe, read);
+      expect(result.status).toBe("ready");
+      expect(result.text).toBe(fullText);
+      expect(result.artifact?.text).toBe(fullText);
+      expect(probe).toHaveBeenCalledExactlyOnceWith(urlLink, { maxBytes: 8192 });
+      expect(read).toHaveBeenCalledExactlyOnceWith(urlLink);
+      expect(fetchMock.mock.calls[0]?.[1]).toMatchObject({ cache: "default", credentials: "omit", redirect: "follow" });
+      expect(fetchMock.mock.calls[0]?.[1]?.signal).toBeInstanceOf(AbortSignal);
+    });
+
+    it("uses no-store for both bypass URL operations while retaining BOM bytes", async () => {
+      const fetchMock = mockFetch();
+      const probe = await probeSessionLinkUrl(urlLink, 8192, { bypassCache: true });
+      expect(probe.ok).toBe(true);
+      const artifact = await readSessionLinkUrl(urlLink, true);
+      expect(artifact.ok).toBe(true);
+      if (!artifact.ok) throw new Error("Expected the complete bypass URL artifact");
+      expect(artifact.text.startsWith("\uFEFFBuild progress")).toBe(true);
+      expect(fetchMock.mock.calls).toHaveLength(2);
+      for (const [input, init] of fetchMock.mock.calls) {
+        expect(input).toBe(urlLink.target);
+        expect(init).toMatchObject({ cache: "no-store", credentials: "omit", redirect: "follow" });
+        expect(init?.signal).toBeInstanceOf(AbortSignal);
+      }
+    });
+  });
+
   it("applies the URL media, byte, cache, and UTF-8 policy", async () => {
     const link = {
       id: "url\u0000https://example.test/graph.txt",
@@ -271,7 +382,7 @@ describe("SessionLinksController", () => {
     dependencies.urlProbe = urlProbe;
     dependencies.urlRead = urlRead;
     const controller = new SessionLinksController(dependencies);
-    const graphText = "Build progress\n├─ contracts done\n└─ tests pending\nPROGRESS done: 3/4";
+    const graphText = BUILD_U;
     let graphAvailable = false;
     const fetchMock = vi.fn<(input: string, init?: RequestInit) => Promise<Response>>((_input, init) => {
       const fresh = graphAvailable && init?.cache === "no-store";
@@ -298,7 +409,14 @@ describe("SessionLinksController", () => {
       expect(fetchMock.mock.calls.map(([, init]) => init?.cache)).toEqual(ordinaryReadModes.length === 0 ? ["default"] : ["default", "default"]);
 
       graphAvailable = true;
-      await expect(resolve(true)).resolves.toMatchObject({ status: "ready", link, text: graphText });
+      const recovered = await resolve(true);
+      if (initialStatus === 200) {
+        expect(recovered.status).toBe("ready");
+        if (recovered.status !== "ready") throw new Error("Expected graphless HTTP 200 content to recover as ready");
+        expect(recovered.text).toBe(BUILD_U);
+      } else {
+        expect(recovered).toMatchObject({ status: "ready", link, text: BUILD_U });
+      }
 
       const ordinaryProbe = urlProbe.mock.calls[0];
       const bypassProbe = urlProbe.mock.calls[1];
@@ -314,6 +432,7 @@ describe("SessionLinksController", () => {
       expect(urlRead.mock.calls.at(-1)?.[2]).toBeInstanceOf(AbortSignal);
       expect(fetchMock.mock.calls.map(([target]) => target)).toEqual(requestCacheModes.map(() => link.target));
       expect(fetchMock.mock.calls.map(([, init]) => init?.cache)).toEqual(requestCacheModes);
+      for (const [, init] of fetchMock.mock.calls) expect(init?.signal).toBeInstanceOf(AbortSignal);
     } finally {
       controller.deselected();
       vi.unstubAllGlobals();

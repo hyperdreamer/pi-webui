@@ -736,8 +736,8 @@ async function readResponseBody(response: Response, limit: number): Promise<Read
 
 function decodeBody(bytes: Uint8Array, trimLimit?: number): string {
   try {
-    if (trimLimit === undefined) return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    const decoder = new TextDecoder("utf-8", { fatal: true });
+    if (trimLimit === undefined) return new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes);
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
     const text = decoder.decode(bytes.slice(0, trimLimit), { stream: true });
     for (const byte of bytes.slice(trimLimit)) decoder.decode(Uint8Array.of(byte), { stream: true });
     return text;
