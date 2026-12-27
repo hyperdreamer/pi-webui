@@ -95,6 +95,33 @@ const graphArtifact = (link: PluginSessionLink, text: string, sha256 = "a".repea
   fetchedAt: "2026-11-22T00:00:00.000Z",
 });
 
+const SAME_CACHE_TARGET = "/tmp/progress-graph-same-key";
+const SAME_CACHE_METADATA: Readonly<{
+  sha256: string;
+  size: number;
+  modifiedAt: string;
+  fetchedAt: string;
+}> = {
+  sha256: "a".repeat(64),
+  size: 4096,
+  modifiedAt: "2026-12-27T00:00:00.000Z",
+  fetchedAt: "2026-12-27T00:00:01.000Z",
+};
+const sameCacheLink = linkFor(SAME_CACHE_TARGET, 1);
+
+function sameCacheKey(): string {
+  return JSON.stringify([
+    SAME_CACHE_TARGET,
+    SAME_CACHE_METADATA.sha256,
+    SAME_CACHE_METADATA.size,
+    SAME_CACHE_METADATA.modifiedAt,
+  ]);
+}
+
+function sameKeyArtifact(text: string): Extract<PluginSessionArtifactResult, { readonly ok: true }> {
+  return { ok: true, link: sameCacheLink, text, ...SAME_CACHE_METADATA };
+}
+
 const newerNonGraphLinks = Array.from({ length: 13 }, (_, index) => linkFor(`/tmp/newer-${String(index)}.txt`, 30 - index));
 const probeText = vi.fn(async (link: PluginSessionLink) => graphProbe(link, BUILD_U));
 const readGraph = vi.fn(async (link: PluginSessionLink) => graphArtifact(link, BUILD_U));
@@ -129,7 +156,7 @@ async function resolveText(text: string): Promise<GraphResolution> {
   );
 }
 
-function assertResolverScope(sourceText: string, decisionName: "graphSignals" | "classifyCompleteArtifact" = "graphSignals"): void {
+function assertResolverScope(sourceText: string, decisionName: "classifyCompleteArtifact" = "classifyCompleteArtifact"): void {
   const fileName = "/graphResolver.ts";
   const source = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const host: ts.CompilerHost = {
@@ -984,7 +1011,7 @@ describe("complete PM graph compatibility", () => {
     const link = linkFor(`/tmp/live-boundary-${name}`, 1);
     const probe: PluginSessionLinks["probe"] = async () => graphProbe(link, text);
     const read: PluginSessionLinks["read"] = async () => graphArtifact(link, text, createHash("sha256").update(text).digest("hex"));
-    const cache = new Map<string, { text: string; signals: number }>();
+    const cache = new Map<string, { readonly text: string; readonly ready: boolean }>();
     const cached = createCachedGraphResolver({ cache, isCurrent: () => true });
     for (const resolve of [resolveLatestGraph, cached, cached]) {
       const result = await resolve(snapshotWith([link]), probe, read);
@@ -1002,7 +1029,7 @@ describe("complete PM graph compatibility", () => {
     const link = linkFor(`/tmp/matrix-${id}`, 1);
     const probe: PluginSessionLinks["probe"] = async () => graphProbe(link, text);
     const read: PluginSessionLinks["read"] = async () => graphArtifact(link, text);
-    const cache = new Map<string, { text: string; signals: number }>();
+    const cache = new Map<string, { readonly text: string; readonly ready: boolean }>();
     const cached = createCachedGraphResolver({ cache, isCurrent: () => true });
     for (const resolve of [resolveLatestGraph, cached, cached]) {
       const result = await resolve(snapshotWith([link]), probe, read);
@@ -1070,7 +1097,7 @@ describe("complete PM graph compatibility", () => {
 describe("resolveLatestGraph", () => {
   it("reuses classification for fresh matching bytes and bypasses or retires cache writes", async () => {
     const candidate = linkFor("/tmp/cache-test.txt", 1);
-    const cache = new Map<string, { text: string; signals: number }>();
+    const cache = new Map<string, { readonly text: string; readonly ready: boolean }>();
     let digest = "a".repeat(64);
     let current = true;
     const read = vi.fn(async (item: PluginSessionLink) => graphArtifact(item, nonPmGraphText, digest));
@@ -1079,8 +1106,9 @@ describe("resolveLatestGraph", () => {
     expect((await resolve(snapshotWith([candidate]), probeText, read)).status).toBe("ready");
     expect(cache.size).toBe(1);
     const stored = [...cache.values()][0];
-    if (stored === undefined) throw new Error("missing cache entry");
-    stored.signals = 0;
+    const storedKey = [...cache.keys()][0];
+    if (stored === undefined || storedKey === undefined) throw new Error("missing cache entry");
+    cache.set(storedKey, { text: stored.text, ready: false });
     expect((await resolve(snapshotWith([candidate]), probeText, read)).status).toBe("empty");
     expect(read).toHaveBeenCalledTimes(2);
     const bypass = createCachedGraphResolver({ ...options, bypassCache: true });
@@ -1094,18 +1122,336 @@ describe("resolveLatestGraph", () => {
     expect(cache.size).toBe(2);
   });
 
-  it("forwards cache bypass to the resolver probe and full read", async () => {
-    const candidate = linkFor("/tmp/bypass-propagation", 1);
-    const probe = vi.fn(async (link: PluginSessionLink) => graphProbe(link, nonPmGraphText, true));
-    const read = vi.fn(async (link: PluginSessionLink) => graphArtifact(link, nonPmGraphText));
-    const resolve = createCachedGraphResolver({ cache: new Map(), isCurrent: () => true, bypassCache: true });
+  it("reclassifies complete text when the exact metadata key is reused", async () => {
+    const cache = new Map<string, { readonly text: string; readonly ready: boolean }>();
+    const resolve = createCachedGraphResolver({ cache, isCurrent: () => true });
+    const probe = vi.fn<PluginSessionLinks["probe"]>(async (candidate) => graphProbe(candidate, BUILD_U));
+    const read = vi.fn<PluginSessionLinks["read"]>()
+      .mockResolvedValueOnce(sameKeyArtifact(BUILD_U))
+      .mockResolvedValueOnce(sameKeyArtifact(SOURCE_STRING));
 
-    await expect(resolve(snapshotWith([candidate]), probe, read)).resolves.toMatchObject({ status: "ready", link: candidate });
-
-    expect(probe).toHaveBeenCalledWith(candidate, expect.objectContaining({ maxBytes: 8_192, bypassCache: true }));
-    expect(read).toHaveBeenCalledWith(candidate, expect.objectContaining({ bypassCache: true }));
+    expect((await resolve(snapshotWith([sameCacheLink]), probe, read)).status).toBe("ready");
+    expect((await resolve(snapshotWith([sameCacheLink]), probe, read)).status).toBe("empty");
+    expect([...cache.values()]).toEqual([{ text: SOURCE_STRING, ready: false }]);
   });
 
+  it("evicts the oldest key through 401 real resolver insertions", async () => {
+    const cache = new Map<string, { readonly text: string; readonly ready: boolean }>();
+    const resolve = createCachedGraphResolver({ cache, isCurrent: () => true });
+    for (let index = 0; index < 401; index += 1) {
+      const candidate = linkFor(`/tmp/graph-cache-entry-${String(index)}.txt`, index + 1);
+      const probe: PluginSessionLinks["probe"] = async (link) => graphProbe(link, PIPES);
+      const read: PluginSessionLinks["read"] = async (link) => ({
+        ok: true,
+        link,
+        text: PIPES,
+        size: new TextEncoder().encode(PIPES).byteLength,
+        sha256: String(index).padStart(64, "0"),
+        fetchedAt: "now",
+      });
+      expect((await resolve(snapshotWith([candidate]), probe, read)).status).toBe("empty");
+    }
+    expect(cache.size).toBe(400);
+    expect([...cache.keys()].some((key) => key.includes("/tmp/graph-cache-entry-0.txt"))).toBe(false);
+  });
+
+  it("probes newest-first and keeps graphless candidates ordinary", async () => {
+    const newest = linkFor("/tmp/newest", 30);
+    const older = linkFor("/tmp/older", 20);
+    const original = snapshotWith([older, newest]);
+    const order: string[] = [];
+    const probe = vi.fn<PluginSessionLinks["probe"]>(async (link, options) => {
+      order.push(link.target);
+      expect(options).toEqual({ maxBytes: 8192 });
+      return graphProbe(link, link === newest ? PIPES : BUILD_U);
+    });
+    const read = vi.fn<PluginSessionLinks["read"]>(async (link) => graphArtifact(link, link === newest ? PIPES : BUILD_U));
+
+    const result = await resolveLatestGraph(original, probe, read);
+
+    expect(order).toEqual([newest.target, older.target]);
+    expect(result.status).toBe("ready");
+    expect(result.link?.target).toBe(older.target);
+    expect(original.links.map(({ target }) => target)).toEqual([older.target, newest.target]);
+    expect(result.newerUnreadable).toBeUndefined();
+  });
+
+  it("orders candidates by message, part, and match without mutating the snapshot", async () => {
+    const links = [
+      linkFor("/tmp/lower-message", 2),
+      { ...linkFor("/tmp/lower-part", 3), lastOrdinal: { message: 5, part: 1, match: 99 } },
+      { ...linkFor("/tmp/lower-match", 4), lastOrdinal: { message: 5, part: 2, match: 1 } },
+      { ...linkFor("/tmp/highest-match", 5), lastOrdinal: { message: 5, part: 2, match: 2 } },
+    ];
+    const source = snapshotWith(links);
+    const originalLinks = [...source.links];
+    const probed: string[] = [];
+    const probe: PluginSessionLinks["probe"] = async (candidate) => {
+      probed.push(candidate.target);
+      return errorProbe(candidate, "unsupported");
+    };
+
+    const result = await resolveLatestGraph(source, probe, async (candidate) => graphArtifact(candidate, BUILD_U));
+
+    expect(result.status).toBe("error");
+    expect(probed).toEqual([
+      "/tmp/highest-match",
+      "/tmp/lower-match",
+      "/tmp/lower-part",
+      "/tmp/lower-message",
+    ]);
+    expect(source.links).toEqual(originalLinks);
+    expect(source.links).toBe(links);
+  });
+
+  it("keeps graphless candidates from creating newer-unreadable metadata", async () => {
+    const newest = linkFor("/tmp/newest-failed", 3);
+    const graphless = linkFor("/tmp/graphless", 2);
+    const older = linkFor("/tmp/older-failed", 1);
+    const result = await resolveLatestGraph(
+      snapshotWith([older, graphless, newest]),
+      async (candidate) => candidate === graphless ? graphProbe(candidate, PIPES) : errorProbe(candidate, "denied"),
+      async (candidate) => graphArtifact(candidate, PIPES),
+    );
+
+    expect(result).toMatchObject({ status: "error", error: { code: "denied" } });
+    expect(result.title).toBeUndefined();
+    expect(result.newerUnreadable).toBeUndefined();
+  });
+
+  it("lets exhausted probe budget outrank accumulated probe failures", async () => {
+    const candidates = Array.from({ length: 25 }, (_, index) => linkFor(`/tmp/probe-failure-${String(index)}`, 100 - index));
+    const probe = vi.fn<PluginSessionLinks["probe"]>(async (candidate) => errorProbe(candidate, "denied"));
+
+    const result = await resolveLatestGraph(snapshotWith(candidates), probe, async (candidate) => graphArtifact(candidate, BUILD_U));
+
+    expect(result).toEqual({ status: "incomplete", incompleteReason: "probe-budget" });
+    expect(probe).toHaveBeenCalledTimes(24);
+    expect(result.link).toBeUndefined();
+    expect(result.title).toBeUndefined();
+  });
+
+  it("lets exhausted read budget outrank accumulated probe failures", async () => {
+    const candidates = Array.from({ length: 9 }, (_, index) => linkFor(`/tmp/read-failure-${String(index)}`, 100 - index));
+    const failedProbe = candidates[0];
+    const probe = vi.fn<PluginSessionLinks["probe"]>(async (candidate) => candidate === failedProbe
+      ? errorProbe(candidate, "denied")
+      : graphProbe(candidate, PIPES));
+    const read = vi.fn<PluginSessionLinks["read"]>(async (candidate) => graphArtifact(candidate, SOURCE_STRING));
+
+    const result = await resolveLatestGraph(snapshotWith(candidates), probe, read);
+
+    expect(result).toEqual({ status: "incomplete", incompleteReason: "read-budget" });
+    expect(probe).toHaveBeenCalledTimes(9);
+    expect(read).toHaveBeenCalledTimes(8);
+    expect(result.link).toBeUndefined();
+    expect(result.title).toBeUndefined();
+  });
+
+  it("arbitrates a newer probe failure and makes full-read failure terminal", async () => {
+    const newest = linkFor("/tmp/newest", 2);
+    const older = linkFor("/tmp/older", 1);
+    const oldest = linkFor("/tmp/oldest", 0);
+    const probe = vi.fn<PluginSessionLinks["probe"]>()
+      .mockResolvedValueOnce(errorProbe(newest, "denied"))
+      .mockResolvedValueOnce(graphProbe(older, BUILD_U));
+    const read = vi.fn<PluginSessionLinks["read"]>().mockResolvedValueOnce(errorRead(older, "malformed"));
+
+    const result = await resolveLatestGraph(snapshotWith([newest, older, oldest]), probe, read);
+
+    expect(result.status).toBe("error");
+    expect(result.error?.code).toBe("malformed");
+    expect(probe).toHaveBeenCalledTimes(2);
+    expect(read).toHaveBeenCalledTimes(1);
+    expect(read).not.toHaveBeenCalledWith(newest);
+    expect(read).not.toHaveBeenCalledWith(oldest);
+  });
+
+  it("bypasses a fixed-key cache entry without reading or writing it", async () => {
+    const cache = new Map<string, { readonly text: string; readonly ready: boolean }>([
+      [sameCacheKey(), { text: SOURCE_STRING, ready: false }],
+    ]);
+    const before = JSON.stringify([...cache.entries()]);
+    const get = vi.spyOn(cache, "get");
+    const set = vi.spyOn(cache, "set");
+    const remove = vi.spyOn(cache, "delete");
+    const resolve = createCachedGraphResolver({ cache, isCurrent: () => true, bypassCache: true });
+    const probe = vi.fn<PluginSessionLinks["probe"]>(async (link, options) => {
+      expect(options).toEqual({ maxBytes: 8192, bypassCache: true });
+      return graphProbe(link, BUILD_U);
+    });
+    const read = vi.fn<PluginSessionLinks["read"]>(async (link, options) => {
+      expect(options).toEqual({ bypassCache: true });
+      return sameKeyArtifact(BUILD_U);
+    });
+
+    expect((await resolve(snapshotWith([sameCacheLink]), probe, read)).status).toBe("ready");
+    expect(get).not.toHaveBeenCalled();
+    expect(set).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+    expect(JSON.stringify([...cache.entries()])).toBe(before);
+  });
+
+  it("keeps direct resolver calls uncached when classification options are omitted", async () => {
+    const probe: PluginSessionLinks["probe"] = async (candidate) => graphProbe(candidate, BUILD_U);
+    const read = vi.fn<PluginSessionLinks["read"]>()
+      .mockResolvedValueOnce(sameKeyArtifact(BUILD_U))
+      .mockResolvedValueOnce(sameKeyArtifact(SOURCE_STRING));
+    const snapshot = snapshotWith([sameCacheLink]);
+
+    expect((await resolveLatestGraph(snapshot, probe, read)).status).toBe("ready");
+    expect((await resolveLatestGraph(snapshot, probe, read)).status).toBe("empty");
+    expect(read).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves an existing cache unchanged after a stale resolver completion", async () => {
+    const cache = new Map<string, { readonly text: string; readonly ready: boolean }>([
+      [sameCacheKey(), { text: BUILD_U, ready: true }],
+    ]);
+    const resolve = createCachedGraphResolver({ cache, isCurrent: () => false });
+    const before = JSON.stringify([...cache.entries()]);
+
+    expect((await resolve(
+      snapshotWith([sameCacheLink]),
+      async (candidate) => graphProbe(candidate, BUILD_U),
+      async () => sameKeyArtifact(SOURCE_STRING),
+    )).status).toBe("empty");
+    expect(JSON.stringify([...cache.entries()])).toBe(before);
+  });
+
+  it.each(ALL_GRAPH_FIXTURES)("keeps literal uncached, warm-cache, replacement, and bypass outcomes for $id", async ({ text, expected }) => {
+    const probe: PluginSessionLinks["probe"] = async (candidate) => graphProbe(candidate, BUILD_U);
+    const source = snapshotWith([sameCacheLink]);
+    const readFixture: PluginSessionLinks["read"] = async () => sameKeyArtifact(text);
+    const uncached = await resolveLatestGraph(source, probe, readFixture);
+    expect(uncached.status).toBe(expected);
+    if (expected === "ready") expect(uncached.text).toBe(text);
+
+    const coldCache = new Map<string, { readonly text: string; readonly ready: boolean }>();
+    const coldResolve = createCachedGraphResolver({ cache: coldCache, isCurrent: () => true });
+    const cold = await coldResolve(source, probe, readFixture);
+    const warm = await coldResolve(source, probe, readFixture);
+    for (const result of [cold, warm]) {
+      expect(result.status).toBe(expected);
+      if (expected === "ready") expect(result.text).toBe(text);
+    }
+    expect(coldCache.get(sameCacheKey())).toEqual({ text, ready: expected === "ready" });
+
+    const replacementCache = new Map<string, { readonly text: string; readonly ready: boolean }>();
+    const replacementResolve = createCachedGraphResolver({ cache: replacementCache, isCurrent: () => true });
+    const readBuild: PluginSessionLinks["read"] = async () => sameKeyArtifact(BUILD_U);
+    expect((await replacementResolve(source, probe, readBuild)).status).toBe("ready");
+    expect((await replacementResolve(source, probe, readFixture)).status).toBe(expected);
+    expect(replacementCache.get(sameCacheKey())).toEqual({ text, ready: expected === "ready" });
+
+    const bypassCache = new Map<string, { readonly text: string; readonly ready: boolean }>([
+      [sameCacheKey(), { text: BUILD_U, ready: true }],
+    ]);
+    const before = JSON.stringify([...bypassCache.entries()]);
+    const get = vi.spyOn(bypassCache, "get");
+    const set = vi.spyOn(bypassCache, "set");
+    const deleteEntry = vi.spyOn(bypassCache, "delete");
+    const bypassResolve = createCachedGraphResolver({ cache: bypassCache, isCurrent: () => true, bypassCache: true });
+    const bypassResult = await bypassResolve(source, probe, readFixture);
+    expect(bypassResult.status).toBe(expected);
+    if (expected === "ready") expect(bypassResult.text).toBe(text);
+    expect(get).not.toHaveBeenCalled();
+    expect(set).not.toHaveBeenCalled();
+    expect(deleteEntry).not.toHaveBeenCalled();
+    expect(JSON.stringify([...bypassCache.entries()])).toBe(before);
+  });
+
+  it("preserves all ready-result metadata across uncached, cold, warm, and bypass resolution", async () => {
+    const selected: PluginSessionLink = {
+      ...linkFor("/tmp/ready-metadata-preservation", 1),
+      verification: { digest: "a".repeat(64), ordinal: { message: 1, part: 0, match: 0 } },
+    };
+    const newest = linkFor("/tmp/newest-unreadable-metadata", 3);
+    const otherUnreadable = linkFor("/tmp/other-unreadable-metadata", 2);
+    const text = `\uFEFF${BUILD_U}`;
+    const artifact = { ...graphArtifact(selected, text, "a".repeat(64)), modifiedAt: SAME_CACHE_METADATA.modifiedAt };
+    const source = snapshotWith([selected, otherUnreadable, newest]);
+    const probe: PluginSessionLinks["probe"] = async (candidate) => candidate === selected
+      ? graphProbe(candidate, BUILD_U)
+      : errorProbe(candidate, candidate === newest ? "denied" : "unavailable");
+    const read: PluginSessionLinks["read"] = async () => artifact;
+    const expected: GraphResolution = {
+      status: "ready",
+      link: selected,
+      text,
+      artifact,
+      verified: true,
+      title: "latest readable graph",
+      newerUnreadable: { target: newest.target, code: "denied" },
+    };
+
+    const uncached = await resolveLatestGraph(source, probe, read);
+    const cache = new Map<string, { readonly text: string; readonly ready: boolean }>();
+    const cachedResolve = createCachedGraphResolver({ cache, isCurrent: () => true });
+    const cold = await cachedResolve(source, probe, read);
+    const warm = await cachedResolve(source, probe, read);
+    const bypass = await createCachedGraphResolver({ cache, isCurrent: () => true, bypassCache: true })(source, probe, read);
+    for (const result of [uncached, cold, warm, bypass]) {
+      expect(result).toStrictEqual(expected);
+      expect(result.link).toBe(selected);
+      expect(result.artifact).toBe(artifact);
+      expect(result.text).toBe(text);
+    }
+  });
+
+  it("reports digest verification from complete bytes without using labels or MIME", async () => {
+    const candidate = {
+      ...linkFor(`/tmp/graph-${"a".repeat(64)}-${"a".repeat(64)}.txt`, 1),
+      label: "Build progress",
+      verification: { digest: "a".repeat(64), fingerprint: "a".repeat(64), ordinal: { message: 1, part: 0, match: 0 } },
+    };
+    const result = await resolveLatestGraph(
+      snapshotWith([candidate]),
+      async (link) => ({ ...graphProbe(link, BUILD_U), mediaType: "text/plain" }),
+      async (link) => ({ ...graphArtifact(link, BUILD_U, "a".repeat(64)), mediaType: "text/plain" }),
+    );
+
+    expect(result.status).toBe("ready");
+    expect(result.verified).toBe(true);
+  });
+
+  it("does not classify a filename, label, MIME type, or verification token", async () => {
+    const link = {
+      ...linkFor("/tmp/progress-12.txt", 1),
+      label: "Build progress",
+      verification: { digest: "a".repeat(64), ordinal: { message: 1, part: 0, match: 0 } },
+    };
+    const result = await resolveLatestGraph(
+      snapshotWith([link]),
+      async (candidate) => ({ ...graphProbe(candidate, PIPES), mediaType: "text/plain" }),
+      async (candidate) => ({ ...graphArtifact(candidate, PIPES), mediaType: "text/plain" }),
+    );
+
+    expect(result).toEqual({ status: "empty" });
+  });
+
+  it("publishes a graph on the final permitted full read", async () => {
+    const links = Array.from({ length: 8 }, (_, index) => linkFor(`/tmp/final-cache-${String(index)}`, 100 - index));
+    const final = links.at(-1);
+    if (final === undefined) throw new Error("Expected final candidate");
+    const probe = vi.fn<PluginSessionLinks["probe"]>(async (link) => graphProbe(link, BUILD_U, true));
+    const read = vi.fn<PluginSessionLinks["read"]>(async (link) => graphArtifact(link, link === final ? BUILD_U : SOURCE_STRING));
+
+    const result = await resolveLatestGraph(snapshotWith(links), probe, read);
+
+    expect(result).toMatchObject({ status: "ready", link: final, text: BUILD_U });
+  });
+
+  it("returns incomplete without selecting a graph when the read budget wins", async () => {
+    const links = Array.from({ length: 10 }, (_, index) => linkFor(`/tmp/budget-${String(index)}`, 100 - index));
+    const probe = vi.fn<PluginSessionLinks["probe"]>(async (link) => graphProbe(link, PIPES, true));
+    const read = vi.fn<PluginSessionLinks["read"]>(async (link) => graphArtifact(link, SOURCE_STRING));
+
+    const result = await resolveLatestGraph(snapshotWith(links), probe, read);
+
+    expect(result).toEqual({ status: "incomplete", incompleteReason: "read-budget" });
+    expect(read).toHaveBeenCalledTimes(8);
+  });
   it("classifies extensionless URLs by content, not labels or filenames", async () => {
     const extensionlessUrl = linkFor("https://graphs.example.test/latest", 3, "url");
     await expect(resolveLatestGraph(
@@ -1502,6 +1848,45 @@ describe("resolveLatestGraph", () => {
     };
     await expect(resolveLatestGraph(snapshotWith([candidate]), probeText, async (link) => graphArtifact(link, nonPmGraphText, digest)))
       .resolves.toMatchObject({ status: "ready", verified: true });
+  });
+
+  it.each([
+    ["digest mismatch", "b".repeat(64), true, false],
+    ["matching digest without fingerprint", "a".repeat(64), false, true],
+    ["uppercase artifact digest", "A".repeat(64), true, true],
+  ] as const)("reports verification for %s", async (_name, artifactDigest, hasFingerprint, expected) => {
+    const token = "a".repeat(64);
+    const candidate = {
+      ...linkFor(`/tmp/graph-${token}-${token}.txt`, 1),
+      verification: {
+        digest: token,
+        ...(hasFingerprint ? { fingerprint: token } : {}),
+        ordinal: { message: 1, part: 0, match: 0 },
+      },
+    };
+    const result = await resolveLatestGraph(
+      snapshotWith([candidate]),
+      async (link) => graphProbe(link, BUILD_U),
+      async (link) => graphArtifact(link, BUILD_U, artifactDigest),
+    );
+
+    expect(result.status).toBe("ready");
+    expect(result.verified).toBe(expected);
+  });
+
+  it("verifies fingerprint and digest tokens around escaped markers and URL suffixes", async () => {
+    const digest = "d".repeat(64);
+    const fingerprint = "f".repeat(64);
+    const candidate = {
+      ...linkFor(`/tmp/graph-${"a".repeat(64)}\\#${fingerprint}\\?${digest}.txt?download=1#latest`, 1),
+      verification: { digest, fingerprint, ordinal: { message: 1, part: 0, match: 0 } },
+    };
+
+    await expect(resolveLatestGraph(
+      snapshotWith([candidate]),
+      async (link) => graphProbe(link, BUILD_U),
+      async (link) => graphArtifact(link, BUILD_U, digest.toUpperCase()),
+    )).resolves.toMatchObject({ status: "ready", verified: true });
   });
 
   it("uses exact verification bytes and filename evidence", async () => {

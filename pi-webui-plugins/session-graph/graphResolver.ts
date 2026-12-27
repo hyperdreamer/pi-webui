@@ -38,12 +38,6 @@ interface Failure {
 
 export type GraphResolution = PluginSessionGraphResolution;
 
-interface ClassificationOptions {
-  cache: Map<string, { text: string; signals: number }>;
-  isCurrent: () => boolean;
-  bypassCache?: boolean;
-}
-
 export async function resolveLatestGraph(
   snapshot: PluginSessionLinkSnapshot,
   probe: PluginSessionLinks["probe"],
@@ -52,8 +46,15 @@ export async function resolveLatestGraph(
   return await resolveGraph(snapshot, probe, read);
 }
 
-export function createCachedGraphResolver(options: ClassificationOptions): typeof resolveLatestGraph {
-  return (snapshot, probe, read) => resolveGraph(snapshot, probe, read, options);
+interface ClassificationCacheEntry {
+  readonly text: string;
+  readonly ready: boolean;
+}
+
+interface ClassificationOptions {
+  readonly cache: Map<string, ClassificationCacheEntry>;
+  readonly isCurrent: () => boolean;
+  readonly bypassCache?: boolean;
 }
 
 async function resolveGraph(
@@ -62,6 +63,11 @@ async function resolveGraph(
   read: PluginSessionLinks["read"],
   options?: ClassificationOptions,
 ): Promise<GraphResolution> {
+  const hasClassificationOptions = options !== undefined;
+  const resolvedOptions: ClassificationOptions = options ?? {
+    cache: new Map<string, ClassificationCacheEntry>(),
+    isCurrent: () => true,
+  };
   const candidates = [...snapshot.links].sort((left, right) => compareOrdinal(right.lastOrdinal, left.lastOrdinal));
   const failures: Failure[] = [];
   let probeCount = 0;
@@ -73,7 +79,7 @@ async function resolveGraph(
     probeCount += 1;
     const probeOptions: PluginSessionProbeOptions = {
       maxBytes: PROBE_BYTES,
-      ...(options?.bypassCache === true ? { bypassCache: true } : {}),
+      ...(resolvedOptions.bypassCache === true ? { bypassCache: true } : {}),
     };
     const probeResult = await probe(link, probeOptions);
     if (!probeResult.ok) {
@@ -86,22 +92,30 @@ async function resolveGraph(
 
     if (readCount >= READ_BUDGET) return incomplete("read-budget");
     readCount += 1;
-    const artifact = options?.bypassCache === true
+    const artifact = resolvedOptions.bypassCache === true
       ? await read(link, { bypassCache: true })
       : await read(link);
     if (!artifact.ok) return errorResult(artifact.error, link);
 
     const key = JSON.stringify([link.target, artifact.sha256, artifact.size, artifact.modifiedAt ?? ""]);
-    const cached = options?.bypassCache === true ? undefined : options?.cache.get(key);
-    const signals = cached?.text === artifact.text ? cached.signals : graphSignals(artifact.text);
-    if (cached?.text !== artifact.text && options !== undefined && options.bypassCache !== true && options.isCurrent()) {
-      options.cache.set(key, { text: artifact.text, signals });
-      if (options.cache.size > 400) {
-        const oldest = options.cache.keys().next().value;
-        if (oldest !== undefined) options.cache.delete(oldest);
+    const cached = !hasClassificationOptions || resolvedOptions.bypassCache === true
+      ? undefined
+      : resolvedOptions.cache.get(key);
+    const ready = (cached?.text === artifact.text ? cached.ready : undefined) ?? classifyCompleteArtifact(artifact.text);
+    if (
+      hasClassificationOptions
+      && cached?.text !== artifact.text
+      && resolvedOptions.bypassCache !== true
+      && resolvedOptions.isCurrent()
+    ) {
+      resolvedOptions.cache.set(key, { text: artifact.text, ready });
+      while (resolvedOptions.cache.size > 400) {
+        const oldest = resolvedOptions.cache.keys().next();
+        if (oldest.done === true) break;
+        resolvedOptions.cache.delete(oldest.value);
       }
     }
-    if (signals >= 2) {
+    if (ready) {
       const verified = verificationResult(link, artifact);
       return {
         status: "ready",
@@ -130,8 +144,8 @@ async function resolveGraph(
   }
 }
 
-function graphSignals(text: string): number {
-  return classifyCompleteArtifact(text) ? 2 : 0;
+export function createCachedGraphResolver(options: ClassificationOptions): typeof resolveLatestGraph {
+  return (snapshot, probe, read) => resolveGraph(snapshot, probe, read, options);
 }
 
 function classifyCompleteArtifact(text: string): boolean {

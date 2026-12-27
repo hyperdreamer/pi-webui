@@ -237,7 +237,7 @@ describe("SessionLinksController", () => {
       description: "graphless HTTP 200 content",
       initialStatus: 200,
       initialResolution: { status: "empty" },
-      initialCacheValues: [{ text: "ordinary prose", signals: 0 }],
+      initialCacheValues: [{ text: "ordinary prose", ready: false }],
       ordinaryReadModes: [false],
       requestCacheModes: ["default", "default", "no-store", "no-store"],
     },
@@ -285,7 +285,7 @@ describe("SessionLinksController", () => {
     try {
       controller.selected({ machineId: "local", sessionId: "session-1", cwd: "/repo", selectionSeq: 1 });
       await flush();
-      const cache = new Map<string, { text: string; signals: number }>();
+      const cache = new Map<string, { readonly text: string; readonly ready: boolean }>();
       const resolve = (bypassCache: boolean) => createCachedGraphResolver({
         cache,
         isCurrent: () => true,

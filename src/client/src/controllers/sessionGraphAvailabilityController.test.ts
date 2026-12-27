@@ -11,6 +11,7 @@ import type {
   PluginSessionProbeResult,
 } from "@hyperdreamer/pi-webui/plugin-api";
 import { BUILD_U } from "../../../../pi-webui-plugins/session-graph/graphFixtures.testSupport.js";
+import { createCachedGraphResolver } from "../../../../pi-webui-plugins/session-graph/graphResolver.js";
 import type { SelectedFeatureTarget } from "./types";
 import { createSessionGraphAvailabilityController, graphLinkSetKey } from "./sessionGraphAvailabilityController";
 
@@ -282,6 +283,34 @@ describe("SessionGraphAvailabilityController", () => {
     controller.dispose();
   });
 
+  it("uses the actual resolver cache and fences stale completion writes", async () => {
+    const links = createLinks();
+    const pending = deferred<Extract<PluginSessionArtifactResult, { readonly ok: true }>>();
+    links.read = (candidate, options) => {
+      links.readCalls.push({ link: candidate, options });
+      return pending.promise;
+    };
+    let capturedCache: Map<string, { readonly text: string; readonly ready: boolean }> | undefined;
+    const controller = createSessionGraphAvailabilityController({
+      createResolver: (options) => {
+        capturedCache = options.cache;
+        return createCachedGraphResolver(options);
+      },
+    });
+
+    controller.setTarget(target, links);
+    controller.setOwners(activeOwners());
+    await flushMicrotasks();
+    expect(capturedCache).toBeInstanceOf(Map);
+    expect(links.readCalls).toHaveLength(1);
+
+    controller.setTarget(undefined, undefined);
+    pending.resolve(completeBuildArtifact(link()));
+    await flushMicrotasks();
+
+    expect(capturedCache?.size).toBe(0);
+    controller.dispose();
+  });
   it("restarts for status changes, ignores message-only revisions, and aborts retired work", async () => {
     const first = deferred<PluginSessionGraphResolution>();
     const links = createLinks();

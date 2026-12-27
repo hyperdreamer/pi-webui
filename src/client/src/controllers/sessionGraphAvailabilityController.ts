@@ -95,7 +95,7 @@ export function createSessionGraphAvailabilityController(
   let revalidationTimer: Timer | undefined;
   let deadlineTimer: Timer | undefined;
   let disposed = false;
-  let classificationCache = new Map<string, { text: string; signals: number }>();
+  let classificationCache = new Map<string, { readonly text: string; readonly ready: boolean }>();
 
   function isActive(): boolean {
     return !disposed
