@@ -1,6 +1,10 @@
 /** @vitest-environment jsdom */
 
+import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { URL as NodeURL } from "node:url";
+import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 /* eslint-disable @typescript-eslint/consistent-type-assertions, @typescript-eslint/require-await, @typescript-eslint/no-non-null-assertion */
 import type {
@@ -18,7 +22,14 @@ import { createSessionGraphAvailabilityController } from "../../src/client/src/c
 import { defineSessionLinkedGraphElement } from "./linkedGraphElement.js";
 import { createCachedGraphResolver, resolveLatestGraph } from "./graphResolver.js";
 import type { GraphResolution } from "./graphResolver.js";
-import { CORE_GRAPH_FIXTURES, BUILD_U, BUILD_A, SOURCE_STRING, PIPES, type GraphFixture } from "./graphFixtures.testSupport.js";
+import {
+  CORE_GRAPH_FIXTURES, BUILD_U, BUILD_A, SOURCE_STRING, PIPES, type GraphFixture,
+  PM_U, PM_A, PM_SDD_U, PM_SDD_A, LONG_PM_U, LONG_PM_A,
+  PM_MINIMAL_FIXTURES, PM_RENDERER_FIXTURES, PM_GROUP_ROW_FIXTURES, PM_SDD_FIXTURES,
+  WORKFLOW_ONLY_FIXTURES, N_OVER_N_FIXTURES, ZERO_OVER_ZERO_FIXTURES,
+  UNKNOWN_STATUS_FIXTURES, UNKNOWN_STATUS_NEGATIVE_FIXTURES, DETACHED_DEPENDENCY_FIXTURES,
+  ADDITIONAL_VARIANT_FIXTURES, LONG_READ_FIXTURES, ALL_GRAPH_FIXTURES, PINNED_FIXTURE_HASHES,
+} from "./graphFixtures.testSupport.js";
 
 const F = "f".repeat(64);
 const D = "d".repeat(64);
@@ -117,6 +128,272 @@ async function resolveText(text: string): Promise<GraphResolution> {
     async (link) => graphArtifact(link, text),
   );
 }
+
+function assertResolverScope(sourceText: string, decisionName: "graphSignals" | "classifyCompleteArtifact" = "graphSignals"): void {
+  const fileName = "/graphResolver.ts";
+  const source = ts.createSourceFile(fileName, sourceText, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const host: ts.CompilerHost = {
+    getSourceFile: (name) => name === fileName ? source : undefined,
+    getDefaultLibFileName: () => "",
+    writeFile: () => undefined,
+    getCurrentDirectory: () => "/",
+    getDirectories: () => [],
+    fileExists: (name) => name === fileName,
+    readFile: (name) => name === fileName ? sourceText : undefined,
+    getCanonicalFileName: (name) => name,
+    useCaseSensitiveFileNames: () => true,
+    getNewLine: () => "\n",
+  };
+  const program = ts.createProgram([fileName], { noLib: true, noResolve: true }, host);
+  const checker = program.getTypeChecker();
+  assert.equal(program.getSyntacticDiagnostics(source).length, 0, "Scope input must parse");
+  const imports: ts.ImportDeclaration[] = [];
+  const publicExports: string[] = [];
+  const decisionCalls: ts.CallExpression[] = [];
+  const forbiddenRoots = new Set([
+    "process", "Deno", "Bun", "global", "globalThis", "window", "document", "navigator", "Reflect",
+    "self", "location", "top", "parent", "frames", "opener", "localStorage", "sessionStorage", "indexedDB",
+    "fetch", "XMLHttpRequest", "WebSocket", "EventSource", "Worker", "SharedWorker", "Function", "eval",
+    "require", "module", "exports",
+  ]);
+  const forbiddenMembers = new Set([
+    ...forbiddenRoots,
+    "constructor", "__proto__", "prototype", "getPrototypeOf", "setPrototypeOf", "getOwnPropertyDescriptor",
+    "getOwnPropertyDescriptors", "defineProperty", "defineProperties",
+    "readFile", "readFileSync", "writeFile", "writeFileSync", "appendFile", "appendFileSync",
+    "open", "openSync", "readdir", "readdirSync", "stat", "statSync", "lstat", "lstatSync",
+    "access", "accessSync", "mkdir", "mkdirSync", "rm", "rmSync", "unlink", "unlinkSync",
+    "createReadStream", "createWriteStream", "watch", "watchFile",
+    "spawn", "spawnSync", "exec", "execSync", "execFile", "execFileSync", "fork",
+    "getSession", "lookupSession", "loadSession", "readSession", "getEnvironment", "loadEnvironment",
+    "readPmState", "loadPmState", "validateProtocol", "validatePmProtocol", "render", "renderGraph", "renderPmGraph",
+  ]);
+  const safeGlobals = new Set([
+    "undefined", "Infinity", "NaN", "Array", "Boolean", "Error", "JSON", "Map", "Math", "Number",
+    "Object", "Promise", "RegExp", "Set", "String",
+  ]);
+  const orchestration = new Set(["resolveLatestGraph", "createCachedGraphResolver", "resolveGraph"]);
+  function inTypePosition(node: ts.Node): boolean {
+    for (let current: ts.Node = node.parent; !ts.isSourceFile(current); current = current.parent) {
+      if (ts.isTypeNode(current) || ts.isInterfaceDeclaration(current) || ts.isTypeAliasDeclaration(current)) return true;
+      if (ts.isExpression(current) || ts.isStatement(current)) return false;
+    }
+    return false;
+  }
+  function isValueReference(node: ts.Identifier): boolean {
+    if (inTypePosition(node)) return false;
+    const owner = node.parent;
+    if ((ts.isPropertyAccessExpression(owner) && owner.name === node)
+      || (ts.isPropertyAssignment(owner) && owner.name === node)
+      || (ts.isBindingElement(owner) && (owner.name === node || owner.propertyName === node))
+      || ((ts.isVariableDeclaration(owner) || ts.isParameter(owner) || ts.isFunctionDeclaration(owner)
+        || ts.isFunctionExpression(owner) || ts.isClassDeclaration(owner) || ts.isMethodDeclaration(owner)) && owner.name === node)
+      || ((ts.isBreakStatement(owner) || ts.isContinueStatement(owner) || ts.isLabeledStatement(owner)) && owner.label === node)) return false;
+    return true;
+  }
+  function topLevelFunction(node: ts.Node): string | undefined {
+    for (let current: ts.Node = node; !ts.isSourceFile(current); current = current.parent) {
+      if (ts.isFunctionDeclaration(current) && ts.isSourceFile(current.parent)) return current.name?.text;
+    }
+    return undefined;
+  }
+  function staticString(node: ts.Expression): string | undefined {
+    if (ts.isStringLiteralLike(node)) return node.text;
+    if (ts.isParenthesizedExpression(node)) return staticString(node.expression);
+    if (ts.isBinaryExpression(node) && node.operatorToken.kind === ts.SyntaxKind.PlusToken) {
+      const left = staticString(node.left);
+      const right = staticString(node.right);
+      return left === undefined || right === undefined ? undefined : left + right;
+    }
+    return undefined;
+  }
+  function memberName(node: ts.Expression): string | undefined {
+    if (ts.isIdentifier(node)) return node.text;
+    if (ts.isPropertyAccessExpression(node)) return node.name.text;
+    if (ts.isElementAccessExpression(node)) return staticString(node.argumentExpression);
+    if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node)) return memberName(node.expression);
+    return undefined;
+  }
+  function isRegExpReceiver(node: ts.Expression, depth = 0): boolean {
+    if (depth > 8) return false;
+    if (ts.isRegularExpressionLiteral(node)) return true;
+    if (ts.isNewExpression(node)) return ts.isIdentifier(node.expression) && node.expression.text === "RegExp";
+    if (ts.isConditionalExpression(node)) return isRegExpReceiver(node.whenTrue, depth + 1) && isRegExpReceiver(node.whenFalse, depth + 1);
+    if (ts.isParenthesizedExpression(node) || ts.isAsExpression(node) || ts.isNonNullExpression(node)) return isRegExpReceiver(node.expression, depth + 1);
+    if (!ts.isIdentifier(node)) return false;
+    const declarations = checker.getSymbolAtLocation(node)?.declarations ?? [];
+    return declarations.some((declaration) => ts.isVariableDeclaration(declaration)
+      && ts.isVariableDeclarationList(declaration.parent)
+      && (declaration.parent.flags & ts.NodeFlags.Const) !== 0
+      && declaration.initializer !== undefined
+      && isRegExpReceiver(declaration.initializer, depth + 1));
+  }
+  function permittedRegexExec(node: ts.Expression): boolean {
+    return (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node))
+      && memberName(node) === "exec" && isRegExpReceiver(node.expression);
+  }
+  const visit = (node: ts.Node): void => {
+    assert.equal(ts.isImportEqualsDeclaration(node), false, "Forbidden import-equals");
+    assert.equal(ts.isImportTypeNode(node), false, "Forbidden import-type module access");
+    assert.equal(ts.isExportDeclaration(node), false, "Forbidden re-export");
+    assert.equal(ts.isExportAssignment(node), false, "Forbidden export assignment");
+    assert.equal(ts.isModuleDeclaration(node), false, "Forbidden namespace or ambient module");
+    assert.notEqual(node.kind, ts.SyntaxKind.ThisKeyword, "Forbidden reflective this access");
+    assert.equal(ts.isMetaProperty(node), false, "Forbidden runtime meta-property");
+    const modifiers = ts.canHaveModifiers(node) ? ts.getModifiers(node) : undefined;
+    assert.equal(modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.DeclareKeyword) ?? false, false, "Forbidden ambient declaration");
+    assert.equal(modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.DefaultKeyword) ?? false, false, "Forbidden default export");
+    if (modifiers?.some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword) === true) {
+      assert.ok(ts.isTypeAliasDeclaration(node) || ts.isFunctionDeclaration(node), "Unexpected public declaration kind");
+      assert.ok(node.name !== undefined && ts.isSourceFile(node.parent), "Forbidden anonymous or nested public declaration");
+      if (ts.isTypeAliasDeclaration(node)) assert.equal(node.type.getText(source), "PluginSessionGraphResolution", "Public alias changed");
+      publicExports.push(`${ts.isTypeAliasDeclaration(node) ? "type" : "function"}:${node.name.text}`);
+    }
+    if (ts.isImportDeclaration(node)) {
+      imports.push(node);
+      return;
+    }
+    if (ts.isIdentifier(node) && !inTypePosition(node)) {
+      const regexExecName = ts.isPropertyAccessExpression(node.parent) && node.parent.name === node && permittedRegexExec(node.parent);
+      assert.equal(forbiddenMembers.has(node.text) && !regexExecName, false, `Forbidden runtime identifier ${node.text}`);
+      if (isValueReference(node)) {
+        const symbol = ts.isShorthandPropertyAssignment(node.parent)
+          ? checker.getShorthandAssignmentValueSymbol(node.parent)
+          : checker.getSymbolAtLocation(node);
+        assert.ok(safeGlobals.has(node.text) || (symbol?.declarations?.length ?? 0) > 0, `Forbidden ambient runtime reference ${node.text}`);
+        if (orchestration.has(node.text)) {
+          assert.ok(orchestration.has(topLevelFunction(node) ?? ""), `Forbidden classifier access to resolver orchestration ${node.text}`);
+        }
+      }
+    }
+    if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+      const name = memberName(node);
+      if (name !== undefined) assert.equal(forbiddenMembers.has(name) && !permittedRegexExec(node), false, `Forbidden runtime member ${name}`);
+    }
+    if (ts.isCallExpression(node) || ts.isNewExpression(node)) {
+      assert.notEqual(node.expression.kind, ts.SyntaxKind.ImportKeyword, "Forbidden dynamic import");
+      const name = memberName(node.expression);
+      if (name !== undefined) assert.equal(forbiddenMembers.has(name) && !permittedRegexExec(node.expression), false, `Forbidden integration call or construction ${name} in ${node.expression.getText(source)}`);
+      if (ts.isCallExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === decisionName) decisionCalls.push(node);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(source);
+  assert.equal(imports.length, 1, "Only the existing type import is admitted");
+  const declaration = imports[0];
+  assert.ok(declaration !== undefined && ts.isStringLiteral(declaration.moduleSpecifier));
+  assert.equal(declaration.moduleSpecifier.text, "@hyperdreamer/pi-webui/plugin-api", "Forbidden runtime module import");
+  const clause = declaration.importClause;
+  assert.ok(clause?.phaseModifier === ts.SyntaxKind.TypeKeyword && clause.name === undefined, "Forbidden value import");
+  assert.ok(clause.namedBindings !== undefined && ts.isNamedImports(clause.namedBindings));
+  for (const item of clause.namedBindings.elements) assert.equal(item.propertyName, undefined, "Import aliases are forbidden");
+  assert.deepEqual(clause.namedBindings.elements.map((item) => item.name.text).sort(), [
+    "PluginSessionArtifactErrorCode", "PluginSessionArtifactResult", "PluginSessionGraphResolution",
+    "PluginSessionLink", "PluginSessionLinkSnapshot", "PluginSessionLinks", "PluginSessionProbeOptions", "PluginSessionProbeResult",
+  ].sort());
+  assert.deepEqual(publicExports.sort(), ["function:createCachedGraphResolver", "function:resolveLatestGraph", "type:GraphResolution"]);
+  assert.equal(decisionCalls.length, 1);
+  const argument = decisionCalls[0]?.arguments[0];
+  assert.ok(argument !== undefined && ts.isPropertyAccessExpression(argument));
+  assert.equal(argument.name.text, "text");
+  assert.ok(ts.isIdentifier(argument.expression) && argument.expression.text === "artifact");
+  const classifier = source.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === "classifyCompleteArtifact");
+  assert.ok(classifier !== undefined && ts.isFunctionDeclaration(classifier));
+  assert.equal(classifier.parameters.length, 1);
+  const parameter = classifier.parameters.at(0);
+  assert.ok(parameter !== undefined);
+  assert.equal(parameter.name.getText(source), "text");
+  assert.equal(parameter.type?.kind, ts.SyntaxKind.StringKeyword);
+  assert.equal(classifier.type?.kind, ts.SyntaxKind.BooleanKeyword);
+}
+
+const RUNTIME_INTEGRATION_CONTROLS: readonly (readonly [string, string])[] = [
+  ["static runtime module import", 'import { readFileSync as load } from "node:fs"; void load;'],
+  ["runtime plugin API import", 'import * as pluginRuntime from "@hyperdreamer/pi-webui/plugin-api"; void pluginRuntime;'],
+  ["import-equals require", 'import fs = require("node:fs"); void fs;'],
+  ["import-type module access", 'type Runtime = typeof import("node:fs");'],
+  ["require runtime module", 'require("node:fs");'],
+  ["aliased require", 'const loadRuntime = require; loadRuntime("node:child_process");'],
+  ["dynamic runtime import", 'void import("node:fs/promises");'],
+  ["nested dynamic import", 'async function hiddenImport() { return await import("node:child_process"); }'],
+  ["WebSocket call", 'WebSocket("ws://example.test");'],
+  ["WebSocket construction", 'new WebSocket("ws://example.test");'],
+  ["aliased WebSocket construction", 'const Socket = WebSocket; new Socket("ws://example.test");'],
+  ["XMLHttpRequest call", 'XMLHttpRequest();'],
+  ["XMLHttpRequest construction", 'new XMLHttpRequest();'],
+  ["EventSource call", 'EventSource("https://example.test");'],
+  ["EventSource construction", 'new EventSource("https://example.test");'],
+  ["Function call", 'Function("return 1")();'],
+  ["Function construction", 'new Function("return 1")();'],
+  ["aliased Function", 'const execute = Function; execute("return 1")();'],
+  ["eval call", 'eval("1");'],
+  ["indirect eval", '(0, eval)("1");'],
+  ["aliased eval", 'const execute = eval; execute("1");'],
+  ["fetch call", 'void fetch("https://example.test");'],
+  ["fetch construction", 'new fetch("https://example.test");'],
+  ["aliased fetch", 'const request = fetch; void request("https://example.test");'],
+  ["filesystem API call", 'readFileSync("/tmp/pm-state");'],
+  ["filesystem member call", 'fs.promises.readFile("/tmp/pm-state");'],
+  ["aliased filesystem member", 'const load = fs["readFileSync"]; load("/tmp/pm-state");'],
+  ["filesystem stream construction", 'new filesystem.ReadStream("/tmp/pm-state");'],
+  ["child-process API call", 'execFile("pm", []);'],
+  ["child-process exec call", 'exec("pm");'],
+  ["child-process computed exec call", 'const shell = { exec: () => 0 }; shell["exec"]("pm");'],
+  ["child-process member call", 'childProcess.spawn("pm", []);'],
+  ["aliased child-process member", 'const launch = childProcess["fork"]; launch("pm");'],
+  ["environment access", 'void process.env;'],
+  ["aliased environment access", 'const environment = process; void environment["env"];'],
+  ["environment API call", 'getEnvironment();'],
+  ["session API call", 'lookupSession("session-1");'],
+  ["session member call", 'sessionApi.getSession("session-1");'],
+  ["aliased session API", 'const lookup = sessionApi["loadSession"]; lookup("session-1");'],
+  ["PM package import", 'import * as pm from "@pi/project-manager"; void pm;'],
+  ["PM package require", 'require("@pi/project-manager");'],
+  ["PM package dynamic import", 'void import("@pi/project-manager");'],
+  ["PM protocol call", 'validatePmProtocol({});'],
+  ["PM protocol construction", 'new PmProtocol();'],
+  ["PM renderer member call", 'pmRenderer.renderPmGraph({});'],
+  ["PM state call", 'loadPmState();'],
+  ["globalThis member access", 'globalThis.fetch("https://example.test");'],
+  ["aliased globalThis", 'const root = globalThis; root["fetch"]("https://example.test");'],
+  ["globalThis computed access", 'new globalThis["WebSocket"]("ws://example.test");'],
+  ["window member access", 'window.fetch("https://example.test");'],
+  ["aliased window", 'const root = window; new root["XMLHttpRequest"]();'],
+  ["document member access", 'document.createElement("script");'],
+  ["aliased document", 'const root = document; root["write"]("<script></script>");'],
+  ["navigator member access", 'navigator.sendBeacon("https://example.test");'],
+  ["aliased navigator", 'const root = navigator; root["sendBeacon"]("https://example.test");'],
+  ["Reflect member access", 'Reflect.get({}, "fetch");'],
+  ["aliased Reflect", 'const reflection = Reflect; reflection["get"]({}, "fetch");'],
+  ["reflective global this", '(function () { return this; })();'],
+  ["constructor escape", '({}).constructor.constructor("return globalThis")();'],
+  ["computed constructor escape", '({})["con" + "structor"]("return globalThis")();'],
+  ["runtime import meta", 'void import.meta.env;'],
+  ["undeclared runtime bridge", 'runtimeBridge.connect();'],
+  ["ambient runtime bridge", 'declare const runtimeBridge: { connect(): void }; runtimeBridge.connect();'],
+  ["classifier orchestration reference", 'function hiddenClassifier() { return resolveLatestGraph; }'],
+  ["extra public function", 'export function classifyPublic(text: string): boolean { return text.length > 0; }'],
+  ["extra public value", 'export const runtimeIntegration = 1;'],
+  ["extra public class", 'export class RuntimeIntegration {}'],
+  ["extra public type", 'export type RuntimeIntegration = string;'],
+  ["re-export", 'export { resolveLatestGraph as exposedResolver };'],
+  ["default export", 'export default function exposedResolver() {}'],
+];
+
+it("keeps the resolver private and free of runtime integrations", () => {
+  assertResolverScope(readFileSync(new NodeURL("./graphResolver.ts", import.meta.url), "utf8"));
+});
+
+it.each(RUNTIME_INTEGRATION_CONTROLS)("rejects the classifier scope negative control for %s", (_name, addition) => {
+  const source = readFileSync(new NodeURL("./graphResolver.ts", import.meta.url), "utf8");
+  assertResolverScope(source);
+  const mutated = `${source}\n${addition}\n`;
+  const parsed = ts.createSourceFile("scope-negative.ts", mutated, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  assert.equal(ts.transpileModule(mutated, { compilerOptions: { target: ts.ScriptTarget.ESNext }, reportDiagnostics: true }).diagnostics?.length ?? 0, 0);
+  assert.ok(parsed.statements.length > 0);
+  assert.throws(() => { assertResolverScope(mutated); }, { code: "ERR_ASSERTION" });
+  assertResolverScope(source);
+});
 
 defineSessionLinkedGraphElement();
 
@@ -368,6 +645,364 @@ describe("session-linked-graph host projection", () => {
     expect(heading).not.toBeNull();
     expect(element.shadowRoot?.activeElement).toBe(heading);
     expect(heading?.getAttribute("tabindex")).toBe("-1");
+  });
+});
+
+describe("complete PM graph compatibility", () => {
+  const noMetadataPmCases = [
+    ["unnumbered ASCII", "PM WORKFLOW\n [x] Design done\n    |\n [>] Spec running\n    |\n", "ready"],
+    ["numbered Unicode", "PM WORKFLOW   graph #8\n ✓ Design done\n  │\n ● Spec running\n  │\n", "ready"],
+    ["numbered ASCII", "PM WORKFLOW   graph #8\n [x] Design done\n    |\n [>] Spec running\n    |\n", "ready"],
+    ["zero-padded positive graph number", "PM WORKFLOW   graph #0008\n ✓ Design done\n  │\n ● Spec running\n  │\n", "ready"],
+    ["zero graph number", "PM WORKFLOW   graph #0000\n ✓ Design done\n  │\n ● Spec running\n  │\n", "empty"],
+  ] satisfies readonly (readonly [string, string, "ready" | "empty"])[];
+  const mixedOrAmbiguousPmCases = [
+    ["later ASCII status", "PM WORKFLOW\n ✓ Design done\n  │\n [>] Spec running\n  │\n", "empty"],
+    ["later ASCII rail", "PM WORKFLOW\n ✓ Design done\n  |\n ● Spec running\n  │\n", "empty"],
+    ["ambiguous first structural line", "PM WORKFLOW\n  │|\n ✓ Design done\n  │\n ● Spec running\n  │\n", "empty"],
+  ] satisfies readonly (readonly [string, string, "ready" | "empty"])[];
+
+  function fixtureById(id: string): GraphFixture {
+    const fixture = ALL_GRAPH_FIXTURES.find((candidate) => candidate.id === id);
+    if (fixture === undefined) throw new Error(`Missing pinned fixture ${id}`);
+    return fixture;
+  }
+
+  async function expectFixtures(ids: readonly string[], expected: "ready" | "empty"): Promise<void> {
+    for (const id of ids) {
+      const fixture = fixtureById(id);
+      expect(fixture.expected).toBe(expected);
+      expect((await resolveFixture(fixture)).status, id).toBe(expected);
+    }
+  }
+
+  it("selects Unicode from the unnumbered TWO-MILESTONES heading", async () => {
+    await expectFixtures(["TWO-MILESTONES"], "ready");
+  });
+
+  it("selects a PM character set from structural lines when heading metadata is absent", async () => {
+    for (const [name, text, expected] of noMetadataPmCases) expect((await resolveText(text)).status, name).toBe(expected);
+  });
+
+  it("rejects mixed or ambiguous PM structural character sets", async () => {
+    for (const [name, text, expected] of mixedOrAmbiguousPmCases) expect((await resolveText(text)).status, name).toBe(expected);
+  });
+
+  it.each(noMetadataPmCases)("selects the absent-metadata character set for %s", async (_name, text, expected) => {
+    expect((await resolveText(text)).status).toBe(expected);
+  });
+
+  it.each(mixedOrAmbiguousPmCases)("rejects mixed or ambiguous character sets for %s", async (_name, text, expected) => {
+    expect((await resolveText(text)).status).toBe(expected);
+  });
+
+  it.each([
+    ...PM_MINIMAL_FIXTURES, ...PM_RENDERER_FIXTURES, ...PM_GROUP_ROW_FIXTURES, ...PM_SDD_FIXTURES,
+    ...WORKFLOW_ONLY_FIXTURES, ...N_OVER_N_FIXTURES, ...ZERO_OVER_ZERO_FIXTURES,
+    ...UNKNOWN_STATUS_FIXTURES, ...UNKNOWN_STATUS_NEGATIVE_FIXTURES, ...DETACHED_DEPENDENCY_FIXTURES,
+    ...ADDITIONAL_VARIANT_FIXTURES, ...LONG_READ_FIXTURES,
+  ])("classifies complete PM fixture $id with its pinned expected status", async ({ text, expected }) => {
+    const result = await resolveText(text);
+    expect(result.status).toBe(expected);
+    if (expected === "ready") expect(result.text).toBe(text);
+    else expect(result).toEqual({ status: "empty" });
+  });
+
+  it.each(PM_GROUP_ROW_FIXTURES)("enforces the PM group-row grammar for $id", async ({ id, text, expected }) => {
+    expect(createHash("sha256").update(new TextEncoder().encode(text)).digest("hex")).toBe(PINNED_FIXTURE_HASHES[id]);
+    const result = await resolveText(text);
+    if (expected === "empty") expect(result).toEqual({ status: "empty" });
+    else {
+      expect(result.status).toBe("ready");
+      expect(result.text).toBe(text);
+    }
+  });
+
+  it("uses the header separator when PM metadata is present", async () => {
+    expect((await resolveText(PM_U)).status).toBe("ready");
+    expect((await resolveText(PM_A)).status).toBe("ready");
+    expect(await resolveText(PM_U.replace("  ·  pm-run-demo", "  |  pm-run-demo"))).toEqual({ status: "empty" });
+    expect(await resolveText(PM_A.replace("  |  pm-run-demo", "  ·  pm-run-demo"))).toEqual({ status: "empty" });
+  });
+
+  it("accepts the literal n/n workflow summaries", async () => {
+    await expectFixtures(["WF-U-N-TASKS", "WF-A-N-TASKS"], "ready");
+  });
+
+  it("rejects numeric 0/0 where the signed-off n/n summary is required", async () => {
+    await expectFixtures(ZERO_OVER_ZERO_FIXTURES.map(({ id }) => id), "empty");
+  });
+
+  it("rejects three- and four-space unknown-status continuations", async () => {
+    await expectFixtures(UNKNOWN_STATUS_NEGATIVE_FIXTURES.filter(({ id }) => /(?:THREE|FOUR)-SPACES$/u.test(id)).map(({ id }) => id), "empty");
+  });
+
+  it("rejects an unknown-status continuation after an unrelated line", async () => {
+    await expectFixtures(["WF-U-UNKNOWN-AFTER-UNRELATED-LINE"], "empty");
+  });
+
+  it("rejects detached dependency continuations with wrong indentation", async () => {
+    await expectFixtures(DETACHED_DEPENDENCY_FIXTURES.filter(({ expected }) => expected === "empty").map(({ id }) => id), "empty");
+  });
+
+  it("keeps the wrapped final diagnostic note owned by the note", async () => {
+    await expectFixtures(["PM-U-WRAPPED-FINAL-NOTE"], "ready");
+  });
+
+  it("rejects a workflow suffix moved from Lanes to Design", async () => {
+    await expectFixtures(["WF-U-SUFFIX-ON-DESIGN", "WF-A-SUFFIX-ON-DESIGN"], "empty");
+  });
+
+  it("rejects unrecognized Lanes suffixes", async () => {
+    await expectFixtures(["WF-U-UNRECOGNIZED-LANES-SUFFIX", "WF-A-UNRECOGNIZED-LANES-SUFFIX"], "empty");
+  });
+
+  it("rejects an appended source statement", async () => {
+    await expectFixtures(["PM-U-WITH-SOURCE-SUFFIX", "PM-A-WITH-SOURCE-SUFFIX", "WF-U-WITH-SOURCE-SUFFIX", "WF-A-WITH-SOURCE-SUFFIX"], "empty");
+  });
+
+  it("rejects a graph-like 8192-byte PM probe when the complete read is SOURCE-STRING", async () => {
+    const link = linkFor("/tmp/complete-pm-authority", 1);
+    const encoded = new TextEncoder().encode(LONG_PM_U);
+    const prefix = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(encoded.subarray(0, 8192));
+    expect(new TextEncoder().encode(prefix).byteLength).toBe(8192);
+    const probe = vi.fn<PluginSessionLinks["probe"]>(async () => ({ ok: true, link, text: prefix, bytes: 8193, truncated: true, mediaType: "text/plain" }));
+    const read = vi.fn<PluginSessionLinks["read"]>(async () => graphArtifact(link, SOURCE_STRING));
+    expect(await resolveLatestGraph(snapshotWith([link]), probe, read)).toEqual({ status: "empty" });
+    expect(probe).toHaveBeenCalledExactlyOnceWith(link, { maxBytes: 8192 });
+    expect(read).toHaveBeenCalledExactlyOnceWith(link);
+  });
+
+  const unicodeLaneRow = "  ├─ ◐ lane review           1/1 [██████████] 100% waiting";
+  function replacePmURow(replacement: string): string {
+    const changed = PM_U.replace(unicodeLaneRow, replacement);
+    if (changed === PM_U) throw new Error("The exact PM-U lane row was not found");
+    return changed;
+  }
+
+  it.each([
+    ["finite signed exponent cursor", replacePmURow(`${unicodeLaneRow}  [cursor evidence]  cursor -0.25e+2`), "ready"],
+    ["finite integer cursor", replacePmURow(`${unicodeLaneRow}  [cursor evidence]  cursor 0`), "ready"],
+    ["finite decimal cursor", replacePmURow(`${unicodeLaneRow}  [cursor evidence]  cursor 12.5`), "ready"],
+    ["zero-space label and fraction", replacePmURow("  ├─ ◐ lane compact1/1 [██████████] 100% waiting"), "ready"],
+    ["bracket-looking label payload", replacePmURow("  ├─ ◐ lane [source] review1/1 [██████████] 100% waiting"), "ready"],
+    ["evidence suffix preserves interior brackets", replacePmURow(`${unicodeLaneRow}  [evidence [inner] value]`), "ready"],
+    ["permitted additional marker dashes", replacePmURow("  ├── ◐ lane review           1/1 [██████████] 100% waiting"), "ready"],
+    ["wrong marker dash code point", replacePmURow("  ├- ◐ lane review           1/1 [██████████] 100% waiting"), "empty"],
+    ["raw parenthesized group status is rejected", replacePmURow("  ├─ ◐ lane review           1/1 [██████████] 100% unknown (legacy)"), "empty"],
+    ["cursor without evidence suffix", replacePmURow(`${unicodeLaneRow}  cursor 12.5`), "ready"],
+    ["infinite cursor", replacePmURow(`${unicodeLaneRow}  [cursor evidence]  cursor 1e999`), "empty"],
+    ["fractional group count", replacePmURow("  ├─ ◐ lane review           1.5/1 [██████████] 100% waiting"), "empty"],
+    ["malformed decimal fraction token", replacePmURow("  ├─ ◐ lane review 1.5/1 [██████████] 100% waiting"), "empty"],
+    ["decimal denominator fraction token", replacePmURow("  ├─ ◐ lane review 1/2.5 [██████████] 100% waiting"), "empty"],
+    ["decimal denominator cannot skip to a later fraction", replacePmURow("  ├─ ◐ lane review 1/2.5 2/3 [██████████] 100% waiting"), "empty"],
+    ["signed fraction token", replacePmURow("  ├─ ◐ lane review -1/2 [██████████] 100% waiting"), "empty"],
+    ["signed fraction cannot skip to a later fraction", replacePmURow("  ├─ ◐ lane review -1/2 2/3 [██████████] 100% waiting"), "empty"],
+    ["fraction token with empty denominator", replacePmURow("  ├─ ◐ lane review 1/ [██████████] 100% waiting"), "empty"],
+    ["decimal token in fraction position", replacePmURow("  ├─ ◐ lane review 1.5 [██████████] 100% waiting"), "empty"],
+    ["n/a in fraction position", replacePmURow("  ├─ ◐ lane review n/a [██████████] 33% waiting"), "empty"],
+    ["malformed fraction-like label before a valid fraction", replacePmURow("  ├─ ◐ lane review 1.5 2/3 [██████████] 100% waiting"), "empty"],
+    ["mixed meter families", replacePmURow("  ├─ ◐ lane review           1/1 [██##] 100% waiting"), "empty"],
+    ["empty evidence suffix", replacePmURow(`${unicodeLaneRow}  []`), "empty"],
+    ["empty lane label", replacePmURow("  ├─ ◐ lane 1/1 [██████████] 100% waiting"), "empty"],
+  ] satisfies readonly (readonly [string, string, "ready" | "empty"])[])("parses PM group row delimiters for %s", async (_name, text, expected) => {
+    expect((await resolveText(text)).status).toBe(expected);
+  });
+
+  function replaceUniquePmText(text: string, from: string, to: string): string {
+    const index = text.indexOf(from);
+    if (!text.includes(from) || text.includes(from, index + from.length)) throw new Error("Expected exactly one fixture replacement target");
+    return text.slice(0, index) + to + text.slice(index + from.length);
+  }
+
+  const malformedCommaLists: readonly string[] = ["T-018,T-019", "T-018,  T-019", "T-018, , T-019", "T-018,", ", T-018", ""];
+  const pmUnicodeInlineDependencyBlock = "  │    ○ T-019   needs T-018, T-018, T-018, T-018, T-018, T-018, T-018, T-018,\n         T-018";
+  const pmSddTaskStateLine = "SDD task state  1 reviewed · SHORT-TASK current · 1 pending · 1 under final review";
+  const pmUnknownCounterLine = "          1 active  ·  1 waiting  ·  0 pending  ·  0 failed  ·  0 unknown";
+
+  it("accepts exact comma-space list syntax in dependency, SDD-current, and unknown-token records", async () => {
+    const dependencyText = replaceUniquePmText(PM_U, pmUnicodeInlineDependencyBlock, "  │    ○ T-019   needs T-018, T-019");
+    const currentText = replaceUniquePmText(PM_SDD_U, pmSddTaskStateLine, "SDD task state  1 reviewed · SHORT-TASK, OTHER-TASK current · 1 pending · 1 under final review");
+    const unknownText = replaceUniquePmText(PM_U, pmUnknownCounterLine, `${pmUnknownCounterLine}\n          ? unrecognized status token(s): stale, legacy`);
+    expect((await resolveText(dependencyText)).status).toBe("ready");
+    expect((await resolveText(currentText)).status).toBe("ready");
+    expect((await resolveText(unknownText)).status).toBe("ready");
+  });
+
+  it.each(malformedCommaLists)("rejects malformed dependency list %s", async (list) => {
+    const text = replaceUniquePmText(PM_U, pmUnicodeInlineDependencyBlock, `  │    ○ T-019   needs ${list}`);
+    expect((await resolveText(text)).status).toBe("empty");
+  });
+
+  it.each([
+    ["Unicode four-space delimiter", "  │    ○ T-019    needs T-018"],
+    ["Unicode empty clause without final space", "  │    ○ T-019   needs"],
+    ["Unicode empty clause with final space", "  │    ○ T-019   needs "],
+    ["Unicode whitespace-only clause", "  │    ○ T-019   needs    "],
+    ["ASCII four-space delimiter", "    |    [ ] T-019    needs T-018"],
+    ["ASCII empty clause without final space", "    |    [ ] T-019   needs"],
+    ["ASCII empty clause with final space", "    |    [ ] T-019   needs "],
+  ] as const)("rejects malformed raw inline dependency syntax for %s", async (name, row) => {
+    const original = "    |    [ ] T-019   needs T-018, T-018, T-018, T-018, T-018, T-018, T-018,\n             T-018, T-018";
+    const text = name.startsWith("ASCII")
+      ? replaceUniquePmText(PM_A, original, row)
+      : replaceUniquePmText(PM_U, pmUnicodeInlineDependencyBlock, row);
+    expect(text).toContain(`${row}\n`);
+    expect(await resolveText(text)).toEqual({ status: "empty" });
+  });
+
+  it.each(malformedCommaLists)("rejects malformed SDD-current list %s", async (list) => {
+    const text = replaceUniquePmText(PM_SDD_U, pmSddTaskStateLine, `SDD task state  1 reviewed · ${list} current · 1 pending · 1 under final review`);
+    expect((await resolveText(text)).status).toBe("empty");
+  });
+
+  it.each(malformedCommaLists)("rejects malformed unknown-token list %s", async (list) => {
+    const text = replaceUniquePmText(PM_U, pmUnknownCounterLine, `${pmUnknownCounterLine}\n          ? unrecognized status token(s): ${list}`);
+    expect((await resolveText(text)).status).toBe("empty");
+  });
+
+  it.each(N_OVER_N_FIXTURES)("accepts the exact n/n no-task summary in $id", async ({ text, expected }) => {
+    expect(expected).toBe("ready");
+    expect((await resolveText(text)).status).toBe("ready");
+  });
+  it.each(ZERO_OVER_ZERO_FIXTURES)("rejects numeric zero-over-zero in the no-task position for $id", async ({ text, expected }) => {
+    expect(expected).toBe("empty");
+    expect((await resolveText(text)).status).toBe("empty");
+  });
+  it.each(UNKNOWN_STATUS_FIXTURES)("accepts an immediately owned unknown-status continuation in $id", async ({ text, expected }) => {
+    expect(expected).toBe("ready");
+    expect((await resolveText(text)).status).toBe("ready");
+  });
+  it.each(UNKNOWN_STATUS_NEGATIVE_FIXTURES)("rejects a wrongly indented or orphaned unknown-status continuation in $id", async ({ text, expected }) => {
+    expect(expected).toBe("empty");
+    expect((await resolveText(text)).status).toBe("empty");
+  });
+  it.each(PM_SDD_FIXTURES)("accepts complete live records, wrapped hashes, and unavailable reasons in $id", async ({ text, expected }) => {
+    expect(expected).toBe("ready");
+    expect((await resolveText(text)).status).toBe("ready");
+  });
+  it.each([["PM-SDD-U", PM_SDD_U], ["PM-SDD-A", PM_SDD_A]] as const)("keeps the SDD annotation separate from subsequent PM group rows in %s", async (_id, text) => {
+    const result = await resolveText(text);
+    expect(result.status).toBe("ready");
+    expect(result.text).toBe(text);
+  });
+  it.each([
+    ["short wrapped hash", PM_SDD_U.replace(`  ${"2".repeat(64)}`, `  ${"2".repeat(63)}`)],
+    ["three-space hash continuation", PM_SDD_U.replace(`\n  ${"2".repeat(64)}`, `\n   ${"2".repeat(64)}`)],
+    ["three-space unavailable-reason continuation", PM_SDD_U.replace("\n  changed during the authoritative snapshot check.", "\n   changed during the authoritative snapshot check.")],
+  ] as const)("rejects malformed live-record ownership for %s", async (_name, text) => {
+    expect((await resolveText(text)).status).toBe("empty");
+  });
+
+  interface PmSddContinuationCase { readonly name: string; readonly text: string; readonly expected: "ready" | "empty" }
+  const pmSddContinuationCases: PmSddContinuationCase[] = PM_SDD_FIXTURES.flatMap(({ id, text }): PmSddContinuationCase[] => {
+    const charset = id === "PM-SDD-U" ? "unicode" : "ascii";
+    const separator = charset === "unicode" ? " · " : " | ";
+    const dash = charset === "unicode" ? " — " : " - ";
+    const annotation = text.split("\n").find((line) => line.startsWith("SDD task state  "));
+    const group = text.split("\n").find((line) => line.includes("lane review-lane 0/3"));
+    const reason = charset === "unicode" ? "  changed during the authoritative snapshot check." : "  files changed during the authoritative snapshot check.";
+    const liveHeader = `LIVE SDD lane review-lane${dash}ACCEPTED PM EVIDENCE`;
+    const revisionRecord = `SDD revision 27${dash}FINAL_REVIEW_PENDING`;
+    if (annotation === undefined || group === undefined || !text.includes(reason)) throw new Error(`Missing complete ${id} ownership fixture`);
+    const replaceExact = (from: string, to: string): string => replaceUniquePmText(text, from, to);
+    const hash = "2".repeat(64);
+    const wrappedAnnotation = `SDD task state  1 reviewed${separator.slice(0, -1)}\n  SHORT-TASK current${separator.slice(0, -1)}\n  1 pending${separator}1 under\n  final review`;
+    const wrappedHeader = `LIVE SDD lane\n  review-lane${dash}ACCEPTED PM EVIDENCE`;
+    const wrappedRevision = `SDD revision 27${dash.trimEnd()}\n  FINAL_REVIEW_PENDING`;
+    const staleRecord = `LIVE SDD STALE${dash}lane stale-lane\n  state changed during revalidation\nLIVE SDD SNAPSHOT SHA-256`;
+    return [
+      { name: `${id} wrapped task-state fields and separators`, text: replaceExact(annotation, wrappedAnnotation), expected: "ready" },
+      { name: `${id} wrapped available evidence literal`, text: replaceExact("ACCEPTED PM EVIDENCE", "ACCEPTED PM\n  EVIDENCE"), expected: "ready" },
+      { name: `${id} wrapped LIVE SDD lane header`, text: replaceExact(liveHeader, wrappedHeader), expected: "ready" },
+      { name: `${id} wrapped SDD revision phase`, text: replaceExact(revisionRecord, wrappedRevision), expected: "ready" },
+      { name: `${id} unavailable reason keeps owned continuation text`, text: replaceExact(reason, `${reason}\n  while the second pinned file was being checked.`), expected: "ready" },
+      { name: `${id} unavailable reason stops before the next reserved record`, text: replaceExact("LIVE SDD SNAPSHOT SHA-256", staleRecord), expected: "ready" },
+      { name: `${id} orphan two-space LIVE SDD header continuation`, text: replaceExact(liveHeader, `  review-lane${dash}ACCEPTED PM EVIDENCE\n${liveHeader}`), expected: "empty" },
+      { name: `${id} orphan task-state continuation after group row`, text: replaceExact(group, `${group}\n  1 pending`), expected: "empty" },
+      { name: `${id} group row interrupts required hash continuation`, text: replaceExact(`Progress SHA-256\n  ${hash}`, `Progress SHA-256\n${group}\n  ${hash}`), expected: "empty" },
+      { name: `${id} group row interrupts unavailable reason`, text: replaceExact(reason, group), expected: "empty" },
+      { name: `${id} malformed group cannot continue task-state annotation`, text: replaceExact(group, group.replace("0/3", "n/a")), expected: "empty" },
+      { name: `${id} unrelated two-space annotation payload`, text: replaceExact(annotation, `${annotation}\n  arbitrary unrelated payload`), expected: "empty" },
+      { name: `${id} three-space task-state continuation`, text: replaceExact(annotation, wrappedAnnotation.replace("\n  SHORT-TASK", "\n   SHORT-TASK")), expected: "empty" },
+      { name: `${id} hash-shaped orphan after snapshot`, text: replaceExact("514bd8c79dd506858244ddbb2294ef7fe3c114bc80cd2d0ac1fa8c5402c29ecf", `514bd8c79dd506858244ddbb2294ef7fe3c114bc80cd2d0ac1fa8c5402c29ecf\n  ${hash}`), expected: "empty" },
+      { name: `${id} complete-artifact source suffix`, text: `${text}print("progress")\n`, expected: "empty" },
+    ];
+  });
+  it.each(pmSddContinuationCases)("enforces continuation ownership for $name", async ({ text, expected }) => {
+    const result = await resolveText(text);
+    expect(result.status).toBe(expected);
+    if (expected === "ready") expect(result.text).toBe(text);
+    else expect(result).toEqual({ status: "empty" });
+  });
+
+  it.each(ALL_GRAPH_FIXTURES)("classifies uncached, cold-cache, and warm-cache complete fixture $id", async ({ id, text, expected }) => {
+    expect(createHash("sha256").update(text).digest("hex")).toBe(PINNED_FIXTURE_HASHES[id]);
+    const link = linkFor(`/tmp/matrix-${id}`, 1);
+    const probe: PluginSessionLinks["probe"] = async () => graphProbe(link, text);
+    const read: PluginSessionLinks["read"] = async () => graphArtifact(link, text);
+    const cache = new Map<string, { text: string; signals: number }>();
+    const cached = createCachedGraphResolver({ cache, isCurrent: () => true });
+    for (const resolve of [resolveLatestGraph, cached, cached]) {
+      const result = await resolve(snapshotWith([link]), probe, read);
+      expect(result.status).toBe(expected);
+      if (expected === "ready") {
+        expect(result.text).toBe(text);
+        expect(result.artifact?.text).toBe(text);
+      } else expect(result).toEqual({ status: "empty" });
+    }
+    expect(cache.size).toBe(1);
+  });
+
+  it.each([["LONG-PM-U", LONG_PM_U], ["LONG-PM-A", LONG_PM_A]] as const)("classifies the complete read beyond the exact 8192-byte prefix for %s", async (id, text) => {
+    const encoded = new TextEncoder().encode(text);
+    const prefixBytes = encoded.subarray(0, 8192);
+    const prefix = id === "LONG-PM-U"
+      ? new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(prefixBytes)
+      : new TextDecoder("utf-8", { fatal: true }).decode(prefixBytes);
+    expect(new TextEncoder().encode(prefix).byteLength).toBe(8192);
+    if (id === "LONG-PM-A") expect(prefix).toBe(LONG_PM_A.slice(0, 8192));
+    else {
+      expect(encoded.byteLength).toBe(14306);
+      expect(new TextEncoder().encode(PM_U).byteLength).toBe(1906);
+    }
+    expect(encoded.byteLength).toBeGreaterThan(8192);
+    const link = linkFor(`/tmp/${id}`, 1);
+    const probe = vi.fn<PluginSessionLinks["probe"]>(async () => ({ ok: true, link, text: prefix, bytes: 8193, truncated: true, mediaType: "text/plain" }));
+    const read = vi.fn<PluginSessionLinks["read"]>(async () => graphArtifact(link, text));
+    const result = await resolveLatestGraph(snapshotWith([link]), probe, read);
+    expect(result.status).toBe("ready");
+    expect(result.text).toBe(text);
+    expect(probe).toHaveBeenCalledExactlyOnceWith(link, { maxBytes: 8192 });
+    expect(read).toHaveBeenCalledExactlyOnceWith(link);
+  });
+
+  it.each([
+    ["status-shaped bracket payload in a group label", replacePmURow("  ├─ ◐ lane review running  [payload] phase1/1 [██████████] 100% waiting  [evidence]"), "ready"],
+    ["Unicode line separator in metadata", PM_U.replace("pm-run-demo", "pm-run-\u2028demo"), "ready"],
+    ["Unicode paragraph separator in a group label", replacePmURow("  ├─ ◐ lane review\u2029split1/1 [██████████] 100% waiting"), "ready"],
+    ["Unicode line separator in evidence", replacePmURow(`${unicodeLaneRow}  [evidence\u2028value]`), "ready"],
+    ["Unicode line separator in a raw milestone status", "PM WORKFLOW\n ? Design unknown (legacy\u2028status)\n  │\n ● Spec running\n  │\n", "ready"],
+    ["Unicode paragraph separator in SDD current IDs", PM_SDD_U.replace("SHORT-TASK current", "SHORT\u2029TASK current"), "ready"],
+    ["Unicode line separator in an owned reason continuation", PM_SDD_U.replace("  changed during", "  changed\u2028again during"), "ready"],
+    ["mixed header field separators", PM_U.replace("epoch 1  ·  phase", "epoch 1  |  phase"), "empty"],
+    ["mixed SDD field separators", PM_SDD_U.replace("1 reviewed · SHORT-TASK", "1 reviewed | SHORT-TASK"), "empty"],
+    ["malformed group prefix in an unavailable reason", PM_SDD_U.replace("  changed during the authoritative snapshot check.", "  ├- ◐ lane fake1/1 [██] 100% running"), "empty"],
+    ["malformed reviewed detail ending in pending", PM_SDD_U.replace("TASK-REVIEW-ALPHA reviewed — not integrated", "TASK-REVIEW-ALPHA reviewed — nonsense pending"), "empty"],
+    ["rightmost valid live task boundary", PM_SDD_U.replace("TASK-REVIEW-ALPHA reviewed — not integrated", "TASK current — detail reviewed — integrated"), "ready"],
+    ["raw dependency spacing after a Unicode line separator", PM_U.replace(pmUnicodeInlineDependencyBlock, "  │    ○ T-\u2028019    needs T-018"), "empty"],
+  ] satisfies readonly (readonly [string, string, "ready" | "empty"])[])("enforces PM payload boundaries for %s", async (_name, text, expected) => {
+    const result = await resolveText(text);
+    expect(result.status).toBe(expected);
+    if (expected === "ready") expect(result.text).toBe(text);
+    else expect(result).toEqual({ status: "empty" });
+  });
+
+  it("accepts a complete BUILD-U read after an ordinary PIPES probe", async () => {
+    const link = linkFor("/tmp/ordinary-prefix", 1);
+    const result = await resolveLatestGraph(snapshotWith([link]), async () => graphProbe(link, PIPES), async () => graphArtifact(link, BUILD_U));
+    expect(result.status).toBe("ready");
+    expect(result.text).toBe(BUILD_U);
   });
 });
 
