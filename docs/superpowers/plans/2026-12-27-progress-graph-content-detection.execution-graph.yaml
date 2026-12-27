@@ -1,0 +1,201 @@
+schema_version: 1
+source_plan:
+  path: docs/superpowers/plans/2026-12-27-progress-graph-content-detection.md
+  sha256: 1f20b5ca549f1ac56bc11a6a61b8d075cf48a3828966200ce204fd16f88be3b5
+tasks:
+  - id: T-001
+    plan_task: 1
+    lane: progress-graph-content-detection
+    sequence: 1
+    depends_on: []
+    owns:
+      - pi-webui-plugins/session-graph/graphFixtures.testSupport.ts
+      - pi-webui-plugins/session-graph/graphFixtures.test.ts
+    exclusive_resources: []
+    interfaces:
+      produces: []
+      consumes: []
+    validation:
+      - argv: ["npm", "test", "--", "--run", "pi-webui-plugins/session-graph/graphFixtures.test.ts"]
+        cwd: "."
+        timeout_seconds: 120
+      - argv: ["npm", "run", "typecheck"]
+        cwd: "."
+        timeout_seconds: 180
+  - id: T-002
+    plan_task: 2
+    lane: progress-graph-content-detection
+    sequence: 2
+    depends_on: [T-001]
+    owns:
+      - pi-webui-plugins/session-graph/graphResolver.ts
+      - pi-webui-plugins/session-graph/linkedGraph.test.ts
+      - src/client/src/controllers/sessionGraphAvailabilityController.test.ts
+      - pi-webui-plugins/session-graph/pi-webui-plugin.test.ts
+    exclusive_resources: []
+    interfaces:
+      produces: []
+      consumes: []
+    validation:
+      - argv: ["npm", "test", "--", "--run", "pi-webui-plugins/session-graph/linkedGraph.test.ts", "src/client/src/controllers/sessionGraphAvailabilityController.test.ts", "pi-webui-plugins/session-graph/pi-webui-plugin.test.ts"]
+        cwd: "."
+        timeout_seconds: 180
+      - argv: ["npm", "run", "typecheck"]
+        cwd: "."
+        timeout_seconds: 180
+      - argv: ["npx", "eslint", "pi-webui-plugins/session-graph/graphResolver.ts", "pi-webui-plugins/session-graph/linkedGraph.test.ts", "src/client/src/controllers/sessionGraphAvailabilityController.test.ts", "pi-webui-plugins/session-graph/pi-webui-plugin.test.ts"]
+        cwd: "."
+        timeout_seconds: 120
+  - id: T-003
+    plan_task: 3
+    lane: progress-graph-content-detection
+    sequence: 3
+    depends_on: [T-002]
+    owns:
+      - pi-webui-plugins/session-graph/graphResolver.ts
+      - pi-webui-plugins/session-graph/linkedGraph.test.ts
+    exclusive_resources: []
+    interfaces:
+      produces: []
+      consumes: []
+    validation:
+      - argv: ["npm", "test", "--", "--run", "pi-webui-plugins/session-graph/linkedGraph.test.ts"]
+        cwd: "."
+        timeout_seconds: 180
+      - argv: ["npm", "run", "typecheck"]
+        cwd: "."
+        timeout_seconds: 180
+      - argv: ["npx", "eslint", "pi-webui-plugins/session-graph/graphResolver.ts", "pi-webui-plugins/session-graph/linkedGraph.test.ts"]
+        cwd: "."
+        timeout_seconds: 120
+  - id: T-004
+    plan_task: 4
+    lane: progress-graph-content-detection
+    sequence: 4
+    depends_on: [T-003]
+    owns:
+      - pi-webui-plugins/session-graph/graphResolver.ts
+      - pi-webui-plugins/session-graph/linkedGraph.test.ts
+      - src/client/src/controllers/sessionGraphAvailabilityController.ts
+      - src/client/src/controllers/sessionGraphAvailabilityController.test.ts
+      - src/client/src/controllers/sessionLinksController.test.ts
+    exclusive_resources: []
+    interfaces:
+      produces: []
+      consumes: []
+    validation:
+      - argv: ["npm", "test", "--", "--run", "pi-webui-plugins/session-graph/linkedGraph.test.ts"]
+        cwd: "."
+        timeout_seconds: 180
+      - argv: ["npm", "test", "--", "--run", "src/client/src/controllers/sessionGraphAvailabilityController.test.ts"]
+        cwd: "."
+        timeout_seconds: 180
+      - argv: ["npm", "run", "typecheck"]
+        cwd: "."
+        timeout_seconds: 180
+      - argv: ["npx", "eslint", "pi-webui-plugins/session-graph/graphResolver.ts", "pi-webui-plugins/session-graph/linkedGraph.test.ts", "src/client/src/controllers/sessionGraphAvailabilityController.ts", "src/client/src/controllers/sessionGraphAvailabilityController.test.ts", "src/client/src/controllers/sessionLinksController.test.ts"]
+        cwd: "."
+        timeout_seconds: 120
+  - id: T-005
+    plan_task: 5
+    lane: progress-graph-content-detection
+    sequence: 5
+    depends_on: [T-004]
+    owns:
+      - src/client/src/controllers/sessionLinksController.ts
+      - src/client/src/controllers/sessionLinksController.test.ts
+    exclusive_resources: []
+    interfaces:
+      produces: []
+      consumes: []
+    validation:
+      - argv: ["npm", "test", "--", "--run", "src/client/src/controllers/sessionLinksController.test.ts"]
+        cwd: "."
+        timeout_seconds: 180
+      - argv: ["npm", "test", "--", "--run", "src/client/src/api/parsers.sessionArtifact.test.ts"]
+        cwd: "."
+        timeout_seconds: 180
+      - argv: ["npm", "run", "typecheck"]
+        cwd: "."
+        timeout_seconds: 180
+      - argv: ["npx", "eslint", "src/client/src/controllers/sessionLinksController.ts", "src/client/src/controllers/sessionLinksController.test.ts"]
+        cwd: "."
+        timeout_seconds: 120
+  - id: T-006
+    plan_task: 6
+    lane: progress-graph-content-detection
+    sequence: 6
+    depends_on: [T-005]
+    owns:
+      - src/client/src/controllers/sessionGraphAvailabilityController.ts
+      - src/client/src/controllers/sessionGraphAvailabilityController.test.ts
+    exclusive_resources: []
+    interfaces:
+      produces: []
+      consumes: []
+    validation:
+      - argv: ["npm", "test", "--", "--run", "src/client/src/controllers/sessionGraphAvailabilityController.test.ts"]
+        cwd: "."
+        timeout_seconds: 180
+      - argv: ["npm", "test", "--", "--run", "pi-webui-plugins/session-graph/linkedGraph.test.ts"]
+        cwd: "."
+        timeout_seconds: 180
+      - argv: ["npm", "run", "typecheck"]
+        cwd: "."
+        timeout_seconds: 180
+      - argv: ["npx", "eslint", "src/client/src/controllers/sessionGraphAvailabilityController.ts", "src/client/src/controllers/sessionGraphAvailabilityController.test.ts"]
+        cwd: "."
+        timeout_seconds: 120
+  - id: T-007
+    plan_task: 7
+    lane: progress-graph-content-detection
+    sequence: 7
+    depends_on: [T-006]
+    owns:
+      - pi-webui-plugins/session-graph/linkedGraph.test.ts
+      - pi-webui-plugins/session-graph/pi-webui-plugin.test.ts
+      - src/client/src/components/PiWebUiApp.activityRail.focus.test.ts
+    exclusive_resources: []
+    interfaces:
+      produces: []
+      consumes: []
+    validation:
+      - argv: ["npm", "test", "--", "--run", "pi-webui-plugins/session-graph/linkedGraph.test.ts"]
+        cwd: "."
+        timeout_seconds: 180
+      - argv: ["npm", "test", "--", "--run", "pi-webui-plugins/session-graph/pi-webui-plugin.test.ts"]
+        cwd: "."
+        timeout_seconds: 180
+      - argv: ["npm", "test", "--", "--run", "src/client/src/components/PiWebUiApp.activityRail.focus.test.ts"]
+        cwd: "."
+        timeout_seconds: 180
+      - argv: ["npm", "run", "typecheck"]
+        cwd: "."
+        timeout_seconds: 180
+  - id: T-008
+    plan_task: 8
+    lane: progress-graph-content-detection
+    sequence: 8
+    depends_on: [T-007]
+    owns:
+      - .changeset/progress-graph-content-detection.md
+    exclusive_resources: []
+    interfaces:
+      produces: []
+      consumes: []
+    validation:
+      - argv: ["npm", "run", "typecheck"]
+        cwd: "."
+        timeout_seconds: 180
+      - argv: ["npm", "run", "lint"]
+        cwd: "."
+        timeout_seconds: 180
+      - argv: ["npm", "run", "knip"]
+        cwd: "."
+        timeout_seconds: 180
+      - argv: ["npm", "run", "verify:fast"]
+        cwd: "."
+        timeout_seconds: 300
+lanes:
+  - id: progress-graph-content-detection
+    task_ids: [T-001, T-002, T-003, T-004, T-005, T-006, T-007, T-008]

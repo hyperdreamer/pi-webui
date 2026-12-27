@@ -1,0 +1,22 @@
+digraph progress_graph_content_detection {
+  rankdir=TB;
+  node [shape=box, style=rounded];
+  subgraph cluster_progress_graph_content_detection {
+    label = "progress-graph-content-detection";
+    T_001 [label="Task 1: Materialize the complete graph fixture corpus\nStandard"];
+    T_002 [label="Task 2: Replace regex signals with the complete generic tree classifier\nCapable"];
+    T_003 [label="Task 3: Add PM, PM-SDD, and workflow-only compatibility grammar\nCapable"];
+    T_004 [label="Task 4: Preserve resolver traversal, budgets, verification, cache, and bypass semantics\nAdvanced"];
+    T_005 [label="Task 5: Preserve BOM bytes and URL cache policy\nStandard"];
+    T_006 [label="Task 6: Fence controller generations, hydration, refresh, and revalidation\nAdvanced"];
+    T_007 [label="Task 7: Verify Option A through the real host and plugin boundaries\nStandard"];
+    T_008 [label="Task 8: Add the patch Changeset and complete acceptance verification\nStandard"];
+  }
+  T_002 -> T_001;
+  T_003 -> T_002;
+  T_004 -> T_003;
+  T_005 -> T_004;
+  T_006 -> T_005;
+  T_007 -> T_006;
+  T_008 -> T_007;
+}
