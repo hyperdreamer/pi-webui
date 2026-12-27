@@ -10,10 +10,14 @@ import type {
   PluginSessionProbeOptions,
   PluginSessionProbeResult,
 } from "@hyperdreamer/pi-webui/plugin-api";
-import { BUILD_U } from "../../../../pi-webui-plugins/session-graph/graphFixtures.testSupport.js";
+import { BUILD_U, HEADING_WITH_ONE_RAIL, SOURCE_STRING } from "../../../../pi-webui-plugins/session-graph/graphFixtures.testSupport.js";
 import { createCachedGraphResolver } from "../../../../pi-webui-plugins/session-graph/graphResolver.js";
 import type { SelectedFeatureTarget } from "./types";
-import { createSessionGraphAvailabilityController, graphLinkSetKey } from "./sessionGraphAvailabilityController";
+import {
+  createSessionGraphAvailabilityController,
+  graphLinkSetKey,
+  type SessionGraphAvailabilityControllerDependencies,
+} from "./sessionGraphAvailabilityController";
 
 const target: SelectedFeatureTarget = {
   machineId: "local",
@@ -72,6 +76,80 @@ function completeBuildProbe(candidate: PluginSessionLink): PluginSessionProbeRes
     text: BUILD_U,
     bytes: new TextEncoder().encode(BUILD_U).byteLength,
     truncated: false,
+  };
+}
+
+function completeSourceStringArtifact(candidate: PluginSessionLink): Extract<PluginSessionArtifactResult, { readonly ok: true }> {
+  return {
+    ok: true,
+    link: candidate,
+    text: SOURCE_STRING,
+    size: new TextEncoder().encode(SOURCE_STRING).byteLength,
+    sha256: "b".repeat(64),
+    fetchedAt: "now",
+  };
+}
+
+const HYDRATION_TARGET = "/tmp/availability-hydration-build-u.txt";
+const HYDRATION_DIGEST = "98e401e9d400853bc4fe8d71523e9f0c9bed3acbaf5a3cd4c520784f6828b84b";
+const HYDRATION_MODIFIED_AT = "2026-12-27T00:00:00.000Z";
+const HYDRATION_BYTES = 77;
+const expectedHydrationCacheKey = JSON.stringify([
+  HYDRATION_TARGET,
+  HYDRATION_DIGEST,
+  HYDRATION_BYTES,
+  HYDRATION_MODIFIED_AT,
+]);
+
+type SuccessfulHydrationArtifact = Extract<PluginSessionArtifactResult, { readonly ok: true }>;
+
+function hydrationArtifact(candidate: PluginSessionLink): SuccessfulHydrationArtifact {
+  return {
+    ok: true,
+    link: candidate,
+    text: BUILD_U,
+    size: HYDRATION_BYTES,
+    sha256: HYDRATION_DIGEST,
+    modifiedAt: HYDRATION_MODIFIED_AT,
+    fetchedAt: "now",
+  };
+}
+
+function hydrationReadFailure(candidate: PluginSessionLink): PluginSessionArtifactResult {
+  return { ok: false, link: candidate, error: { code: "unavailable", message: "hydration read failed" } };
+}
+
+function primaryWithoutArtifact(hydrationLink: PluginSessionLink): PluginSessionGraphResolution {
+  return {
+    status: "ready",
+    link: hydrationLink,
+    title: "latest readable graph",
+    newerUnreadable: { target: "/tmp/newer-unreadable.txt", code: "denied" },
+  };
+}
+
+interface HydrationResolverState {
+  primaryCalls: number;
+  cachedCalls: number;
+  cachedResolverInstance: ReturnType<typeof createCachedGraphResolver> | undefined;
+  cachedResolverCache: Map<string, { readonly text: string; readonly ready: boolean }> | undefined;
+}
+
+function resolverWithHydrationPrimary(
+  options: Parameters<NonNullable<SessionGraphAvailabilityControllerDependencies["createResolver"]>>[0],
+  hydrationLink: PluginSessionLink,
+  state: HydrationResolverState,
+): ReturnType<typeof createCachedGraphResolver> {
+  const cachedResolverInstance = createCachedGraphResolver(options);
+  state.cachedResolverInstance = cachedResolverInstance;
+  state.cachedResolverCache = options.cache;
+  return async (source, probe, read) => {
+    if (state.primaryCalls === 0) {
+      state.primaryCalls += 1;
+      return primaryWithoutArtifact(hydrationLink);
+    }
+    state.cachedCalls += 1;
+    return cachedResolverInstance(source, probe, read);
   };
 }
 
@@ -222,9 +300,9 @@ describe("SessionGraphAvailabilityController", () => {
     expect(createResolver).toHaveBeenCalledOnce();
     expect(resolver).toHaveBeenCalledOnce();
     expect(controller.snapshot()).toMatchObject({ status: "ready", resolution: { status: "ready" } });
-    if (status === "incomplete") {
-      expect(controller.snapshot().sourceSnapshot).toEqual({ status: "incomplete", incompleteReason: "scan-budget" });
-    }
+    expect(controller.snapshot().sourceSnapshot).toEqual(status === "incomplete"
+      ? { status: "incomplete", incompleteReason: "scan-budget" }
+      : { status: "ready" });
     controller.dispose();
   });
 
@@ -272,14 +350,57 @@ describe("SessionGraphAvailabilityController", () => {
 
   it("uses the existing graph resolver and service probe/read boundaries", async () => {
     const links = createLinks();
+    let probeResult: PluginSessionProbeResult | undefined;
+    let artifactResult: SuccessfulHydrationArtifact | undefined;
+    links.probe = (candidate, options) => {
+      links.probeCalls.push({ link: candidate, options });
+      probeResult = completeBuildProbe(candidate);
+      return Promise.resolve(probeResult);
+    };
+    links.read = (candidate, options) => {
+      links.readCalls.push({ link: candidate, options });
+      artifactResult = completeBuildArtifact(candidate);
+      return Promise.resolve(artifactResult);
+    };
     const controller = createSessionGraphAvailabilityController();
     controller.setTarget(target, links);
     controller.setOwners(activeOwners());
     await flushMicrotasks();
 
-    expect(controller.snapshot()).toMatchObject({ status: "ready", resolution: { status: "ready" } });
+    const expectedBytes = new TextEncoder().encode(BUILD_U).byteLength;
+    expect(expectedBytes).toBe(77);
+    expect(controller.snapshot()).toMatchObject({ status: "ready", resolution: { status: "ready", text: BUILD_U } });
     expect(links.probeCalls[0]?.options).toMatchObject({ maxBytes: 8_192, bypassCache: false, signal: expect.any(AbortSignal) });
     expect(links.readCalls[0]?.options).toMatchObject({ bypassCache: false, signal: expect.any(AbortSignal) });
+    expect(links.probeCalls[0]?.link).toBe(links.readCalls[0]?.link);
+    expect(probeResult?.text).toBe(BUILD_U);
+    expect(probeResult?.bytes).toBe(expectedBytes);
+    expect(artifactResult?.text).toBe(BUILD_U);
+    expect(artifactResult?.size).toBe(expectedBytes);
+    expect(controller.snapshot().resolution?.text).toBe(BUILD_U);
+    controller.dispose();
+  });
+
+  it("classifies a heading with one rail as empty through the production resolver", async () => {
+    const links = createLinks();
+    links.read = (candidate, options) => {
+      links.readCalls.push({ link: candidate, options });
+      return Promise.resolve({
+        ok: true,
+        link: candidate,
+        text: HEADING_WITH_ONE_RAIL,
+        size: new TextEncoder().encode(HEADING_WITH_ONE_RAIL).byteLength,
+        sha256: "c".repeat(64),
+        fetchedAt: "now",
+      });
+    };
+    const controller = createSessionGraphAvailabilityController();
+    controller.setTarget(target, links);
+    controller.setOwners(activeOwners());
+    await flushMicrotasks();
+
+    expect(controller.snapshot().status).toBe("empty");
+    expect(controller.snapshot().resolution?.status).toBe("empty");
     controller.dispose();
   });
 
@@ -311,6 +432,254 @@ describe("SessionGraphAvailabilityController", () => {
     expect(capturedCache?.size).toBe(0);
     controller.dispose();
   });
+
+  it("hydrates a ready result through the production cached resolver and controller-owned map", async () => {
+    const hydrationLink = link({ target: HYDRATION_TARGET });
+    const links = createLinks(snapshot({ links: [hydrationLink] }));
+    const resolverState: HydrationResolverState = {
+      primaryCalls: 0,
+      cachedCalls: 0,
+      cachedResolverInstance: undefined,
+      cachedResolverCache: undefined,
+    };
+    const controllerCacheRef: { value: Map<string, { readonly text: string; readonly ready: boolean }> | undefined } = { value: undefined };
+    const controller = createSessionGraphAvailabilityController({
+      createResolver: (options) => {
+        controllerCacheRef.value = options.cache;
+        expect(options.bypassCache).toBe(false);
+        return resolverWithHydrationPrimary(options, hydrationLink, resolverState);
+      },
+    });
+    links.read = vi.fn<PluginSessionLinks["read"]>((candidate, options) => {
+      links.readCalls.push({ link: candidate, options });
+      expect(candidate).toBe(hydrationLink);
+      expect(options).toMatchObject({ bypassCache: false, signal: expect.any(AbortSignal) });
+      return Promise.resolve(hydrationArtifact(candidate));
+    });
+    expect(new TextEncoder().encode(BUILD_U).byteLength).toBe(HYDRATION_BYTES);
+    controller.setTarget(target, links);
+    controller.setOwners(activeOwners({ dialogVisible: true }));
+    await flushMicrotasks();
+    const controllerCache = controllerCacheRef.value;
+    if (controllerCache === undefined) throw new Error("Controller did not provide its cache map");
+    expect(resolverState.primaryCalls).toBe(1);
+    expect(resolverState.cachedCalls).toBe(1);
+    expect(resolverState.cachedResolverInstance).toBeDefined();
+    expect(resolverState.cachedResolverCache).toBe(controllerCache);
+    expect(links.probeCalls[0]?.options).toMatchObject({ maxBytes: 8_192, bypassCache: false, signal: expect.any(AbortSignal) });
+    expect(links.readCalls[0]?.options).toMatchObject({ bypassCache: false, signal: expect.any(AbortSignal) });
+    expect(controller.snapshot()).toMatchObject({
+      status: "ready",
+      resolution: {
+        status: "ready",
+        text: BUILD_U,
+        title: "latest readable graph",
+        newerUnreadable: { target: "/tmp/newer-unreadable.txt", code: "denied" },
+      },
+    });
+    expect(controllerCache.size).toBe(1);
+    expect(controllerCache.get(expectedHydrationCacheKey)).toEqual({ text: BUILD_U, ready: true });
+    controller.dispose();
+  });
+
+  it("retires an in-flight hydration without publishing or changing the existing map", async () => {
+    const hydrationLink = link({ target: HYDRATION_TARGET });
+    const pending = deferred<PluginSessionArtifactResult>();
+    const resolverState: HydrationResolverState = {
+      primaryCalls: 0,
+      cachedCalls: 0,
+      cachedResolverInstance: undefined,
+      cachedResolverCache: undefined,
+    };
+    const existingEntry: { readonly text: string; readonly ready: boolean } = { text: SOURCE_STRING, ready: false };
+    const controllerCacheRef: { value: Map<string, { readonly text: string; readonly ready: boolean }> | undefined } = { value: undefined };
+    const controller = createSessionGraphAvailabilityController({
+      createResolver: (options) => {
+        controllerCacheRef.value = options.cache;
+        options.cache.set(expectedHydrationCacheKey, existingEntry);
+        return resolverWithHydrationPrimary(options, hydrationLink, resolverState);
+      },
+    });
+    const links = createLinks(snapshot({ links: [hydrationLink] }));
+    links.read = vi.fn<PluginSessionLinks["read"]>((candidate, options) => {
+      links.readCalls.push({ link: candidate, options });
+      return pending.promise;
+    });
+    controller.setTarget(target, links);
+    controller.setOwners(activeOwners({ dialogVisible: true }));
+    await flushMicrotasks();
+    const controllerCache = controllerCacheRef.value;
+    if (controllerCache === undefined) throw new Error("Controller did not provide its cache map");
+    expect(links.readCalls).toHaveLength(1);
+    const before = Buffer.from(JSON.stringify([...controllerCache.entries()]));
+    const projectionBeforeRetirement = controller.snapshot();
+    const signal = links.readCalls[0]?.options?.signal;
+    expect(signal).toBeInstanceOf(AbortSignal);
+    controller.dispose();
+    const idleProjection = controller.snapshot();
+    pending.resolve(hydrationArtifact(hydrationLink));
+    await flushMicrotasks();
+    expect(signal?.aborted).toBe(true);
+    expect(Buffer.from(JSON.stringify([...controllerCache.entries()]))).toEqual(before);
+    expect(controllerCache.get(expectedHydrationCacheKey)).toBe(existingEntry);
+    expect(resolverState.primaryCalls).toBe(1);
+    expect(resolverState.cachedCalls).toBe(0);
+    expect(controller.snapshot()).toEqual(idleProjection);
+    expect(projectionBeforeRetirement.status).toBe("loading");
+  });
+
+  it("publishes a hydration read failure using the existing error result", async () => {
+    const hydrationLink = link({ target: HYDRATION_TARGET });
+    const resolverState: HydrationResolverState = {
+      primaryCalls: 0,
+      cachedCalls: 0,
+      cachedResolverInstance: undefined,
+      cachedResolverCache: undefined,
+    };
+    const links = createLinks(snapshot({ links: [hydrationLink] }));
+    links.read = vi.fn<PluginSessionLinks["read"]>((candidate, options) => {
+      links.readCalls.push({ link: candidate, options });
+      return Promise.resolve(hydrationReadFailure(candidate));
+    });
+    const controller = createSessionGraphAvailabilityController({
+      createResolver: (options) => resolverWithHydrationPrimary(options, hydrationLink, resolverState),
+    });
+    controller.setTarget(target, links);
+    controller.setOwners(activeOwners());
+    await flushMicrotasks();
+    expect(controller.snapshot()).toMatchObject({
+      status: "error",
+      resolution: { status: "error", link: hydrationLink, error: { code: "unavailable", message: "hydration read failed" } },
+    });
+    expect(resolverState.cachedCalls).toBe(0);
+    controller.dispose();
+  });
+
+  it("keeps a manual-refresh hydration bypass out of the preexisting controller cache", async () => {
+    const hydrationLink = link({ target: HYDRATION_TARGET });
+    const resolverState: HydrationResolverState = {
+      primaryCalls: 0,
+      cachedCalls: 0,
+      cachedResolverInstance: undefined,
+      cachedResolverCache: undefined,
+    };
+    const factoryBypassModes: boolean[] = [];
+    const controllerCacheRef: { value: Map<string, { readonly text: string; readonly ready: boolean }> | undefined } = { value: undefined };
+    const links = createLinks(snapshot({ links: [hydrationLink] }));
+    links.read = vi.fn<PluginSessionLinks["read"]>((candidate, options) => {
+      links.readCalls.push({ link: candidate, options });
+      return Promise.resolve(hydrationArtifact(candidate));
+    });
+    const controller = createSessionGraphAvailabilityController({
+      createResolver: (options) => {
+        controllerCacheRef.value = options.cache;
+        factoryBypassModes.push(options.bypassCache === true);
+        return options.bypassCache === true
+          ? resolverWithHydrationPrimary(options, hydrationLink, resolverState)
+          : createCachedGraphResolver(options);
+      },
+    });
+    controller.setTarget(target, links);
+    controller.setOwners(activeOwners());
+    await flushMicrotasks();
+    const controllerCache = controllerCacheRef.value;
+    if (controllerCache === undefined) throw new Error("Controller did not provide its cache map");
+    expect(controllerCache.get(expectedHydrationCacheKey)).toEqual({ text: BUILD_U, ready: true });
+    controllerCache.set(expectedHydrationCacheKey, { text: SOURCE_STRING, ready: false });
+    const before = Buffer.from(JSON.stringify([...controllerCache.entries()]));
+
+    await controller.refresh();
+    await flushMicrotasks();
+    expect(factoryBypassModes).toEqual([false, true]);
+    expect(links.probeCalls.at(-1)?.options).toMatchObject({ maxBytes: 8_192, bypassCache: true, signal: expect.any(AbortSignal) });
+    expect(links.readCalls.at(-1)?.options).toMatchObject({ bypassCache: true, signal: expect.any(AbortSignal) });
+    expect(resolverState.primaryCalls).toBe(1);
+    expect(resolverState.cachedCalls).toBe(1);
+    expect(resolverState.cachedResolverCache).toBe(controllerCache);
+    expect(Buffer.from(JSON.stringify([...controllerCache.entries()]))).toEqual(before);
+    expect(controller.snapshot()).toMatchObject({ status: "ready", resolution: { status: "ready", text: BUILD_U } });
+    controller.dispose();
+  });
+
+  it.each([
+    "target replacement",
+    "service replacement",
+    "branch-epoch change",
+    "link-set change",
+    "source-status change",
+    "document hiding",
+    "owner hiding",
+    "dispose",
+  ] as const)("does not publish or cache a completion retired by %s", async (retirement) => {
+    const links = createLinks();
+    const replacementService = createLinks(snapshot({ revision: 8 }));
+    const pending = deferred<Extract<PluginSessionArtifactResult, { readonly ok: true }>>();
+    let readCount = 0;
+    links.read = (candidate, options) => {
+      links.readCalls.push({ link: candidate, options });
+      readCount += 1;
+      return readCount === 1 ? pending.promise : Promise.resolve(completeBuildArtifact(candidate));
+    };
+    const caches: Map<string, { readonly text: string; readonly ready: boolean }>[] = [];
+    const controller = createSessionGraphAvailabilityController({
+      createResolver: (options) => {
+        caches.push(options.cache);
+        return createCachedGraphResolver(options);
+      },
+    });
+    controller.setTarget(target, links);
+    controller.setOwners(activeOwners());
+    await flushMicrotasks();
+    expect(caches).toHaveLength(1);
+    expect(links.readCalls).toHaveLength(1);
+    const retiredCache = caches[0];
+    if (retiredCache === undefined) throw new Error("Controller did not provide a cache map");
+    const retiredSignal = links.readCalls[0]?.options?.signal;
+
+    let expectedResolverCount = 1;
+    switch (retirement) {
+      case "target replacement":
+        controller.setTarget({ ...target, workspacePath: "/other" }, links);
+        break;
+      case "service replacement":
+        expectedResolverCount = 2;
+        controller.setTarget(target, replacementService);
+        break;
+      case "branch-epoch change":
+        expectedResolverCount = 2;
+        links.publish(snapshot({ branchEpoch: 2 }));
+        break;
+      case "link-set change":
+        expectedResolverCount = 2;
+        links.publish(snapshot({ links: [link({ id: "replacement", target: "/tmp/replacement.txt" })] }));
+        break;
+      case "source-status change":
+        expectedResolverCount = 2;
+        links.publish(snapshot({ status: "incomplete", incompleteReason: "scan-budget" }));
+        break;
+      case "document hiding":
+        controller.setOwners(activeOwners({ documentVisible: false }));
+        break;
+      case "owner hiding":
+        controller.setOwners(activeOwners({ railVisible: false }));
+        break;
+      case "dispose":
+        controller.dispose();
+        break;
+    }
+    await flushMicrotasks();
+    expect(caches).toHaveLength(expectedResolverCount);
+    expect(retiredSignal?.aborted).toBe(true);
+    const projectionAfterRetirement = controller.snapshot();
+    const cacheAfterRetirement = Buffer.from(JSON.stringify([...retiredCache.entries()]));
+    pending.resolve(completeSourceStringArtifact(link()));
+    await flushMicrotasks();
+
+    expect(Buffer.from(JSON.stringify([...retiredCache.entries()]))).toEqual(cacheAfterRetirement);
+    expect(controller.snapshot()).toEqual(projectionAfterRetirement);
+    if (retirement !== "dispose") controller.dispose();
+  });
+
   it("restarts for status changes, ignores message-only revisions, and aborts retired work", async () => {
     const first = deferred<PluginSessionGraphResolution>();
     const links = createLinks();
