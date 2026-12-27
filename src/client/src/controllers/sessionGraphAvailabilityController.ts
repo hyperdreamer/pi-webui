@@ -95,7 +95,7 @@ export function createSessionGraphAvailabilityController(
   let revalidationTimer: Timer | undefined;
   let deadlineTimer: Timer | undefined;
   let disposed = false;
-  let classificationCache = new Map<string, { text: string; signals: number }>();
+  let classificationCache = new Map<string, { readonly text: string; readonly ready: boolean }>();
 
   function isActive(): boolean {
     return !disposed
@@ -222,34 +222,31 @@ export function createSessionGraphAvailabilityController(
 
   async function resolveWithHydration(
     resolver: GraphResolver,
-    snapshot: PluginSessionLinkSnapshot,
+    candidate: Operation,
+    sourceSnapshot: PluginSessionLinkSnapshot,
     probe: PluginSessionLinks["probe"],
     read: PluginSessionLinks["read"],
   ): Promise<GraphResolution> {
-    const result = await resolver(snapshot, probe, read);
-    if (result.status !== "ready" || result.artifact !== undefined || result.link === undefined) return result;
+    const primary = await resolver(sourceSnapshot, probe, read);
+    if (primary.status !== "ready" || primary.artifact !== undefined || primary.link === undefined) return primary;
+    if (!operationMatchesCurrent(candidate)) return primary;
 
-    const artifact = await read(result.link);
-    if (!artifact.ok) return { status: "error", link: result.link, error: artifact.error };
-    const hydrate = customResolver ?? resolveLatestGraph;
-    const hydrated = await hydrate(
-      { ...snapshot, links: [result.link] },
-      (link) => Promise.resolve({
-        ok: true,
-        link,
-        text: artifact.text,
-        bytes: artifact.size,
-        truncated: true,
-      }),
-      () => Promise.resolve(artifact),
-    );
-    return hydrated.status === "ready"
+    const hydrationLink = primary.link;
+    const artifact = await read(hydrationLink);
+    if (!artifact.ok) return { status: "error", link: hydrationLink, error: artifact.error };
+    if (!operationMatchesCurrent(candidate)) return primary;
+
+    const hydratedSnapshot: PluginSessionLinkSnapshot = { ...sourceSnapshot, links: [hydrationLink] };
+    const hydratedRead: PluginSessionLinks["read"] = () => Promise.resolve(artifact);
+    const checked = await resolver(hydratedSnapshot, probe, hydratedRead);
+    if (!operationMatchesCurrent(candidate)) return primary;
+    return checked.status === "ready"
       ? {
-        ...hydrated,
-        ...(result.title === undefined ? {} : { title: result.title }),
-        ...(result.newerUnreadable === undefined ? {} : { newerUnreadable: result.newerUnreadable }),
+        ...checked,
+        ...(primary.title === undefined ? {} : { title: primary.title }),
+        ...(primary.newerUnreadable === undefined ? {} : { newerUnreadable: primary.newerUnreadable }),
       }
-      : hydrated;
+      : checked;
   }
 
   async function startResolution(snapshot: PluginSessionLinkSnapshot, bypassCache: boolean): Promise<void> {
@@ -292,7 +289,7 @@ export function createSessionGraphAvailabilityController(
     const deadline = new Promise<never>((_resolve, reject) => { rejectDeadline = reject; });
     deadlineTimer = schedule(() => { expireOperation(candidate, rejectDeadline); }, OPERATION_DEADLINE_MS);
 
-    const resolutionPromise = resolveWithHydration(resolver, snapshot, probe, read);
+    const resolutionPromise = resolveWithHydration(resolver, candidate, snapshot, probe, read);
     void resolutionPromise.catch(() => undefined);
     try {
       const result = await Promise.race([resolutionPromise, deadline]);

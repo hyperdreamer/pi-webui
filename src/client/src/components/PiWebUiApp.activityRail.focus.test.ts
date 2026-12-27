@@ -8,6 +8,7 @@ import { SessionController } from "../controllers/sessionController";
 import { SessionLinksController } from "../controllers/sessionLinksController";
 import type { ActivityRailContext, PiWebUiPlugin, PluginSessionLinkSnapshot } from "../plugins/types";
 import graphPlugin from "../../../../pi-webui-plugins/session-graph/pi-webui-plugin";
+import { BUILD_U } from "../../../../pi-webui-plugins/session-graph/graphFixtures.testSupport";
 import { PluginRegistry } from "../plugins/registry";
 
 vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(() => null);
@@ -191,6 +192,7 @@ describe("PiWebUiApp host-owned session graph", () => {
     const snapshot: unknown = Reflect.get(controller, "snapshot");
     if (typeof snapshot !== "function") throw new Error("Missing graph snapshot");
     expect(projection).toBe(Reflect.apply(snapshot, controller, []));
+    expect(graph.shadowRoot?.querySelector("pre")?.textContent).toBe(BUILD_U);
     expect(graph.shadowRoot?.textContent).toContain(reason);
     expect(links.read).toHaveBeenCalledOnce();
   });
@@ -461,7 +463,7 @@ async function mountGraphHost(reason?: "scan-budget" | "journal-overflow") {
   const link = { id: "graph-link", target: "/tmp/progress", kind: "file" as const, sessionId: graphSession.id, occurrences: 1, branchEpoch: 1, source: { kind: "assistant" as const }, firstOrdinal: { message: 0, part: 0, match: 0 }, lastOrdinal: { message: 0, part: 0, match: 0 } };
   const snapshot: PluginSessionLinkSnapshot = { revision: 1, status: reason === undefined ? "ready" : "incomplete", machineId: "local", sessionId: graphSession.id, sessionCwd: graphSession.cwd, branchEpoch: 1, messageCount: 1, links: [link], truncated: reason !== undefined, ...(reason === undefined ? {} : { incompleteReason: reason }) };
   vi.spyOn(service, "snapshot").mockReturnValue(snapshot);
-  const text = "Progress\n├── Task one\n└── Task two\n";
+  const text = BUILD_U;
   const read = vi.spyOn(service, "read").mockResolvedValue({ ok: true, link, text, size: text.length, sha256: "a".repeat(64), fetchedAt: "2026-11-24T00:00:00Z", mediaType: "text/plain" });
   vi.spyOn(service, "probe").mockResolvedValue({ ok: true, link, text, bytes: text.length, truncated: false, mediaType: "text/plain" });
   const refresh = vi.spyOn(service, "refresh").mockResolvedValue();
