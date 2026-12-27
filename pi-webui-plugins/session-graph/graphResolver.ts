@@ -617,9 +617,9 @@ function isPmLogicalBoundary(line: string): boolean {
     if (parsePmGroupRow(line, charset) !== undefined || parsePmMilestoneRow(line, charset) !== undefined
       || parseMembershipTask(line, charset) !== undefined || parsePmSummary(line, charset) !== undefined) return true;
   }
-  if (/^(?: {2}[├└]| {4}\+| {2}│| {4}\|| [✓●◐○✗?] | \[(?:x|>|~| |!|\?)\] |─{3,}|-{3,})/u.test(line)) return true;
+  if (/^(?: {2}[├└]| {4}\+| {2}│| {4}\|| {1,2}[✓●◐○✗?] | {1,2}\[(?:x|>|~| |!|\?)\] |(?: {2})?(?:─{3,}|-{3,}))/u.test(line)) return true;
   const payload = line.replace(/^ +/u, "");
-  return /^(?:PM WORKFLOW(?: |$)|PM integration \/ dependencies$|INTEGRATION(?: |$)|PROGRESS(?: |$)|LIVE SDD(?: |$)|SDD (?:task state|revision|run)(?: |$)|(?:State|Progress|Previous state|Typed event) SHA-256(?: |$)|! )/u.test(payload);
+  return /^(?:PM WORKFLOW(?: |$)|PM integration \/ dependencies$|INTEGRATION(?: |$)|PROGRESS(?: |$)|LIVE SDD|SDD (?:task state|revision|run)|(?:State|Progress|Previous state|Typed event) SHA-256|! )/u.test(payload);
 }
 
 function pmLogicalTextIsValid(text: string, charset: PmCharset, owner: PmContinuationOwner, allowPartial: boolean): boolean {
@@ -639,12 +639,14 @@ function pmLogicalTextIsValid(text: string, charset: PmCharset, owner: PmContinu
     if (allowPartial && text === prefix) return true;
     if (!text.startsWith(`${prefix} `)) return false;
     const laneStart = prefix.length + 1;
+    // Dash-delimited fragments may still belong to the lane name until the logical header is complete.
+    if (allowPartial) return printablePayload(text.slice(laneStart));
     const at = text.lastIndexOf(dash);
-    if (at < laneStart) return allowPartial && printablePayload(text.slice(laneStart));
+    if (at < laneStart) return false;
     const laneName = text.slice(laneStart, at);
     if (!printablePayload(laneName)) return false;
     const capture = text.slice(at + dash.length);
-    return ["ACCEPTED PM EVIDENCE", "LIVE / UNCAPTURED"].some((literal) => allowPartial ? literal.startsWith(capture) : literal === capture);
+    return ["ACCEPTED PM EVIDENCE", "LIVE / UNCAPTURED"].includes(capture);
   }
   if (owner.record === "unavailable-header") {
     const prefix = ["LIVE SDD UNAVAILABLE", "LIVE SDD STALE"].find((literal) => text.startsWith(literal));

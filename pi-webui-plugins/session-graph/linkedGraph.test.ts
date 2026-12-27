@@ -936,6 +936,67 @@ describe("complete PM graph compatibility", () => {
     else expect(result).toEqual({ status: "empty" });
   });
 
+  const pmSddBoundaryCases: PmSddContinuationCase[] = PM_SDD_FIXTURES.flatMap(({ id, text }): PmSddContinuationCase[] => {
+    const dash = id === "PM-SDD-U" ? " — " : " - ";
+    const header = `LIVE SDD lane review-lane${dash}ACCEPTED PM EVIDENCE`;
+    const task = `TASK-REVIEW-ALPHA reviewed${dash}not integrated`;
+    const reason = id === "PM-SDD-U"
+      ? "  changed during the authoritative snapshot check."
+      : "  files changed during the authoritative snapshot check.";
+    const replaceExact = (from: string, to: string): string => replaceUniquePmText(text, from, to);
+    const malformedReservedPrefixes = [
+      "State SHA-256x", "Progress SHA-256x", "Previous state SHA-256x", "Typed event SHA-256x",
+      "SDD revision27", "SDD runx", "SDD task statex", "LIVE SDDx",
+    ];
+    return [
+      ...["ACCEPTED PM EVIDENCE", "LIVE / UNCAPTURED"].flatMap((capture): PmSddContinuationCase[] => [
+        { name: `${id} T3-F1 unwrapped opaque lane with ${capture}`, text: replaceExact(header, `LIVE SDD lane phase${dash}review lane${dash}${capture}`), expected: "ready" },
+        { name: `${id} T3-F1 wrapped opaque lane with ${capture}`, text: replaceExact(header, `LIVE SDD lane phase${dash}review\n  lane${dash}${capture}`), expected: "ready" },
+      ]),
+      ...[
+        `LIVE SDD lane phase${dash}review\n  lane${dash}INVALID`,
+        `LIVE SDD lane phase${dash}review\n  lane${dash}ACCEPTED PM`,
+        `LIVE SDD lane phase${dash}review\n  lane${dash}ACCEPTED PM EVIDENCE extra`,
+        "LIVE SDD lane phase\n  review lane ACCEPTED PM EVIDENCE",
+        `LIVE SDD lane${dash}ACCEPTED PM EVIDENCE`,
+      ].map<PmSddContinuationCase>((invalidHeader) => ({
+        name: `${id} T3-F1 rejects invalid completed header ${invalidHeader}`,
+        text: replaceExact(header, invalidHeader), expected: "empty",
+      })),
+      ...malformedReservedPrefixes.map<PmSddContinuationCase>((prefix) => ({
+        name: `${id} T3-F2 rejects reserved prefix ${prefix} as a pending task`,
+        text: replaceExact(task, `${prefix} pending`), expected: "empty",
+      })),
+      ...malformedReservedPrefixes.map<PmSddContinuationCase>((prefix) => ({
+        name: `${id} T3-F2 preserves ${prefix} inside selected task detail`,
+        text: replaceExact(task, `TASK-REVIEW-ALPHA current${dash}${prefix} pending`), expected: "ready",
+      })),
+      { name: `${id} T3-F2 rejects malformed delimited hash`, text: replaceExact(task, "Progress SHA-256 xyz pending"), expected: "empty" },
+      ...["  ✓ Design done", "  [x] Design done", "  ───", "  ---", "  ✓ Design invalid", "  [x] Design invalid"].map<PmSddContinuationCase>((line) => ({
+        name: `${id} T3-F3 rejects structural reason continuation ${line}`,
+        text: replaceExact(reason, line), expected: "empty",
+      })),
+      { name: `${id} T3-F3 keeps ordinary reason continuation`, text, expected: "ready" },
+      { name: `${id} T3-F3 keeps structural-looking text inside reason prose`, text: replaceExact(reason, "  the ✓ Design done text and --- rule were recorded during revalidation."), expected: "ready" },
+    ];
+  });
+  it.each(pmSddBoundaryCases)("enforces live SDD boundary regression $name", async ({ name, text, expected }) => {
+    const link = linkFor(`/tmp/live-boundary-${name}`, 1);
+    const probe: PluginSessionLinks["probe"] = async () => graphProbe(link, text);
+    const read: PluginSessionLinks["read"] = async () => graphArtifact(link, text, createHash("sha256").update(text).digest("hex"));
+    const cache = new Map<string, { text: string; signals: number }>();
+    const cached = createCachedGraphResolver({ cache, isCurrent: () => true });
+    for (const resolve of [resolveLatestGraph, cached, cached]) {
+      const result = await resolve(snapshotWith([link]), probe, read);
+      expect(result.status).toBe(expected);
+      if (expected === "ready") {
+        expect(result.text).toBe(text);
+        expect(result.artifact?.text).toBe(text);
+      } else expect(result).toEqual({ status: "empty" });
+    }
+    expect(cache.size).toBe(1);
+  });
+
   it.each(ALL_GRAPH_FIXTURES)("classifies uncached, cold-cache, and warm-cache complete fixture $id", async ({ id, text, expected }) => {
     expect(createHash("sha256").update(text).digest("hex")).toBe(PINNED_FIXTURE_HASHES[id]);
     const link = linkFor(`/tmp/matrix-${id}`, 1);
