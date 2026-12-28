@@ -104,6 +104,7 @@ export const PI_WEBUI_CAPABILITIES = {
   workspaceFileSuggestions: "workspace.fileSuggestions",
   piPackagesManage: "piPackages.manage",
   selectedMachineSettings: "settings.selectedMachine",
+  sessionNamingSettings: "settings.sessionNaming",
   agentProfileConfig: "settings.agentProfile",
   modelTierSettings: "settings.modelTiers",
   utilityModelSettings: "settings.utilityModels",

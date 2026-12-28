@@ -1,8 +1,30 @@
 import { describe, expect, it } from "vitest";
-import { effectivePiWebUiCapabilities, PI_WEBUI_CAPABILITIES, SESSIOND_RUNTIME_CAPABILITIES, WEB_RUNTIME_CAPABILITIES, parseKnownPiWebUiCapabilities } from "./capabilities";
+import { effectivePiWebUiCapabilities, isPiWebUiCapability, PI_WEBUI_CAPABILITIES, SESSIOND_RUNTIME_CAPABILITIES, WEB_RUNTIME_CAPABILITIES, parseKnownPiWebUiCapabilities } from "./capabilities";
 import type { SessionDefaultsV2Response, SessionStartOptions, StarterModelPolicyPreference } from "./apiTypes";
 
 describe("PI WEBUI capabilities", () => {
+  it("owns session naming settings in the web runtime", () => {
+    const capability = PI_WEBUI_CAPABILITIES.sessionNamingSettings;
+    expect(capability).toBe("settings.sessionNaming");
+    expect(isPiWebUiCapability(capability)).toBe(true);
+    expect(parseKnownPiWebUiCapabilities([capability, "future.capability"]))
+      .toEqual([capability]);
+    expect(WEB_RUNTIME_CAPABILITIES).toContain(capability);
+    expect(SESSIOND_RUNTIME_CAPABILITIES).not.toContain(capability);
+    for (const sessiond of [undefined, { available: false, capabilities: [] }, { available: true, capabilities: [] }]) {
+      expect(effectivePiWebUiCapabilities({
+        web: { available: true, capabilities: [capability] },
+        ...(sessiond === undefined ? {} : { sessiond }),
+      })).toContain(capability);
+    }
+    for (const web of [undefined, { available: false, capabilities: [capability] }, { available: true, capabilities: [] }]) {
+      expect(effectivePiWebUiCapabilities({
+        ...(web === undefined ? {} : { web }),
+        sessiond: { available: true, capabilities: [capability] },
+      })).not.toContain(capability);
+    }
+  });
+
   it("advertises web-only capabilities without requiring session daemon support", () => {
     expect(WEB_RUNTIME_CAPABILITIES).toContain(PI_WEBUI_CAPABILITIES.piPackagesManage);
     expect(WEB_RUNTIME_CAPABILITIES).toContain(PI_WEBUI_CAPABILITIES.selectedMachineSettings);

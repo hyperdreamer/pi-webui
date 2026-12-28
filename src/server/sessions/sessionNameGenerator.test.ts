@@ -2,6 +2,7 @@ import type { Api, AssistantMessage, AssistantMessageEvent, Model } from "@earen
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 import { describe, expect, it, vi } from "vitest";
+import { DEFAULT_SESSION_NAME_MAX_LENGTH, DEFAULT_SESSION_NAME_PROMPT } from "../../shared/sessionNaming.js";
 import {
   cleanSessionName,
   deterministicSessionName,
@@ -67,6 +68,25 @@ function externalContent(value: unknown): AssistantMessage["content"] {
 }
 
 describe("sessionNameGenerator", () => {
+  it("uses shared defaults without changing the output contract or direct cap behavior", async () => {
+    expect(DEFAULT_SESSION_NAME_PROMPT).toBe("Generate a concise title for a coding-agent chat session. Write the title in the language of the request.");
+    expect(DEFAULT_SESSION_NAME_MAX_LENGTH).toBe(60);
+    const stream = vi.fn<StreamFn>(streamThatCompletes("名".repeat(140)));
+    await expect(generateShortSessionName(stream, fakeModel(), "Name this"))
+      .resolves.toEqual({ ok: true, title: "名".repeat(60) });
+    expect(stream.mock.calls[0]?.[1].messages[0]).toMatchObject({
+      role: "system",
+      content: `${DEFAULT_SESSION_NAME_PROMPT}\nReturn only the title, with no quotes or punctuation wrapper.`,
+    });
+    await expect(generateShortSessionName(stream, fakeModel(), "Name this", { prompt: "Use Chinese", maxLength: 12 }))
+      .resolves.toEqual({ ok: true, title: "名".repeat(12) });
+    expect(stream.mock.calls[1]?.[1].messages[0]).toMatchObject({
+      content: "Use Chinese\nReturn only the title, with no quotes or punctuation wrapper.",
+    });
+    expect(shortenSessionName("名".repeat(140), 130)).toBe("名".repeat(130));
+    expect(Array.from(shortenSessionName("𠮷".repeat(61)))).toHaveLength(60);
+  });
+
   it("generates a normalized title with reasoning off and a 256-token ceiling", async () => {
     const model = fakeModel();
     const streamFn = vi.fn<StreamFn>(streamThatCompletes('Title: "Fix the bug"'));
