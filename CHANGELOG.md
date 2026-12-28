@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.35.2
+
+### Patch Changes
+
+- 7348497: Fix progress graph detection for PM workflows without lane groups so the viewer recognizes the latest graph when topology metadata is present.
+
 ## 1.35.1
 
 ### Patch Changes
