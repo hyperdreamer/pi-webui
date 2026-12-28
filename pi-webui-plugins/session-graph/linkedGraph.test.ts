@@ -837,6 +837,21 @@ describe("complete PM graph compatibility", () => {
     if (changed === PM_U) throw new Error("The exact PM-U lane row was not found");
     return changed;
   }
+  const asciiLaneRow = "    +- [~] lane review           1/1 [##########] 100% waiting";
+  function replacePmARow(replacement: string): string {
+    const changed = PM_A.replace(asciiLaneRow, replacement);
+    if (changed === PM_A) throw new Error("The exact PM-A lane row was not found");
+    return changed;
+  }
+
+  it.each([
+    ["Unicode opaque lane label", replacePmURow("  ├─ ◐ lane n/a           1/1 [██████████] 100% waiting")],
+    ["ASCII opaque lane label", replacePmARow("    +- [~] lane n/a           1/1 [##########] 100% waiting")],
+  ] as const)("accepts an opaque lane n/a label before a valid fraction in %s", async (_name, text) => {
+    const result = await resolveText(text);
+    expect(result.status).toBe("ready");
+    expect(result.text).toBe(text);
+  });
 
   it.each([
     ["finite signed exponent cursor", replacePmURow(`${unicodeLaneRow}  [cursor evidence]  cursor -0.25e+2`), "ready"],
@@ -872,6 +887,19 @@ describe("complete PM graph compatibility", () => {
     if (!text.includes(from) || text.includes(from, index + from.length)) throw new Error("Expected exactly one fixture replacement target");
     return text.slice(0, index) + to + text.slice(index + from.length);
   }
+
+  const pmSddUnavailableReasonCases = [
+    ["PM-SDD-U ! continuation", PM_SDD_U, "  changed during the authoritative snapshot check.", "  ! still part of the unavailable reason"],
+    ["PM-SDD-U PROGRESS continuation", PM_SDD_U, "  changed during the authoritative snapshot check.", "  PROGRESS remains text in this reason"],
+    ["PM-SDD-A ! continuation", PM_SDD_A, "  files changed during the authoritative snapshot check.", "  ! still part of the unavailable reason"],
+    ["PM-SDD-A PROGRESS continuation", PM_SDD_A, "  files changed during the authoritative snapshot check.", "  PROGRESS remains text in this reason"],
+  ] as const;
+  it.each(pmSddUnavailableReasonCases)("keeps an unavailable reason continuation owned for %s", async (_name, text, reason, continuation) => {
+    const changed = replaceUniquePmText(text, reason, `${reason}\n${continuation}`);
+    const result = await resolveText(changed);
+    expect(result.status).toBe("ready");
+    expect(result.text).toBe(changed);
+  });
 
   const malformedCommaLists: readonly string[] = ["T-018,T-019", "T-018,  T-019", "T-018, , T-019", "T-018,", ", T-018", ""];
   const pmUnicodeInlineDependencyBlock = "  │    ○ T-019   needs T-018, T-018, T-018, T-018, T-018, T-018, T-018, T-018,\n         T-018";

@@ -397,7 +397,7 @@ function parsePmGroupCore(value: string, charset: PmCharset): ParsedGroupCore | 
   const unsignedFraction = /^[0-9]+\/[0-9]+$/u;
   for (const token of label.split(/ +/u)) {
     const numericLike = /^[-+]?(?:[0-9][0-9.eE+/-]*|\.[0-9][0-9.eE+/-]*)$/u.test(token);
-    const fractionLike = token === "n/a" || (numericLike && /[.eE+/-]/u.test(token));
+    const fractionLike = numericLike && /[.eE+/-]/u.test(token);
     if (fractionLike && !unsignedFraction.test(token)) return undefined;
   }
   if (percentage !== "n/a" && Number(percentage.slice(0, -1)) > 100) return undefined;
@@ -636,6 +636,10 @@ function isPmLogicalBoundary(line: string): boolean {
   return /^(?:PM WORKFLOW(?: |$)|PM integration \/ dependencies$|INTEGRATION(?: |$)|PROGRESS(?: |$)|LIVE SDD|SDD (?:task state|revision|run)|(?:State|Progress|Previous state|Typed event) SHA-256|! )/u.test(payload);
 }
 
+function isPmUnavailableReasonBoundary(line: string): boolean {
+  return !/^ {2}(?:! |PROGRESS )/u.test(line) && isPmLogicalBoundary(line);
+}
+
 function pmLogicalTextIsValid(text: string, charset: PmCharset, owner: PmContinuationOwner, allowPartial: boolean): boolean {
   if (text.startsWith(" ") || !printablePayload(text)) return false;
   if (owner.kind === "task-state") return sddTaskStateTextIsValid(text, charset, allowPartial);
@@ -695,7 +699,10 @@ function readPmLogicalLine(lines: readonly string[], index: number, charset: PmC
   let nextIndex = index + 1;
   while (state.kind === "open") {
     const continuation = lines[nextIndex];
-    if (continuation === undefined || isPmLogicalBoundary(continuation)) {
+    const boundary = continuation === undefined || (state.owner.kind === "unavailable-reason"
+      ? isPmUnavailableReasonBoundary(continuation)
+      : isPmLogicalBoundary(continuation));
+    if (boundary) {
       state = { kind: "closed", text: state.text };
       continue;
     }
