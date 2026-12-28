@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import { agentDirEnvSource, hasAgentDirEnvOverride, hasAgentSessionDirEnvOverride, loadPiWebUiConfig, parseAgentConfig, parseAllowedOriginsConfig, parseModelTiersConfig, parsePiWebUiSessiondConfig, parseTtsConfig, parseUploadsConfig, resolveEffectivePiWebUiConfig, type AgentPathHost, type LoadOptions, type PiWebUiConfig } from "../config.js";
+import { agentDirEnvSource, hasAgentDirEnvOverride, hasAgentSessionDirEnvOverride, loadPiWebUiConfig, parseAgentConfig, parseAllowedOriginsConfig, parseModelTiersConfig, parsePiWebUiSessiondConfig, parseSessionNamingConfig, parseTtsConfig, parseUploadsConfig, resolveEffectivePiWebUiConfig, type AgentPathHost, type LoadOptions, type PiWebUiConfig } from "../config.js";
 import { PiWebUiConfigMutationBusyError, createPiWebUiConfigMutationCoordinator, type PiWebUiConfigMutationCoordinator, type PiWebUiConfigMutationSnapshot } from "../configMutationCoordinator.js";
 import type { PiWebUiAgentDirEnvSource, PiWebUiConfigEnvOverrides, PiWebUiConfigResponse, PiWebUiConfigValues, PiWebUiSessiondConfig } from "../shared/apiTypes.js";
 import { isPiWebUiPluginId } from "../shared/pluginIds.js";
@@ -22,6 +22,7 @@ export const SELECTED_MACHINE_CONFIG_KEYS = [
   "uploads",
   "maxUploadBytes",
   "modelTiers",
+  "sessionNaming",
   "spawnSessions",
   "subsessions",
   "agent",
@@ -201,7 +202,7 @@ function parsePiWebUiConfigResponseValues(value: unknown, agentPathHost: AgentPa
   return { ...parsed, sessiond: parseReadOnlySessiondConfig(value["sessiond"], source) };
 }
 
-function parseConfigRequest(value: unknown, agentPathHost: AgentPathHost = "current", allowedOriginsSource = "request"): PiWebUiConfig {
+function parseConfigRequest(value: unknown, agentPathHost: AgentPathHost = "current", source = "request"): PiWebUiConfig {
   if (!isRecord(value)) throw new Error("PI WEBUI config update must include a config object");
   const config: PiWebUiConfig = {};
   const host = value["host"];
@@ -226,7 +227,8 @@ function parseConfigRequest(value: unknown, agentPathHost: AgentPathHost = "curr
     config.port = port;
   }
   if (allowedHosts !== undefined) config.allowedHosts = parseAllowedHostsRequest(allowedHosts);
-  if (value["allowedOrigins"] !== undefined) config.allowedOrigins = parseAllowedOriginsConfig(value["allowedOrigins"], allowedOriginsSource);
+  if (value["allowedOrigins"] !== undefined) config.allowedOrigins = parseAllowedOriginsConfig(value["allowedOrigins"], source);
+  if (value["sessionNaming"] !== undefined) config.sessionNaming = parseSessionNamingConfig(value["sessionNaming"], source);
   if (shortcuts !== undefined) config.shortcuts = parseShortcutsRequest(shortcuts);
   if (plugins !== undefined) config.plugins = parsePluginsRequest(plugins);
   if (pathAccess !== undefined) config.pathAccess = parsePathAccessRequest(pathAccess);
@@ -254,6 +256,7 @@ function pickSelectedMachineConfig(config: PiWebUiConfigValues): PiWebUiConfig {
     ...(config.uploads !== undefined ? { uploads: config.uploads } : {}),
     ...(config.maxUploadBytes !== undefined ? { maxUploadBytes: config.maxUploadBytes } : {}),
     ...(config.modelTiers !== undefined ? { modelTiers: config.modelTiers } : {}),
+    ...(config.sessionNaming !== undefined ? { sessionNaming: config.sessionNaming } : {}),
     ...(config.spawnSessions !== undefined ? { spawnSessions: config.spawnSessions } : {}),
     ...(config.subsessions !== undefined ? { subsessions: config.subsessions } : {}),
     ...(config.agent !== undefined ? { agent: config.agent } : {}),
