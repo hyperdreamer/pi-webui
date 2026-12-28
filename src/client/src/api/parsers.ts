@@ -17,6 +17,7 @@ import type { ModelTier, ModelTierEntry, ModelTierLadder, ModelTierModelOption, 
 import { parseActiveAgentProfileDescriptor } from "../../../shared/activeAgentProfile";
 import { normalizeBrowserOrigin } from "../../../shared/browserOrigins";
 import { parseKnownPiWebUiCapabilities } from "../../../shared/capabilities";
+import { SESSION_NAMING_MAX_LENGTH_LIMIT, SESSION_NAMING_PROMPT_MAX_LENGTH } from "../../../shared/sessionNaming";
 import { canonicalBcp47LanguageTag, isCanonicalLowercaseUuid } from "../../../shared/speechInput";
 import { isHostSpeechRunId } from "../../../shared/hostSpeech";
 import { isKnownThinkingLevel } from "../../../shared/thinkingLevels";
@@ -2206,6 +2207,7 @@ function parsePiWebUiConfigValues(value: unknown): PiWebUiConfigValues {
     ...optionalField("maxUploadBytes", optionalNumber(record, "maxUploadBytes")),
     ...optionalField("agent", optionalAgent(record["agent"])),
     ...optionalField("tts", optionalTts(record["tts"])),
+    ...optionalField("sessionNaming", optionalSessionNaming(record["sessionNaming"])),
     ...optionalField("sessiond", optionalSessiond(record["sessiond"])),
     ...optionalField("spawnSessions", optionalBoolean(record, "spawnSessions")),
     ...optionalField("subsessions", optionalBoolean(record, "subsessions")),
@@ -2234,6 +2236,28 @@ function optionalTts(value: unknown): PiWebUiConfigValues["tts"] | undefined {
   return {
     ...optionalField("voice", voice),
     ...optionalField("rate", rate),
+  };
+}
+
+function optionalSessionNaming(value: unknown): PiWebUiConfigValues["sessionNaming"] {
+  if (value === undefined) return undefined;
+  if (!isRecord(value) || Array.isArray(value)) throw new Error("Invalid PI WEBUI sessionNaming field");
+  assertOnlyFields(value, ["prompt", "maxLength"], "PI WEBUI sessionNaming");
+  let prompt: string | undefined;
+  if (value["prompt"] !== undefined) {
+    if (typeof value["prompt"] !== "string") throw new Error("Invalid PI WEBUI sessionNaming prompt field");
+    prompt = value["prompt"].trim();
+    if (prompt === "" || prompt.length > SESSION_NAMING_PROMPT_MAX_LENGTH) {
+      throw new Error("Invalid PI WEBUI sessionNaming prompt field");
+    }
+  }
+  const maxLength = value["maxLength"];
+  if (maxLength !== undefined && (typeof maxLength !== "number" || !Number.isInteger(maxLength) || maxLength < 1 || maxLength > SESSION_NAMING_MAX_LENGTH_LIMIT)) {
+    throw new Error("Invalid PI WEBUI sessionNaming maxLength field");
+  }
+  return {
+    ...(prompt === undefined ? {} : { prompt }),
+    ...(maxLength === undefined ? {} : { maxLength }),
   };
 }
 
