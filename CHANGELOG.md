@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.35.1
+
+### Patch Changes
+
+- 45b3265: Show an empty Session Graph state when linked artifacts do not contain a complete progress graph.
+
 ## 1.35.0
 
 ### Minor Changes
