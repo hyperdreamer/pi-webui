@@ -1,0 +1,23 @@
+digraph execution_graph {
+  rankdir=LR;
+  subgraph cluster_implementation {
+    label="implementation";
+    "T-001" [label="Task 1: Centralize naming constants and advertise the web-owned capability\nAdvanced"];
+    "T-002" [label="Task 2: Implement pure naming drafts and selected-target support\nStandard"];
+    "T-003" [label="Task 3: Extend selected-machine parsing and prove file-backed replacement\nAdvanced"];
+    "T-004" [label="Task 4: Validate browser naming responses and existing HTTP client paths\nAdvanced"];
+    "T-005" [label="Task 5: Prove exact remote forwarding and runtime capability projection\nAdvanced"];
+    "T-006" [label="Task 6: Add the naming form and independent panel draft lifecycle\nAdvanced"];
+    "T-007" [label="Task 7: Guard dialog naming admission, target ownership, and save publication\nAdvanced"];
+    "T-008" [label="Task 8: Prove live naming config reload and captured in-flight settings\nAdvanced"];
+    "T-009" [label="Task 9: Synchronize configuration docs, add the minor Changeset, and verify the integrated candidate\nStandard"];
+  }
+  "T-001" -> "T-002";
+  "T-002" -> "T-003";
+  "T-003" -> "T-004";
+  "T-004" -> "T-005";
+  "T-005" -> "T-006";
+  "T-006" -> "T-007";
+  "T-007" -> "T-008";
+  "T-008" -> "T-009";
+}

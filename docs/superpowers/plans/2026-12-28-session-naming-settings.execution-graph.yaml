@@ -1,0 +1,270 @@
+schema_version: 1
+run_id: pm-run-20261228-030344-5863f617
+epoch: 1
+source_plan:
+  path: docs/superpowers/plans/2026-12-28-session-naming-settings.md
+  sha256: 41155ad70820350f96d08e613063770fb1d081bcd62a5a0446e3ebc29c9f2452
+  commit_oid: 4f43ce874aee8f84c2855dd3e52fba5adbfbd4f6
+  task_numbers:
+  - 1
+  - 2
+  - 3
+  - 4
+  - 5
+  - 6
+  - 7
+  - 8
+  - 9
+  validator_exit: 0
+  validator_digest: 41155ad70820350f96d08e613063770fb1d081bcd62a5a0446e3ebc29c9f2452
+lanes:
+- id: implementation
+  task_ids:
+  - T-001
+  - T-002
+  - T-003
+  - T-004
+  - T-005
+  - T-006
+  - T-007
+  - T-008
+  - T-009
+  sequences:
+  - 1
+  - 2
+  - 3
+  - 4
+  - 5
+  - 6
+  - 7
+  - 8
+  - 9
+tasks:
+- id: T-001
+  plan_task: 1
+  title: Centralize naming constants and advertise the web-owned capability
+  lane: implementation
+  sequence: 1
+  implementer_tier: advanced
+  depends_on: []
+  ownership:
+  - src/shared/sessionNaming.ts
+  - src/shared/apiTypes.ts
+  - src/shared/capabilities.ts
+  - src/shared/capabilities.test.ts
+  exclusive_resources: []
+  interfaces:
+    consumes: []
+    produces: []
+  validation:
+  - argv:
+    - npm
+    - test
+    - --
+    - --run
+    - src/shared/capabilities.test.ts
+    cwd: .
+    timeout_seconds: 300
+- id: T-002
+  plan_task: 2
+  title: Implement pure naming drafts and selected-target support
+  lane: implementation
+  sequence: 2
+  implementer_tier: standard
+  depends_on:
+  - T-001
+  ownership:
+  - src/client/src/components/settings/settingsSessionNaming.ts
+  - src/client/src/components/settings/settingsSessionNaming.test.ts
+  exclusive_resources: []
+  interfaces:
+    consumes: []
+    produces: []
+  validation:
+  - argv:
+    - npm
+    - test
+    - --
+    - --run
+    - src/client/src/components/settings/settingsSessionNaming.test.ts
+    cwd: .
+    timeout_seconds: 300
+- id: T-003
+  plan_task: 3
+  title: Extend selected-machine parsing and prove file-backed replacement
+  lane: implementation
+  sequence: 3
+  implementer_tier: advanced
+  depends_on:
+  - T-002
+  ownership:
+  - src/server/configRoutes.ts
+  - src/server/configRoutes.test.ts
+  - src/config.test.ts
+  exclusive_resources: []
+  interfaces:
+    consumes: []
+    produces: []
+  validation:
+  - argv:
+    - npm
+    - test
+    - --
+    - --run
+    - src/server/configRoutes.test.ts
+    - src/config.test.ts
+    cwd: .
+    timeout_seconds: 300
+- id: T-004
+  plan_task: 4
+  title: Validate browser naming responses and existing HTTP client paths
+  lane: implementation
+  sequence: 4
+  implementer_tier: advanced
+  depends_on:
+  - T-003
+  ownership:
+  - src/client/src/api/parsers.ts
+  - src/client/src/api/parsers.test.ts
+  - src/client/src/api/clients.test.ts
+  exclusive_resources: []
+  interfaces:
+    consumes: []
+    produces: []
+  validation:
+  - argv:
+    - npm
+    - test
+    - --
+    - --run
+    - src/client/src/api/parsers.test.ts
+    - src/client/src/api/clients.test.ts
+    cwd: .
+    timeout_seconds: 300
+- id: T-005
+  plan_task: 5
+  title: Prove exact remote forwarding and runtime capability projection
+  lane: implementation
+  sequence: 5
+  implementer_tier: advanced
+  depends_on:
+  - T-004
+  ownership:
+  - src/server/machines/machineProxyRoutes.test.ts
+  - src/server/app.machines.test.ts
+  exclusive_resources: []
+  interfaces:
+    consumes: []
+    produces: []
+  validation:
+  - argv:
+    - npm
+    - test
+    - --
+    - --run
+    - src/server/machines/machineProxyRoutes.test.ts
+    - src/server/app.machines.test.ts
+    cwd: .
+    timeout_seconds: 300
+- id: T-006
+  plan_task: 6
+  title: Add the naming form and independent panel draft lifecycle
+  lane: implementation
+  sequence: 6
+  implementer_tier: advanced
+  depends_on:
+  - T-005
+  ownership:
+  - src/client/src/components/settings/SettingsSessiondPanel.ts
+  - src/client/src/components/settings/SettingsSessiondPanel.test.ts
+  - src/client/src/components/settings/settingsSessiondConfig.test.ts
+  exclusive_resources: []
+  interfaces:
+    consumes: []
+    produces: []
+  validation:
+  - argv:
+    - npm
+    - test
+    - --
+    - --run
+    - src/client/src/components/settings/SettingsSessiondPanel.test.ts
+    - src/client/src/components/settings/settingsSessiondConfig.test.ts
+    cwd: .
+    timeout_seconds: 300
+- id: T-007
+  plan_task: 7
+  title: Guard dialog naming admission, target ownership, and save publication
+  lane: implementation
+  sequence: 7
+  implementer_tier: advanced
+  depends_on:
+  - T-006
+  ownership:
+  - src/client/src/components/SettingsDialog.ts
+  - src/client/src/components/SettingsDialog.sessiond.test.ts
+  exclusive_resources: []
+  interfaces:
+    consumes: []
+    produces: []
+  validation:
+  - argv:
+    - npm
+    - test
+    - --
+    - --run
+    - src/client/src/components/SettingsDialog.sessiond.test.ts
+    cwd: .
+    timeout_seconds: 300
+- id: T-008
+  plan_task: 8
+  title: Prove live naming config reload and captured in-flight settings
+  lane: implementation
+  sequence: 8
+  implementer_tier: advanced
+  depends_on:
+  - T-007
+  ownership:
+  - src/server/sessions/sessionNameGenerator.ts
+  - src/server/sessions/sessionNameGenerator.test.ts
+  - src/server/sessions/piSessionService.promptQueue.test.ts
+  exclusive_resources: []
+  interfaces:
+    consumes: []
+    produces: []
+  validation:
+  - argv:
+    - npm
+    - test
+    - --
+    - --run
+    - src/server/sessions/sessionNameGenerator.test.ts
+    - src/server/sessions/piSessionService.promptQueue.test.ts
+    cwd: .
+    timeout_seconds: 300
+- id: T-009
+  plan_task: 9
+  title: Synchronize configuration docs, add the minor Changeset, and verify the integrated
+    candidate
+  lane: implementation
+  sequence: 9
+  implementer_tier: standard
+  depends_on:
+  - T-008
+  ownership:
+  - docs/config.md
+  - docs/config.html
+  - .changeset/session-naming-settings.md
+  exclusive_resources: []
+  interfaces:
+    consumes: []
+    produces: []
+  validation:
+  - argv:
+    - npm
+    - run
+    - changeset
+    - --
+    - status
+    cwd: .
+    timeout_seconds: 300
