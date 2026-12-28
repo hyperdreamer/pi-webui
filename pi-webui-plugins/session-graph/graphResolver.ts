@@ -372,6 +372,13 @@ function consumeMilestoneLayout(lines: readonly string[], charset: PmCharset): P
         index = lanesEnd;
         continue;
       }
+      // Workflow-only renders still include topology metadata before the closing rail.
+      const topologyPrefix = charset === "unicode" ? "  │ topology: " : "    | topology: ";
+      const topologyLine = lines[index + 1] ?? "";
+      if (topologyLine.startsWith(topologyPrefix)) {
+        if (!printablePayload(topologyLine.slice(topologyPrefix.length))) return undefined;
+        index += 1;
+      }
     }
     index += 1;
     if (!rail.test(lines[index] ?? "")) return undefined;

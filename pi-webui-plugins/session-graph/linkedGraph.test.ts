@@ -52,6 +52,36 @@ const nonPmGraphText = BUILD_U;
 const extensionlessGraphTarget = "/tmp/latest-graph";
 const urlGraphTarget = "https://graphs.example.test/latest";
 const graphlessPmNamedText = "A report containing ordinary prose.";
+const graphlessSkillDocument = `---
+name: writing-plans
+---
+# Deterministic Writing Plans
+
+Use the progress mechanism to record completed tasks.
+The plan may describe a TypeScript union such as "word" | "space".
+`;
+
+// Captured from the reported airplay-linux session. The renderer emits the topology row even without lane groups.
+const workflowGraphWithTopology = `PM WORKFLOW   graph #23  ·  pm-run-20261228-041457-65c62cd8  ·  epoch 6
+────────────────────────────────────────────────────────────────────────────────────────
+ ✓ Design ········································································· done
+  │
+ ✓ Spec ··········································································· done
+  │
+ ● Plan + manifest ····························································· running
+  │
+ ○ Lanes ·························································· topology unavailable
+  │ topology: none
+  │
+ ○ Audit ······································································· pending
+  │
+ ○ Delivery ···································································· pending
+  │
+────────────────────────────────────────────────────────────────────────────────────────
+PROGRESS  no work items yet
+! edges unavailable: no manifest parsed
+! manifest and ledger lane topology both unavailable
+`;
 
 function linkFor(target: string, ordinal: number, kind: "file" | "url" = "file"): PluginSessionLink {
   return {
@@ -541,6 +571,58 @@ describe("session-linked-graph host projection", () => {
     controller.dispose();
   });
 
+  it("renders the newest workflow-only topology graph after skipping a newer skill document", async () => {
+    const newerUnreadable = linkFor("/tmp/missing-report.txt", 843);
+    const skill = { ...linkFor("/skills/writing-plans/SKILL.md", 842), source: { kind: "tool" as const, toolName: "read" } };
+    const latest = { ...linkFor("/reports/progress-graph-23.txt", 839), source: { kind: "custom" as const } };
+    const older = linkFor("/reports/progress-graph-22.txt", 838);
+    const source: PluginSessionLinkSnapshot = {
+      ...snapshotWith([older, latest, skill, newerUnreadable]),
+      status: "incomplete",
+      incompleteReason: "scan-budget",
+      truncated: true,
+      messageCount: 844,
+    };
+    const textFor = (candidate: PluginSessionLink): string => candidate === skill
+      ? graphlessSkillDocument
+      : candidate === latest ? workflowGraphWithTopology : BUILD_U;
+    const read = vi.fn<PluginSessionLinks["read"]>(async (candidate) => graphArtifact(candidate, textFor(candidate)));
+    const links: PluginSessionLinks = {
+      ...createAvailabilityLinks(source),
+      probe: async (candidate) => candidate === newerUnreadable
+        ? errorProbe(candidate, "not-found")
+        : graphProbe(candidate, textFor(candidate)),
+      read,
+    };
+    const controller = createSessionGraphAvailabilityController();
+    try {
+      controller.setTarget(graphControllerTarget, links);
+      controller.setOwners({ railVisible: true, dialogVisible: true, documentVisible: true });
+      await vi.waitFor(() => {
+        expect(controller.snapshot()).toMatchObject({
+          status: "ready",
+          resolution: {
+            status: "ready",
+            link: { target: "/reports/progress-graph-23.txt" },
+            text: workflowGraphWithTopology,
+            title: "latest readable graph",
+          },
+          sourceSnapshot: { status: "incomplete", incompleteReason: "scan-budget" },
+        });
+      });
+      const { element } = mountProjectedGraph(controller.snapshot());
+      expect(element.shadowRoot?.querySelector("pre")?.textContent).toBe(workflowGraphWithTopology);
+      expect(element.shadowRoot?.textContent).toContain("Search incomplete");
+      expect(element.shadowRoot?.textContent).not.toContain("# Deterministic Writing Plans");
+      expect(read.mock.calls.map(([candidate]) => candidate.target)).toEqual([
+        "/skills/writing-plans/SKILL.md",
+        "/reports/progress-graph-23.txt",
+      ]);
+    } finally {
+      controller.dispose();
+    }
+  });
+
   it("shows a source error while retaining the last resolved graph", async () => {
     const links = createAvailabilityLinks(snapshotFor(pmFullRenderTarget));
     const elementHolder: { current?: SessionLinkedGraphTestElement } = {};
@@ -781,6 +863,76 @@ describe("complete PM graph compatibility", () => {
     expect((await resolveText(PM_A)).status).toBe("ready");
     expect(await resolveText(PM_U.replace("  ·  pm-run-demo", "  |  pm-run-demo"))).toEqual({ status: "empty" });
     expect(await resolveText(PM_A.replace("  |  pm-run-demo", "  ·  pm-run-demo"))).toEqual({ status: "empty" });
+  });
+
+  describe("workflow-only topology metadata", () => {
+    const cases = WORKFLOW_ONLY_FIXTURES.map(({ id, text }) => {
+      const ascii = id.startsWith("WF-A-");
+      const rail = ascii ? "    |" : "  │";
+      const suffix = id.endsWith("TOPOLOGY-UNAVAILABLE") ? "topology unavailable" : "no lanes derived yet";
+      const topologyLine = `${rail} topology: ${suffix === "topology unavailable" ? "none" : "manifest"}`;
+      return { id, rail, topologyLine, text: text.replace(`${suffix}\n`, `${suffix}\n${topologyLine}\n`) };
+    });
+
+    it("accepts the complete graph captured from the active airplay-linux session", async () => {
+      const result = await resolveText(workflowGraphWithTopology);
+      expect(result.status).toBe("ready");
+      expect(result.text).toBe(workflowGraphWithTopology);
+    });
+
+    it.each(cases)("accepts the renderer topology row in $id", async ({ text }) => {
+      const result = await resolveText(text);
+      expect(result.status).toBe("ready");
+      expect(result.text).toBe(text);
+    });
+
+    it.each(cases)("preserves BOM, CRLF, and an outer text fence for $id", async ({ text }) => {
+      const artifact = `\uFEFF\`\`\`text\r\n${text.replaceAll("\n", "\r\n")}\`\`\`\r\n`;
+      const result = await resolveText(artifact);
+      expect(result.status).toBe("ready");
+      expect(result.text).toBe(artifact);
+    });
+
+    const malformedCases = cases.flatMap(({ id, text, rail, topologyLine }) => [
+      { name: `${id} empty topology name`, text: text.replace(topologyLine, `${rail} topology: `) },
+      { name: `${id} blank topology name`, text: text.replace(topologyLine, `${rail} topology:    `) },
+      { name: `${id} incorrect indentation`, text: text.replace(topologyLine, ` ${topologyLine}`) },
+      { name: `${id} mixed character sets`, text: text.replace(topologyLine, `${rail === "  │" ? "    |" : "  │"} topology: none`) },
+      { name: `${id} duplicate topology row`, text: text.replace(topologyLine, `${topologyLine}\n${topologyLine}`) },
+      { name: `${id} missing separator rail`, text: text.replace(`${topologyLine}\n${rail}\n`, `${topologyLine}\n`) },
+      { name: `${id} misplaced topology row`, text: text.replace(`${topologyLine}\n${rail}\n`, `${rail}\n${topologyLine}\n`) },
+      { name: `${id} unexpected lane group`, text: text.replace(topologyLine, `${topologyLine}\n${rail === "  │" ? "  └─ ○ lane unexpected 0/1 [░░░░░░░░░░] 0% pending" : "    +- [ ] lane unexpected 0/1 [----------] 0% pending"}`) },
+      { name: `${id} source suffix`, text: `${text}const status = "progress";\n` },
+    ]);
+
+    it.each(malformedCases)("rejects $name", async ({ text }) => {
+      expect(await resolveText(text)).toEqual({ status: "empty" });
+    });
+
+    it.each([
+      ["Unicode", "PM WORKFLOW\n ✓ Design done\n  │\n ○ Lanes topology unavailable\n  │ topology: none\n  │\n───\nPROGRESS  no work items yet\n", "  │", "───"],
+      ["ASCII", "PM WORKFLOW\n [x] Design done\n    |\n [ ] Lanes no lanes derived yet\n    | topology: manifest\n    |\n---\nPROGRESS  no work items yet\n", "    |", "---"],
+    ] as const)("requires the workflow-only Lanes closing rail in a minimal %s graph", async (_name, text, rail, rule) => {
+      expect((await resolveText(text)).status).toBe("ready");
+      const missingRail = text.replace(`\n${rail}\n${rule}\n`, `\n${rule}\n`);
+      expect(await resolveText(missingRail)).toEqual({ status: "empty" });
+    });
+
+    it("rejects topology metadata attached to another milestone", async () => {
+      const text = workflowGraphWithTopology
+        .replace("  │ topology: none\n", "")
+        .replace(" ✓ Spec", "  │ topology: none\n ✓ Spec");
+      expect(await resolveText(text)).toEqual({ status: "empty" });
+    });
+  });
+
+  it("rejects progress mentions in linked skill documents", async () => {
+    const link = linkFor("/skills/writing-plans/SKILL.md", 842);
+    expect(await resolveLatestGraph(
+      snapshotWith([link]),
+      async (candidate) => graphProbe(candidate, graphlessSkillDocument),
+      async (candidate) => graphArtifact(candidate, graphlessSkillDocument),
+    )).toEqual({ status: "empty" });
   });
 
   it("accepts the literal n/n workflow summaries", async () => {
