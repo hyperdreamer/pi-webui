@@ -20,6 +20,7 @@ import { mergeSelectedMachineAccessConfig } from "./settings/settingsMachineAcce
 import { agentProfileSettingsSupport, friendlySelectedMachineSettingsErrorMessage, isAgentProfileSettingsSupported, isSelectedMachineSettingsUnsupported, modelTierSettingsSupport, selectedMachineSettingsSupport, selectedMachineSettingsSupportKey, settingsMachineTarget, settingsMachineTargetLabel, utilityModelSettingsSupport, type AgentProfileSettingsSupport, type SelectedMachineSettingsSupport, type SettingsMachineTarget, type UtilityModelSettingsSupport } from "./settings/settingsMachineTarget";
 import { mergeSelectedMachinePluginConfig, pluginEnabledConfigPatch } from "./settings/settingsPluginConfig";
 import { mergeSelectedMachineSessiondConfig } from "./settings/settingsSessiondConfig";
+import { sessionNamingSettingsSupport } from "./settings/settingsSessionNaming";
 
 @customElement("settings-dialog")
 export class SettingsDialog extends LitElement {
@@ -81,6 +82,8 @@ export class SettingsDialog extends LitElement {
   private loadRequestSeq = 0;
   private accessLoadRequestSeq = 0;
   private sessiondLoadRequestSeq = 0;
+  private sessiondConfigTargetId: string | undefined;
+  private sessiondTargetGeneration = 0;
   private pluginLoadRequestSeq = 0;
   private packageLoadRequestSeq = 0;
   private packageLoadAbort: AbortController | undefined;
@@ -218,7 +221,9 @@ export class SettingsDialog extends LitElement {
     if (this.section === "sessiond") {
       return html`
         <settings-sessiond-panel
-          .configResponse=${this.sessiondConfigResponse}
+          .configResponse=${this.sessiondConfigTargetId === this.settingsTarget().id ? this.sessiondConfigResponse : undefined}
+          .targetId=${this.settingsTarget().id}
+          .namingSupport=${sessionNamingSettingsSupport(this.settingsTarget(), this.machineRuntime)}
           .loading=${this.sessiondLoading}
           .saving=${this.saving}
           .error=${this.sessiondError}
@@ -441,6 +446,7 @@ export class SettingsDialog extends LitElement {
     const requestSeq = ++this.sessiondLoadRequestSeq;
     const support = this.selectedMachineSettingsSupport(target);
     if (isSelectedMachineSettingsUnsupported(support)) {
+      this.sessiondConfigTargetId = undefined;
       this.sessiondConfigResponse = undefined;
       this.sessiondLoading = false;
       this.sessiondError = support.message ?? `Selected-machine settings are not available on ${settingsMachineTargetLabel(target)}.`;
@@ -452,6 +458,7 @@ export class SettingsDialog extends LitElement {
       const response = await configApi.config(target.id);
       if (!this.isCurrentSessiondLoad(requestSeq, target)) return;
       this.sessiondConfigResponse = response;
+      this.sessiondConfigTargetId = target.id;
     } catch (error) {
       if (this.isCurrentSessiondLoad(requestSeq, target)) {
         this.sessiondError = `Failed to load session-daemon config from ${settingsMachineTargetLabel(target)}: ${friendlySelectedMachineSettingsErrorMessage(errorMessage(error), target)}`;
@@ -675,7 +682,9 @@ export class SettingsDialog extends LitElement {
 
   private async saveSessiondConfig(config: PiWebUiConfigValues): Promise<void> {
     if (this.saving) return;
+    this.savedMessage = "";
     const target = this.settingsTarget();
+    const generation = this.sessiondTargetGeneration;
     const support = this.selectedMachineSettingsSupport(target);
     if (isSelectedMachineSettingsUnsupported(support)) {
       this.sessiondError = support.message ?? `Selected-machine settings are not available on ${settingsMachineTargetLabel(target)}.`;
@@ -690,15 +699,30 @@ export class SettingsDialog extends LitElement {
     }
     this.saving = true;
     this.sessiondError = "";
-    this.savedMessage = "";
     try {
+      if (Object.hasOwn(config, "sessionNaming")) {
+        const namingSupport = sessionNamingSettingsSupport(target, this.machineRuntime);
+        if (namingSupport.state !== "supported") {
+          this.sessiondError = namingSupport.message ?? `Selected-machine settings are not available on ${settingsMachineTargetLabel(target)}.`;
+          return;
+        }
+      }
+      this.sessiondLoadRequestSeq += 1;
+      this.sessiondLoading = false;
       const response = await configApi.saveConfig(config, target.id);
-      if (!this.isCurrentSettingsTarget(target)) return;
+      if (generation !== this.sessiondTargetGeneration || !this.isCurrentSettingsTarget(target)) return;
+      this.sessiondLoadRequestSeq += 1;
+      this.sessiondLoading = false;
       this.sessiondConfigResponse = response;
-      if (target.kind === "local" && this.configResponse !== undefined) this.configResponse = mergeSelectedMachineSessiondConfig(this.configResponse, response);
-      this.showSavedMessage();
+      this.sessiondConfigTargetId = target.id;
+      if (target.kind === "local" && this.configResponse !== undefined) {
+        this.configResponse = mergeSelectedMachineSessiondConfig(this.configResponse, response);
+      }
+      this.showSavedMessage(Object.hasOwn(config, "sessionNaming")
+        ? "Automatic session naming saved. Automatic title attempts started after saving use these settings without restarting the session daemon. Existing names stay unchanged. An attempt already in flight retains the settings captured when it began."
+        : "Config saved.");
     } catch (error) {
-      if (this.isCurrentSettingsTarget(target)) {
+      if (generation === this.sessiondTargetGeneration && this.isCurrentSettingsTarget(target)) {
         this.sessiondError = `Failed to save session-daemon config on ${settingsMachineTargetLabel(target)}: ${friendlySelectedMachineSettingsErrorMessage(errorMessage(error), target)}`;
       }
     } finally {
@@ -1023,6 +1047,8 @@ export class SettingsDialog extends LitElement {
 
   private resetSessiondStateForTargetChange(): void {
     this.sessiondLoadRequestSeq += 1;
+    this.sessiondTargetGeneration += 1;
+    this.sessiondConfigTargetId = undefined;
     this.sessiondLoading = false;
     this.sessiondError = "";
     this.sessiondConfigResponse = undefined;
@@ -1069,11 +1095,11 @@ export class SettingsDialog extends LitElement {
     this.savedMessage = "";
   }
 
-  private showSavedMessage(): void {
-    this.savedMessage = "Config saved.";
+  private showSavedMessage(message = "Config saved."): void {
+    this.savedMessage = message;
     if (this.savedMessageTimer !== undefined) window.clearTimeout(this.savedMessageTimer);
     this.savedMessageTimer = window.setTimeout(() => {
-      if (this.savedMessage === "Config saved.") this.savedMessage = "";
+      if (this.savedMessage === message) this.savedMessage = "";
       this.savedMessageTimer = undefined;
     }, 3000);
   }
