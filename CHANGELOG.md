@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.36.1
+
+### Patch Changes
+
+- 9f44e4e: Bound Markdown images in chat output so they no longer occupy excessive vertical space.
+- a635704: Sort archived session families by their most recent archive date and show that date in the session list.
+
 ## 1.36.0
 
 ### Minor Changes
