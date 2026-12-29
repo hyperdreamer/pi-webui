@@ -156,6 +156,18 @@ describe("FormattedText live LaTeX rendering", () => {
   });
 });
 
+describe("FormattedText image sizing", () => {
+  it("bounds Markdown images to the transcript width and preview height", () => {
+    const imageRule = cssDeclarationBlock(FormattedText.styles.toString(), ".formatted img");
+    expect(imageRule).toBeDefined();
+    if (imageRule === undefined) return;
+    expect(imageRule).toMatch(/display:\s*block\s*;/u);
+    expect(imageRule).toMatch(/max-width:\s*100%\s*;/u);
+    expect(imageRule).toMatch(/max-height:\s*320px\s*;/u);
+    expect(imageRule).toMatch(/height:\s*auto\s*;/u);
+  });
+});
+
 describe("FormattedText large live tail", () => {
   it("renders a large live tail as plain text instead of parsed markdown", async () => {
     const element = await mountFormattedText(markdownTailOfLength(LIVE_PLAIN_TEXT_MIN_CHARS), true);
