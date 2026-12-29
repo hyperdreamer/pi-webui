@@ -24,6 +24,36 @@ describe("sessionRowsForSearch", () => {
     ]);
   });
 
+  it("sorts archived search roots by the latest archive date in each family", () => {
+    const olderRoot = session("older-root", "/workspace", {
+      archived: true,
+      archivedAt: "2026-08-05T00:00:00.000Z",
+    });
+    const olderChild = session("older-child", "/workspace", {
+      archived: true,
+      archivedAt: "2026-08-05T01:00:00.000Z",
+      parentSessionPath: olderRoot.path,
+    });
+    const newerRoot = session("newer-root", "/workspace", {
+      archived: true,
+      archivedAt: "2026-08-04T00:00:00.000Z",
+    });
+    const newerChild = session("newer-child", "/workspace", {
+      archived: true,
+      archivedAt: "2026-08-06T00:00:00.000Z",
+      parentSessionPath: newerRoot.path,
+    });
+
+    expect(sessionRowsForSearch([olderRoot, olderChild, newerRoot, newerChild], {
+      sortArchivedRootFamiliesByDate: true,
+    }).map((row) => row.session.id)).toEqual([
+      "newer-root",
+      "newer-child",
+      "older-root",
+      "older-child",
+    ]);
+  });
+
   it("keeps archived roots and unfolds folded parent paths", () => {
     const archivedRoot = session("archived-root", "/workspace", {
       archived: true,

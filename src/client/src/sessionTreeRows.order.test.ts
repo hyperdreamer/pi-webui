@@ -62,6 +62,67 @@ describe("manual session tree order", () => {
     ])).toEqual(["first", "first-child", "later", "later-child", "tie-a", "tie-b"]);
   });
 
+  it("orders archived root families by their latest archive date while keeping descendants together", () => {
+    const olderRoot = session("older-root", "/a", {
+      archived: true,
+      archivedAt: "2026-08-05T00:00:00.000Z",
+    });
+    const olderChild = session("older-child", "/a", {
+      archived: true,
+      archivedAt: "2026-08-05T01:00:00.000Z",
+      parentSessionPath: olderRoot.path,
+    });
+    const newerRoot = session("newer-root", "/a", {
+      archived: true,
+      archivedAt: "2026-08-04T00:00:00.000Z",
+    });
+    const newerChild = session("newer-child", "/a", {
+      archived: true,
+      archivedAt: "2026-08-06T00:00:00.000Z",
+      parentSessionPath: newerRoot.path,
+    });
+
+    expect(sessionRows([olderRoot, olderChild, newerRoot, newerChild], {
+      sortArchivedRootFamiliesByDate: true,
+    }).map((row) => row.session.id)).toEqual([
+      "newer-root",
+      "newer-child",
+      "older-root",
+      "older-child",
+    ]);
+  });
+
+  it("keeps invalid archive dates after valid pre-epoch dates", () => {
+    const invalid = session("invalid", "/a", {
+      archived: true,
+      archivedAt: "not-a-date",
+    });
+    const preEpoch = session("pre-epoch", "/a", {
+      archived: true,
+      archivedAt: "1969-12-31T23:59:59.000Z",
+    });
+
+    expect(sessionRows([invalid, preEpoch], {
+      sortArchivedRootFamiliesByDate: true,
+    }).map((row) => row.session.id)).toEqual(["pre-epoch", "invalid"]);
+  });
+
+  it("keeps pinned archived roots ahead of unpinned roots while sorting each cohort", () => {
+    const pinnedOlder = session("pinned-older", "/a", {
+      archived: true,
+      archivedAt: "2026-08-05T00:00:00.000Z",
+      pinned: true,
+    });
+    const unpinnedNewer = session("unpinned-newer", "/a", {
+      archived: true,
+      archivedAt: "2026-08-06T00:00:00.000Z",
+    });
+
+    expect(sessionRows([pinnedOlder, unpinnedNewer], {
+      sortArchivedRootFamiliesByDate: true,
+    }).map((row) => row.session.id)).toEqual(["pinned-older", "unpinned-newer"]);
+  });
+
   it("does not compare an orphaned child's child-scope position with true roots", () => {
     const orphan = session("orphan", "/a", {
       parentSessionPath: "/sessions/missing-parent.jsonl",

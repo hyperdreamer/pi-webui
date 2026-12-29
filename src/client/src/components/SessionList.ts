@@ -28,6 +28,8 @@ export interface SessionListRowsOptions extends Omit<SessionRowsOptions, "folded
 
 type SessionSelectionScope = "current" | "archived";
 
+const archivedDateFormatter = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" });
+
 interface SessionPointerDrag {
   pointerId: number;
   pointerType: string;
@@ -226,7 +228,10 @@ export class SessionList extends LitElement implements KeyboardNavigableSection 
     });
     const unfoldedCurrentRows = sessionRowsForCurrentTree(sessionTreeSessions, treeOptions);
     const currentRowPaths = new Set(unfoldedCurrentRows.map((row) => row.session.path));
-    const allArchivedRows = sessionRows(this.sessions.filter((session) => session.archived === true && !currentRowPaths.has(session.path)));
+    const allArchivedRows = sessionRows(
+      this.sessions.filter((session) => session.archived === true && !currentRowPaths.has(session.path)),
+      { sortArchivedRootFamiliesByDate: true },
+    );
     const searchActive = hasSessionSearchQuery(this.searchQuery);
     const searchRows = searchActive
       ? filterSessionRows(sessionRowsForSearch(sessionTreeSessions, treeOptions), this.searchQuery)
@@ -1152,7 +1157,10 @@ export class SessionList extends LitElement implements KeyboardNavigableSection 
       if (activity?.phase === "error") return "error · ";
       return "new · ";
     }
-    if (session.archived === true) return "read-only · ";
+    if (session.archived === true) {
+      const archivedDate = formatArchivedSessionDate(session.archivedAt);
+      return `read-only${archivedDate === undefined ? "" : ` · archived ${archivedDate}`} · `;
+    }
     return "";
   }
 
@@ -1239,7 +1247,13 @@ export function unreadSessionCount(
   ) === "unread").length;
 }
 
-function partitionSearchRows(rows: readonly SessionRow[]): { currentRows: SessionRow[]; archivedRows: SessionRow[] } {
+export function formatArchivedSessionDate(archivedAt: string | undefined): string | undefined {
+  if (archivedAt === undefined) return undefined;
+  const timestamp = Date.parse(archivedAt);
+  return Number.isNaN(timestamp) ? undefined : archivedDateFormatter.format(timestamp);
+}
+
+export function partitionSearchRows(rows: readonly SessionRow[]): { currentRows: SessionRow[]; archivedRows: SessionRow[] } {
   const rowsByPath = new Map(rows.map((row) => [row.session.path, row]));
   const currentFamilyPaths = new Set<string>();
   const pendingPaths = rows
@@ -1254,10 +1268,23 @@ function partitionSearchRows(rows: readonly SessionRow[]): { currentRows: Sessio
     if (parentPath !== undefined && rowsByPath.has(parentPath)) pendingPaths.push(parentPath);
   }
 
+  const currentRows = rows.filter((row) => currentFamilyPaths.has(row.session.path));
+  const archivedRows = rows.filter((row) => !currentFamilyPaths.has(row.session.path));
   return {
-    currentRows: rows.filter((row) => currentFamilyPaths.has(row.session.path)),
-    archivedRows: rows.filter((row) => !currentFamilyPaths.has(row.session.path)),
+    currentRows,
+    archivedRows: sortArchivedSearchRows(archivedRows),
   };
+}
+
+function sortArchivedSearchRows(rows: readonly SessionRow[]): SessionRow[] {
+  if (rows.length < 2) return [...rows];
+  const originalRowsByPath = new Map(rows.map((row) => [row.session.path, row]));
+  return sessionRows(
+    rows.map((row) => row.session),
+    { sortArchivedRootFamiliesByDate: true },
+  )
+    .map((row) => originalRowsByPath.get(row.session.path))
+    .filter((row): row is SessionRow => row !== undefined);
 }
 
 function hasStringValue(target: EventTarget | null): target is EventTarget & { value: string } {

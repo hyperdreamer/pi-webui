@@ -3,9 +3,10 @@ import type { Machine, SessionInfo, SessionStatus } from "../api";
 import type { SessionListFailure, SessionListLoad } from "../appState";
 import { markCachedNewSessionInfo } from "../cachedNewSessions";
 import { isArchivableSessionInfo, isTransientNewSessionInfo } from "../sessionPersistence";
+import { sessionRowsForSearch } from "../sessionTreeRows";
 import { findOptionalTemplateEventHandlerAfterMarker, findOptionalTemplateEventHandlerNearMarker, templateEventHandlerAfterMarker, templateEventHandlerAfterValue, templateEventHandlerNearMarker, templateText, templateValueAfterMarker } from "../templateInspection.testSupport";
 import { clickOutsideActionMenu } from "./actionMenu.testSupport";
-import { SessionList, sessionRowActivityKind, sessionRowsForCurrentTree, sessionRowsForSessionList, unreadSessionCount } from "./SessionList";
+import { partitionSearchRows, SessionList, formatArchivedSessionDate, sessionRowActivityKind, sessionRowsForCurrentTree, sessionRowsForSessionList, unreadSessionCount } from "./SessionList";
 
 describe("sessionRowActivityKind", () => {
   const idle = sessionStatus("s");
@@ -47,6 +48,44 @@ describe("session tree activity presentation", () => {
 
     expect(rendered).toContain("1 subsession working");
     expect(rendered).toContain("activity-indicator descendant");
+  });
+});
+
+describe("partitionSearchRows", () => {
+  it("sorts archived children that are separated from a current parent by archive date", () => {
+    const parent = session("parent");
+    const olderChild = session("older-child", {
+      archived: true,
+      archivedAt: "2026-08-05T00:00:00.000Z",
+      parentSessionPath: parent.path,
+    });
+    const newerChild = session("newer-child", {
+      archived: true,
+      archivedAt: "2026-08-06T00:00:00.000Z",
+      parentSessionPath: parent.path,
+    });
+    const rows = sessionRowsForSearch([parent, olderChild, newerChild], {
+      sortArchivedRootFamiliesByDate: true,
+    });
+
+    const partitioned = partitionSearchRows(rows);
+
+    expect(partitioned.currentRows.map((row) => row.session.id)).toEqual(["parent"]);
+    expect(partitioned.archivedRows.map((row) => row.session.id)).toEqual(["newer-child", "older-child"]);
+  });
+});
+
+describe("formatArchivedSessionDate", () => {
+  it("formats a valid archive timestamp with the user's medium date format", () => {
+    const archivedAt = "2026-08-04T00:00:00.000Z";
+    const expected = new Intl.DateTimeFormat(undefined, { dateStyle: "medium" }).format(new Date(archivedAt));
+
+    expect(formatArchivedSessionDate(archivedAt)).toBe(expected);
+  });
+
+  it("omits missing or invalid archive timestamps", () => {
+    expect(formatArchivedSessionDate(undefined)).toBeUndefined();
+    expect(formatArchivedSessionDate("not-a-date")).toBeUndefined();
   });
 });
 

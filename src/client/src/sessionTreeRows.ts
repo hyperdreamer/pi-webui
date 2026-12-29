@@ -13,6 +13,7 @@ export interface SessionRowsOptions {
   currentWorkspacePath?: string;
   knownWorkspacePaths?: ReadonlySet<string>;
   foldedSessionPaths?: ReadonlySet<string>;
+  sortArchivedRootFamiliesByDate?: boolean;
 }
 
 function availableSessionTreeSessions(sessions: readonly SessionInfo[], options: SessionRowsOptions): SessionInfo[] {
@@ -51,7 +52,7 @@ export function sessionRows(sessions: SessionInfo[], options: SessionRowsOptions
     return parentPath === undefined || !byPath.has(parentPath);
   });
 
-  const orderedRoots = orderedRootSessions(roots);
+  const orderedRoots = orderedRootSessions(roots, childrenByPath, options.sortArchivedRootFamiliesByDate === true);
 
   const rows: SessionRow[] = [];
   const visit = (session: SessionInfo, depth: number, stack: Set<string>) => {
@@ -151,7 +152,11 @@ function orderedSiblingGroup(sessions: readonly SessionInfo[]): SessionInfo[] {
   ];
 }
 
-function orderedRootSessions(roots: readonly SessionInfo[]): SessionInfo[] {
+function orderedRootSessions(
+  roots: readonly SessionInfo[],
+  childrenByPath: ReadonlyMap<string, readonly SessionInfo[]>,
+  sortArchivedRootsByDate: boolean,
+): SessionInfo[] {
   const orderPinCohort = (cohort: readonly SessionInfo[]): SessionInfo[] => {
     const rootsByCwd = new Map<string, SessionInfo[]>();
     for (const root of cohort) {
@@ -166,8 +171,64 @@ function orderedRootSessions(roots: readonly SessionInfo[]): SessionInfo[] {
       )
     ));
   };
-  return [
+  const orderedRoots = [
     ...orderPinCohort(roots.filter((session) => session.pinned === true)),
     ...orderPinCohort(roots.filter((session) => session.pinned !== true)),
   ];
+  if (!sortArchivedRootsByDate) return orderedRoots;
+
+  const sortArchivedRoots = (rootGroup: readonly SessionInfo[]): SessionInfo[] => {
+    const archivedRoots = rootGroup
+      .filter((session) => session.archived === true)
+      .map((session, sourceIndex) => ({
+        session,
+        sourceIndex,
+        archiveTimestamp: archiveFamilyTimestamp(session, childrenByPath),
+      }))
+      .sort((a, b) => {
+        if (a.archiveTimestamp === undefined && b.archiveTimestamp === undefined) return a.sourceIndex - b.sourceIndex;
+        if (a.archiveTimestamp === undefined) return 1;
+        if (b.archiveTimestamp === undefined) return -1;
+        const dateDifference = b.archiveTimestamp - a.archiveTimestamp;
+        return dateDifference === 0 ? a.sourceIndex - b.sourceIndex : dateDifference;
+      })
+      .map(({ session }) => session);
+    let archivedIndex = 0;
+    return rootGroup.map((session) => {
+      if (session.archived !== true) return session;
+      const replacement = archivedRoots[archivedIndex];
+      archivedIndex += 1;
+      return replacement ?? session;
+    });
+  };
+  const pinnedRootCount = roots.filter((session) => session.pinned === true).length;
+  return [
+    ...sortArchivedRoots(orderedRoots.slice(0, pinnedRootCount)),
+    ...sortArchivedRoots(orderedRoots.slice(pinnedRootCount)),
+  ];
+}
+
+function archiveFamilyTimestamp(
+  root: SessionInfo,
+  childrenByPath: ReadonlyMap<string, readonly SessionInfo[]>,
+): number | undefined {
+  let latest = archivedTimestamp(root.archivedAt);
+  const pending = [root.path];
+  const visited = new Set<string>();
+  while (pending.length > 0) {
+    const path = pending.pop();
+    if (path === undefined || visited.has(path)) continue;
+    visited.add(path);
+    for (const child of childrenByPath.get(path) ?? []) {
+      const childTimestamp = archivedTimestamp(child.archivedAt);
+      if (childTimestamp !== undefined && (latest === undefined || childTimestamp > latest)) latest = childTimestamp;
+      pending.push(child.path);
+    }
+  }
+  return latest;
+}
+
+function archivedTimestamp(value: string | undefined): number | undefined {
+  const timestamp = Date.parse(value ?? "");
+  return Number.isNaN(timestamp) ? undefined : timestamp;
 }
