@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.36.0
+
+### Minor Changes
+
+- ec23d98: Add automatic session naming controls to Settings for the selected local or supported remote machine. Configure the title instruction and length limit for new automatic title attempts without restarting the session daemon. Existing names stay unchanged.
+
 ## 1.35.2
 
 ### Patch Changes
