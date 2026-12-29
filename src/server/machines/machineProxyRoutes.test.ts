@@ -18,7 +18,7 @@ import {
 } from "../../shared/federatedRoutes.js";
 import { proxySessionDaemonRequest, type SessionProxyDaemon } from "../sessiond/sessionProxyRoutes.js";
 import { registerMachineRoutes } from "./machineRoutes.js";
-import { RemoteMachineClient, type MachineClient, type MachineJsonResponse, type MachineRequestOptions } from "./machineClient.js";
+import { RemoteMachineClient, RemoteMachineRequestError, type MachineClient, type MachineJsonResponse, type MachineRequestOptions } from "./machineClient.js";
 import { proxyMachineHttpRequest, registerMachineProxyRoutes } from "./machineProxyRoutes.js";
 import { MachineService } from "./machineService.js";
 import { MachineStore } from "./machineStore.js";
@@ -70,6 +70,126 @@ describe("machine proxy selected-machine config route", () => {
     expect(body.config).not.toHaveProperty("host");
     expect(body.config).not.toHaveProperty("port");
     expect(body.config).not.toHaveProperty("shortcuts");
+  });
+
+  it.each([{}, { prompt: "Use Chinese" }, { maxLength: 12 }, { prompt: "Use Chinese", maxLength: 12 }])("forwards one exact naming replacement %j to the remote local alias", async (sessionNaming) => {
+    const upstream = configResponseBody();
+    upstream.config = { host: "127.0.0.1", sessionNaming };
+    upstream.effectiveConfig = { host: "127.0.0.1", sessionNaming };
+    const requestJson = vi.fn<MachineClient["requestJson"]>(() => Promise.resolve({
+      statusCode: 200,
+      headers: { "content-type": "application/json", "set-cookie": "secret=1" },
+      body: upstream,
+    }));
+    const machines = new MachineService();
+    vi.spyOn(machines, "remoteTarget").mockResolvedValue({ machine: machineRecord(), client: fakeMachineClient({ requestJson }) });
+    app = Fastify({ logger: false });
+    await app.register(fastifyWebsocket);
+    registerMachineProxyRoutes(app, machines);
+
+    const response = await app.inject({ method: "PUT", url: "/api/machines/remote-a/config", payload: { config: { sessionNaming } } });
+
+    expect(response.statusCode).toBe(200);
+    expect(requestJson).toHaveBeenCalledOnce();
+    expect(requestJson.mock.calls[0]?.slice(0, 3)).toEqual(["PUT", "/api/machines/local/config", { config: { sessionNaming } }]);
+    expect(requestJson.mock.calls[0]?.[3]?.signal).toBeUndefined();
+    expect(response.json<PiWebUiConfigResponse>().config).toEqual({ sessionNaming });
+    expect(response.json<PiWebUiConfigResponse>().effectiveConfig).toEqual({ sessionNaming });
+    expect(response.headers["set-cookie"]).toBeUndefined();
+  });
+
+  it("reads naming from the remote local alias with reply-owned cancellation", async () => {
+    const upstream = configResponseBody();
+    upstream.config = { host: "127.0.0.1", sessionNaming: { prompt: "Use Chinese" } };
+    upstream.effectiveConfig = { host: "127.0.0.1", sessionNaming: { maxLength: 20 } };
+    const requestJson = vi.fn<MachineClient["requestJson"]>(() => Promise.resolve({ statusCode: 200, headers: {}, body: upstream }));
+    const machines = new MachineService();
+    vi.spyOn(machines, "remoteTarget").mockResolvedValue({ machine: machineRecord(), client: fakeMachineClient({ requestJson }) });
+    app = Fastify({ logger: false });
+    await app.register(fastifyWebsocket);
+    registerMachineProxyRoutes(app, machines);
+
+    const response = await app.inject({ method: "GET", url: "/api/machines/remote-a/config" });
+
+    expect(response.statusCode).toBe(200);
+    expect(requestJson.mock.calls[0]?.slice(0, 3)).toEqual(["GET", "/api/machines/local/config", undefined]);
+    expect(requestJson.mock.calls[0]?.[3]?.signal).toBeInstanceOf(AbortSignal);
+    expect(response.json<PiWebUiConfigResponse>().config).toEqual({ sessionNaming: { prompt: "Use Chinese" } });
+    expect(response.json<PiWebUiConfigResponse>().effectiveConfig).toEqual({ sessionNaming: { maxLength: 20 } });
+  });
+
+  it.each(["config", "effectiveConfig"] as const)("rejects malformed remote naming in %s", async (projection) => {
+    const body = { ...configResponseBody(), [projection]: { sessionNaming: { maxLength: "12" } } };
+    const requestJson = vi.fn<MachineClient["requestJson"]>(() => Promise.resolve({ statusCode: 200, headers: {}, body }));
+    const machines = new MachineService();
+    vi.spyOn(machines, "remoteTarget").mockResolvedValue({ machine: machineRecord(), client: fakeMachineClient({ requestJson }) });
+    app = Fastify({ logger: false });
+    await app.register(fastifyWebsocket);
+    registerMachineProxyRoutes(app, machines);
+
+    const response = await app.inject({ method: "GET", url: "/api/machines/remote-a/config" });
+
+    expect(response.statusCode).toBe(502);
+    expect(response.json()).toMatchObject({
+      error: "Remote machine unavailable",
+      machineId: "remote-a",
+      statusCode: 502,
+      detail: "PI WEBUI config sessionNaming.maxLength must be an integer between 1 and 120: Remote machine config response",
+    });
+  });
+
+  it.each([{ maxLength: "12" }, { prompt: " " }, { future: true }])("rejects incoming invalid naming before forwarding %j", async (sessionNaming) => {
+    const requestJson = vi.fn<MachineClient["requestJson"]>();
+    const machines = new MachineService();
+    vi.spyOn(machines, "remoteTarget").mockResolvedValue({ machine: machineRecord(), client: fakeMachineClient({ requestJson }) });
+    app = Fastify({ logger: false });
+    await app.register(fastifyWebsocket);
+    registerMachineProxyRoutes(app, machines);
+
+    const response = await app.inject({ method: "PUT", url: "/api/machines/remote-a/config", payload: { config: { sessionNaming } } });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json<{ error: string }>().error).toMatch(/^PI WEBUI selected-machine config sessionNaming/u);
+    expect(requestJson).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { error: new RemoteMachineRequestError("test timeout", 504), statusCode: 504, label: "Remote machine timeout" },
+    { error: new RemoteMachineRequestError("test unavailable", 502), statusCode: 502, label: "Remote machine unavailable" },
+  ])("maps remote config transport errors to $label", async ({ error, statusCode, label }) => {
+    const requestJson = vi.fn<MachineClient["requestJson"]>(() => Promise.reject(error));
+    const machines = new MachineService();
+    vi.spyOn(machines, "remoteTarget").mockResolvedValue({ machine: machineRecord(), client: fakeMachineClient({ requestJson }) });
+    app = Fastify({ logger: false });
+    await app.register(fastifyWebsocket);
+    registerMachineProxyRoutes(app, machines);
+
+    const response = await app.inject({ method: "GET", url: "/api/machines/remote-a/config" });
+
+    expect(response.statusCode).toBe(statusCode);
+    expect(response.json()).toMatchObject({ error: label, machineId: "remote-a", statusCode, detail: error.message });
+    expect(requestJson).toHaveBeenCalledOnce();
+  });
+
+  it("passes through a non-success remote config response with safe headers", async () => {
+    const requestJson = vi.fn<MachineClient["requestJson"]>(() => Promise.resolve({
+      statusCode: 409,
+      headers: { "content-type": "application/json", "set-cookie": "secret=1" },
+      body: { error: "remote validation" },
+    }));
+    const machines = new MachineService();
+    vi.spyOn(machines, "remoteTarget").mockResolvedValue({ machine: machineRecord(), client: fakeMachineClient({ requestJson }) });
+    app = Fastify({ logger: false });
+    await app.register(fastifyWebsocket);
+    registerMachineProxyRoutes(app, machines);
+
+    const response = await app.inject({ method: "GET", url: "/api/machines/remote-a/config" });
+
+    expect(response.statusCode).toBe(409);
+    expect(response.json()).toEqual({ error: "remote validation" });
+    expect(response.headers["content-type"]).toContain("application/json");
+    expect(response.headers["set-cookie"]).toBeUndefined();
+    expect(requestJson).toHaveBeenCalledOnce();
   });
 });
 
@@ -178,7 +298,7 @@ describe("machine proxy remote read cancellation", () => {
       REMOTE_MACHINE_ID,
       "PUT",
       `/api/machines/${REMOTE_MACHINE_ID}/config`,
-      { config: { maxUploadBytes: 1024 } },
+      { config: { sessionNaming: {} } },
       undefined,
       putHarness.reply,
     );
@@ -189,6 +309,7 @@ describe("machine proxy remote read cancellation", () => {
     putWrite.resolve(configResponseBody());
 
     await expect(putPending).resolves.toBe(putHarness.reply);
+    expect(putWrite.body()).toEqual({ config: { sessionNaming: {} } });
     expect(putHarness.writes).toHaveLength(1);
     expect(putHarness.writes[0]?.statusCode).toBe(200);
   });
@@ -676,18 +797,21 @@ interface DeferredConfigJson {
   readonly client: MachineClient;
   readonly started: Started;
   options(): MachineRequestOptions | undefined;
+  body(): unknown;
   abortPendingRead(): void;
   resolve(body: PiWebUiConfigResponse): void;
 }
 
 function deferredConfigJson(): DeferredConfigJson {
   let captured: MachineRequestOptions | undefined;
+  let capturedBody: unknown;
   let fail: ((error: Error) => void) | undefined;
   let finish: ((value: MachineJsonResponse) => void) | undefined;
   const started = startedSignal();
   const client = fakeMachineClient({
-    requestJson: (_method, _path, _body, options) => new Promise<MachineJsonResponse>((resolve, reject) => {
+    requestJson: (_method, _path, body, options) => new Promise<MachineJsonResponse>((resolve, reject) => {
       captured = options;
+      capturedBody = body;
       fail = reject;
       finish = resolve;
       options?.signal?.addEventListener("abort", () => {
@@ -700,6 +824,7 @@ function deferredConfigJson(): DeferredConfigJson {
     client,
     started,
     options: () => captured,
+    body: () => capturedBody,
     abortPendingRead: () => { fail?.(new Error("the read should already have been cancelled")); },
     resolve: (body) => { finish?.({ statusCode: 200, headers: { "content-type": "application/json" }, body }); },
   };
