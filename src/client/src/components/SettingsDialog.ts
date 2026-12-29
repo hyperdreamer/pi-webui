@@ -713,6 +713,7 @@ export class SettingsDialog extends LitElement {
       if (generation !== this.sessiondTargetGeneration || !this.isCurrentSettingsTarget(target)) return;
       this.sessiondLoadRequestSeq += 1;
       this.sessiondLoading = false;
+      this.sessiondError = "";
       this.sessiondConfigResponse = response;
       this.sessiondConfigTargetId = target.id;
       if (target.kind === "local" && this.configResponse !== undefined) {

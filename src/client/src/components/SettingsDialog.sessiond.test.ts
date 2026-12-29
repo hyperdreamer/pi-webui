@@ -452,6 +452,51 @@ describe("settings-dialog session daemon machine targeting", () => {
     }
   });
 
+  it("clears a reload error when a pending naming save succeeds", async () => {
+    stubWindowTimers();
+    const read = deferred<PiWebUiConfigResponse>();
+    const write = deferred<PiWebUiConfigResponse>();
+    vi.spyOn(configApi, "config").mockReturnValue(read.promise);
+    vi.spyOn(configApi, "saveConfig").mockReturnValue(write.promise);
+    const dialog = new SettingsDialog();
+    dialog.machine = remoteMachine;
+    dialog.machineRuntime = namingRuntime();
+    const current = configResponse({ sessionNaming: { maxLength: 12 } });
+    const committed = configResponse({ sessionNaming: { maxLength: 20 } });
+    setDialogProperty(dialog, "sessiondConfigResponse", current);
+    setDialogProperty(dialog, "sessiondConfigTargetId", remoteMachine.id);
+
+    const saving = callDialogPromise(dialog, "saveSessiondConfig", { sessionNaming: { maxLength: 20 } });
+    const reloading = callDialogPromise(dialog, "reloadSessiondState");
+
+    try {
+      expect(getDialogProperty(dialog, "saving")).toBe(true);
+      expect(getDialogProperty(dialog, "sessiondLoading")).toBe(true);
+      read.reject(new Error("Remote machine unavailable"));
+      await reloading;
+
+      expect(getDialogProperty(dialog, "sessiondConfigResponse")).toBe(current);
+      expect(getDialogProperty(dialog, "sessiondError")).toBe("Failed to load session-daemon config from Lab Mac (remote machine): Could not reach Lab Mac for selected-machine settings. Check the machine connection and try again.");
+      expect(getDialogProperty(dialog, "savedMessage")).toBe("");
+      expect(getDialogProperty(dialog, "sessiondLoading")).toBe(false);
+      expect(getDialogProperty(dialog, "saving")).toBe(true);
+
+      write.resolve(committed);
+      await saving;
+
+      expect(getDialogProperty(dialog, "sessiondConfigResponse")).toBe(committed);
+      expect(getDialogProperty(dialog, "sessiondConfigTargetId")).toBe(remoteMachine.id);
+      expect(getDialogProperty(dialog, "sessiondError")).toBe("");
+      expect(getDialogProperty(dialog, "savedMessage")).toBe(namingSavedMessage);
+      expect(getDialogProperty(dialog, "sessiondLoading")).toBe(false);
+      expect(getDialogProperty(dialog, "saving")).toBe(false);
+    } finally {
+      read.resolve(current);
+      write.resolve(committed);
+      await Promise.all([reloading, saving]);
+    }
+  });
+
   it.each(["success", "failure"] as const)("suppresses an earlier A visit load %s", async (outcome) => {
     const pending = deferred<PiWebUiConfigResponse>();
     vi.spyOn(configApi, "config").mockReturnValue(pending.promise);
