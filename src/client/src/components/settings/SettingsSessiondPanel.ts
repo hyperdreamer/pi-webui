@@ -5,6 +5,15 @@ import "./SettingsPanelFrame";
 import type { SettingsNotice } from "./SettingsPanelFrame";
 import { agentProfileConfigPatchFromDraft, agentProfileDraftFromConfig, agentProfileDraftMatchesConfig, emptyAgentProfileConfigDraft, type AgentProfileConfigDraft } from "./settingsConfigDraft";
 import type { AgentProfileSettingsSupport } from "./settingsMachineTarget";
+import {
+  emptySessionNamingConfigDraft,
+  sessionNamingConfigPatchFromDraft,
+  sessionNamingDraftFromConfig,
+  sessionNamingDraftMatchesConfig,
+  SESSION_NAMING_PLACEHOLDERS,
+  type SessionNamingConfigDraft,
+  type SessionNamingSettingsSupport,
+} from "./settingsSessionNaming";
 import { activationState, agentDirFieldOverridden, agentProfileActivationState, coherenceWarning, coherenceWarningMessage, spawnSessionsConfigPatch, subsessionsConfigPatch, type SessiondActivationState } from "./settingsSessiondConfig";
 
 @customElement("settings-sessiond-panel")
@@ -15,6 +24,8 @@ export class SettingsSessiondPanel extends LitElement {
   @property() error = "";
   @property() savedMessage = "";
   @property() targetLabel = "local (local gateway)";
+  @property() targetId = "local";
+  @property({ attribute: false }) namingSupport: SessionNamingSettingsSupport = { state: "unknown" };
   @property({ attribute: false }) activeAgentProfile: ActiveAgentProfileDescriptor | undefined;
   @property({ attribute: false }) sessiondListener: PiWebUiSessiondListenerDescriptor | undefined;
   @property({ attribute: false }) agentProfileSupport: AgentProfileSettingsSupport = { state: "supported" };
@@ -23,19 +34,39 @@ export class SettingsSessiondPanel extends LitElement {
   @state() private agentDraft: AgentProfileConfigDraft = emptyAgentProfileConfigDraft();
   @state() private agentDraftDirty = false;
   @state() private agentLocalError = "";
+  @state() private namingDraft: SessionNamingConfigDraft = emptySessionNamingConfigDraft();
+  @state() private namingDraftDirty = false;
+  @state() private namingLocalError = "";
 
   protected override willUpdate(changed: PropertyValues<this>): void {
-    if (!changed.has("configResponse")) return;
+    if (changed.has("configResponse")) {
+      if (this.configResponse === undefined) {
+        this.agentDraft = emptyAgentProfileConfigDraft();
+        this.agentDraftDirty = false;
+        this.agentLocalError = "";
+      } else if (!this.agentDraftDirty || agentProfileDraftMatchesConfig(this.agentDraft, this.configResponse.config)) {
+        this.agentDraft = agentProfileDraftFromConfig(this.configResponse.config);
+        this.agentDraftDirty = false;
+        this.agentLocalError = "";
+      }
+    }
+    if (changed.has("targetId")) {
+      this.namingDraft = emptySessionNamingConfigDraft();
+      this.namingDraftDirty = false;
+      this.namingLocalError = "";
+    }
+    if (!changed.has("configResponse") && !changed.has("targetId") && !changed.has("namingSupport")) return;
     if (this.configResponse === undefined) {
-      this.agentDraft = emptyAgentProfileConfigDraft();
-      this.agentDraftDirty = false;
-      this.agentLocalError = "";
+      this.namingDraft = emptySessionNamingConfigDraft();
+      this.namingDraftDirty = false;
+      this.namingLocalError = "";
       return;
     }
-    if (!this.agentDraftDirty || agentProfileDraftMatchesConfig(this.agentDraft, this.configResponse.config)) {
-      this.agentDraft = agentProfileDraftFromConfig(this.configResponse.config);
-      this.agentDraftDirty = false;
-      this.agentLocalError = "";
+    if (this.namingSupport.state !== "supported") return;
+    if (!this.namingDraftDirty || sessionNamingDraftMatchesConfig(this.namingDraft, this.configResponse.config.sessionNaming)) {
+      this.namingDraft = sessionNamingDraftFromConfig(this.configResponse.config.sessionNaming);
+      this.namingDraftDirty = false;
+      this.namingLocalError = "";
     }
   }
 
@@ -73,6 +104,43 @@ export class SettingsSessiondPanel extends LitElement {
             <span>Config file</span>
             <code>${config.path}</code>
           </div>
+          <form class="naming-form" aria-label="Automatic session naming" @submit=${(event: Event) => { void this.saveSessionNaming(event); }}>
+            <h3>Automatic session naming</h3>
+            <p>These settings are machine-global on ${this.targetLabel} and apply to new automatic titles.</p>
+            ${this.namingSupport.state === "supported" ? null : html`<p class="naming-support-message">${this.namingSupport.message ?? "Automatic session naming support could not be verified for this machine."}</p>`}
+            <label class="field" for="session-naming-prompt">
+              <span class="field-heading">Title instruction</span>
+              <textarea
+                id="session-naming-prompt"
+                class="text-input"
+                rows="4"
+                .value=${this.namingDraft.prompt}
+                .placeholder=${SESSION_NAMING_PLACEHOLDERS.prompt}
+                ?disabled=${this.loading || this.saving || this.namingSupport.state !== "supported"}
+                @input=${(event: Event) => { this.updateNamingDraft({ prompt: inputValue(event) }); }}
+              ></textarea>
+              <small>Optional. Leave empty to use the built-in instruction. At most 2,000 characters, measured in UTF-16 code units after trimming.</small>
+            </label>
+            <label class="field" for="session-naming-max-length">
+              <span class="field-heading">Maximum title length</span>
+              <input
+                id="session-naming-max-length"
+                class="text-input"
+                type="text"
+                inputmode="numeric"
+                .value=${this.namingDraft.maxLength}
+                .placeholder=${SESSION_NAMING_PLACEHOLDERS.maxLength}
+                ?disabled=${this.loading || this.saving || this.namingSupport.state !== "supported"}
+                @input=${(event: Event) => { this.updateNamingDraft({ maxLength: inputValue(event) }); }}
+              >
+              <small>Optional integer from 1 through 120 Unicode code points. Leave empty to use the default of 60.</small>
+            </label>
+            <p>The instruction is a request to the title model. A requested language, separator, prefix, punctuation style, or output format is not guaranteed.</p>
+            <p>Automatic title attempts started after saving use these settings without restarting the session daemon. Existing names stay unchanged. An attempt already in flight retains the settings captured when it began.</p>
+            <footer class="form-actions">
+              <button class="primary" type="submit" ?disabled=${this.loading || this.saving || this.namingSupport.state !== "supported"}>Save naming settings</button>
+            </footer>
+          </form>
           <section class="listener-card" aria-label="Session daemon listener summary">
             <h3>Listener</h3>
             <dl>
@@ -203,7 +271,7 @@ export class SettingsSessiondPanel extends LitElement {
 
   private panelNotices(config: PiWebUiConfigResponse | undefined): readonly SettingsNotice[] {
     return sessiondPanelNotices(config, {
-      error: this.agentLocalError || this.error,
+      error: [this.namingLocalError, this.agentLocalError, this.error].filter((message) => message !== "").join("\n"),
       savedMessage: this.savedMessage,
       activeProfile: this.activeAgentProfile,
       targetLabel: this.targetLabel,
@@ -231,6 +299,24 @@ export class SettingsSessiondPanel extends LitElement {
     this.agentLocalError = "";
   }
 
+  private updateNamingDraft(patch: Partial<SessionNamingConfigDraft>): void {
+    this.namingDraft = { ...this.namingDraft, ...patch };
+    this.namingDraftDirty = true;
+    this.namingLocalError = "";
+  }
+
+  private async saveSessionNaming(event: Event): Promise<void> {
+    event.preventDefault();
+    if (this.loading || this.saving || this.configResponse === undefined || this.namingSupport.state !== "supported") return;
+    this.namingLocalError = "";
+    try {
+      const patch = sessionNamingConfigPatchFromDraft(this.namingDraft);
+      await this.onSave?.(patch);
+    } catch (error) {
+      this.namingLocalError = errorMessage(error);
+    }
+  }
+
   private async toggleSpawnSessions(event: Event): Promise<void> {
     const enabled = event.target instanceof HTMLInputElement && event.target.checked;
     await this.onSave?.(spawnSessionsConfigPatch(enabled));
@@ -244,13 +330,16 @@ export class SettingsSessiondPanel extends LitElement {
   static override styles = css`
     :host { display: block; }
     h3 { margin: 0; font-size: 13px; line-height: 1.3; }
-    button, input { font: inherit; }
+    button, input, textarea { font: inherit; }
     button { border: 1px solid var(--pi-border); border-radius: 8px; background: var(--pi-surface); color: var(--pi-text); padding: 7px 9px; cursor: pointer; }
     button:disabled { opacity: .55; cursor: not-allowed; }
     .loading-card, .config-path-card, .effective-card, .listener-card, .profile-support-message { border: 1px solid var(--pi-border); border-radius: 10px; background: var(--pi-surface); padding: 12px; }
     .loading-card { color: var(--pi-muted); }
     .config-path-card { display: grid; gap: 5px; }
     .profile-form { display: grid; gap: 14px; }
+    .naming-form { display: grid; gap: 14px; padding: 12px; border-radius: 10px; border: 1px solid var(--pi-border); background: var(--pi-surface); min-width: 0; }
+    .naming-form p { margin: 0; line-height: 1.45; color: var(--pi-muted); }
+    .naming-form textarea { resize: vertical; }
     .profile-support-message { color: var(--pi-muted); line-height: 1.45; }
     .form-actions { display: flex; justify-content: flex-end; }
     .primary { border-color: var(--pi-accent); background: var(--pi-accent); color: var(--pi-accent-contrast); }
@@ -307,7 +396,7 @@ function profileActivationLabel(state: ReturnType<typeof agentProfileActivationS
 }
 
 function inputValue(event: Event): string {
-  return event.target instanceof HTMLInputElement ? event.target.value : "";
+  return event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement ? event.target.value : "";
 }
 
 function errorMessage(error: unknown): string {
@@ -315,7 +404,7 @@ function errorMessage(error: unknown): string {
 }
 
 export function sessiondDescription(targetLabel: string): string {
-  return `Select the Pi-compatible agent profile and companion CLI for ${targetLabel}. Changes are saved immediately but only take effect after the session daemon on that machine restarts.`;
+  return `Configure the Pi-compatible agent profile, session tools, and automatic session naming for ${targetLabel}. Profile, session tool, and listener changes keep their existing restart requirements. Automatic naming changes apply to new title attempts without restarting the session daemon.`;
 }
 
 export interface SessiondPanelNoticeContext {

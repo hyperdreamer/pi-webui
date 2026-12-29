@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadPiWebUiConfig } from "../config.js";
+import { sessionNamingConfigPatchFromDraft, sessionNamingDraftFromConfig } from "../client/src/components/settings/settingsSessionNaming.js";
 import { PiWebUiConfigMutationBusyError } from "../configMutationCoordinator.js";
 import { createFilePiWebUiConfigService, parsePiWebUiConfigResponseBody, parseSelectedMachineConfigRequest, piWebUiConfigResponseFromSnapshot, redactSpeechInputConfigResponse, registerConfigRoutes, registerLocalMachineConfigRoutes, type PiWebUiConfigService } from "./configRoutes.js";
 import type { PiWebUiConfigResponse, PiWebUiSpeechInputConfig, PiWebUiConfigValues } from "../shared/apiTypes.js";
@@ -316,6 +317,212 @@ describe("config routes", () => {
     expect(response.json<{ error: string }>().error).toContain("PI WEBUI selected-machine config key is not allowed: sessiond");
     expect(service.update).not.toHaveBeenCalled();
     expect(() => parseSelectedMachineConfigRequest({ sessiond: { host: "0.0.0.0" } })).toThrow("PI WEBUI selected-machine config key is not allowed: sessiond");
+  });
+});
+
+describe("config route sessionNaming", () => {
+  it.each([{}, { prompt: "Use Chinese" }, { maxLength: 12 }, { prompt: "Use Chinese", maxLength: 12 }])(
+    "round-trips local selected-machine naming %j",
+    async (sessionNaming) => {
+      savedConfig = { ...fullConfig(), sessiond: { port: 8810 }, sessionNaming };
+      const get = await app.inject({ method: "GET", url: "/api/machines/local/config" });
+
+      expect(get.statusCode).toBe(200);
+      expect(get.json<PiWebUiConfigResponse>().config.sessionNaming).toEqual(sessionNaming);
+      expect(get.json<PiWebUiConfigResponse>().effectiveConfig.sessionNaming).toEqual(sessionNaming);
+
+      const put = await app.inject({
+        method: "PUT",
+        url: "/api/machines/local/config",
+        payload: { config: { sessionNaming } },
+      });
+
+      expect(put.statusCode).toBe(200);
+      expect(savedConfig).toEqual({ ...fullConfig(), sessiond: { port: 8810 }, sessionNaming });
+      const body = put.json<PiWebUiConfigResponse>();
+      expect(body.config.sessionNaming).toEqual(sessionNaming);
+      expect(body.effectiveConfig.sessionNaming).toEqual(sessionNaming);
+      expect(body.config.sessiond).toEqual({ port: 8810 });
+      expect(body.effectiveConfig.sessiond).toEqual({ port: 8810 });
+    },
+  );
+
+  it.each([{ prompt: "new" }, { maxLength: 20 }, {}])(
+    "replaces the whole naming subtree with %j",
+    async (replacement) => {
+      savedConfig = { ...fullConfig(), sessionNaming: { prompt: "old", maxLength: 12 } };
+
+      const response = await app.inject({
+        method: "PUT",
+        url: "/api/machines/local/config",
+        payload: { config: { sessionNaming: replacement } },
+      });
+
+      expect(response.statusCode).toBe(200);
+      expect(savedConfig).toEqual({ ...fullConfig(), sessionNaming: replacement });
+      expect(response.json<PiWebUiConfigResponse>().config.sessionNaming).toEqual(replacement);
+      expect(response.json<PiWebUiConfigResponse>().effectiveConfig.sessionNaming).toEqual(replacement);
+      expect(service.write).not.toHaveBeenCalled();
+      expect(service.update).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([
+    { cleared: "prompt" as const, expected: { maxLength: 12 } },
+    { cleared: "maxLength" as const, expected: { prompt: "Use Chinese" } },
+  ])("preserves the sibling when the helper clears $cleared", async ({ cleared, expected }) => {
+    savedConfig = { ...fullConfig(), sessionNaming: { prompt: "Use Chinese", maxLength: 12 } };
+    const draft = sessionNamingDraftFromConfig(savedConfig.sessionNaming);
+    draft[cleared] = "";
+    const patch = sessionNamingConfigPatchFromDraft(draft);
+
+    const response = await app.inject({
+      method: "PUT",
+      url: "/api/machines/local/config",
+      payload: { config: patch },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(savedConfig.sessionNaming).toEqual(expected);
+    expect(response.json<PiWebUiConfigResponse>().config.sessionNaming).toEqual(expected);
+    expect(response.json<PiWebUiConfigResponse>().effectiveConfig.sessionNaming).toEqual(expected);
+  });
+
+  it("retains complete naming in both projections after an unrelated selected-machine update", async () => {
+    const sessionNaming = { prompt: "Use Chinese", maxLength: 12 };
+    savedConfig = { ...fullConfig(), sessiond: { port: 8810 }, sessionNaming };
+
+    const response = await app.inject({
+      method: "PUT",
+      url: "/api/machines/local/config",
+      payload: { config: { spawnSessions: true } },
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(savedConfig).toEqual({ ...fullConfig(), sessiond: { port: 8810 }, sessionNaming, spawnSessions: true });
+    const body = response.json<PiWebUiConfigResponse>();
+    expect(body.config.sessionNaming).toEqual(sessionNaming);
+    expect(body.effectiveConfig.sessionNaming).toEqual(sessionNaming);
+    expect(body.config.sessiond).toEqual({ port: 8810 });
+    expect(body.effectiveConfig.sessiond).toEqual({ port: 8810 });
+  });
+
+  it.each([
+    null,
+    [],
+    "x",
+    { future: true },
+    { prompt: " " },
+    { prompt: 1 },
+    { prompt: "x".repeat(2001) },
+    { maxLength: "12" },
+    { maxLength: 0 },
+    { maxLength: 1.5 },
+    { maxLength: 121 },
+  ].map((value, index) => ({ value, index })))("rejects naming route case $index before either mutation", async ({ value }) => {
+    const response = await app.inject({
+      method: "PUT",
+      url: "/api/machines/local/config",
+      payload: { config: { sessionNaming: value } },
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json<{ error: string }>().error).toMatch(/^PI WEBUI selected-machine config sessionNaming/u);
+    expect(service.update).not.toHaveBeenCalled();
+    expect(service.write).not.toHaveBeenCalled();
+  });
+
+  it("accepts naming on the generic route without altering its replacement semantics", async () => {
+    savedConfig = { port: 8808, spawnSessions: true };
+
+    const update = await app.inject({
+      method: "PUT",
+      url: "/api/config",
+      payload: { config: { sessionNaming: { prompt: " Use Chinese ", maxLength: 12 } } },
+    });
+
+    expect(update.statusCode).toBe(200);
+    expect(savedConfig).toEqual({ sessionNaming: { prompt: "Use Chinese", maxLength: 12 } });
+    const read = await app.inject({ method: "GET", url: "/api/config" });
+    expect(read.statusCode).toBe(200);
+    expect(read.json<PiWebUiConfigResponse>().config.sessionNaming).toEqual(savedConfig.sessionNaming);
+    expect(read.json<PiWebUiConfigResponse>().effectiveConfig.sessionNaming).toEqual(savedConfig.sessionNaming);
+
+    const rejected = await app.inject({
+      method: "PUT",
+      url: "/api/config",
+      payload: { config: { sessionNaming: { maxLength: "12" } } },
+    });
+
+    expect(rejected.statusCode).toBe(400);
+    expect(savedConfig).toEqual({ sessionNaming: { prompt: "Use Chinese", maxLength: 12 } });
+    expect(service.update).toHaveBeenCalledOnce();
+    expect(service.write).not.toHaveBeenCalled();
+  });
+
+  it.each(["config", "effectiveConfig"] as const)("strictly parses naming in server response %s", (projection) => {
+    const value = responseFor({ sessionNaming: { prompt: " Use Chinese ", maxLength: 12 } }, true);
+
+    expect(parsePiWebUiConfigResponseBody(value)[projection].sessionNaming).toEqual({ prompt: "Use Chinese", maxLength: 12 });
+    const malformed = { ...value, [projection]: { sessionNaming: { maxLength: "12" } } };
+    expect(() => parsePiWebUiConfigResponseBody(malformed, "Remote machine config response"))
+      .toThrow("PI WEBUI config sessionNaming.maxLength must be an integer between 1 and 120: Remote machine config response");
+    expect(() => parsePiWebUiConfigResponseBody(malformed))
+      .toThrow(": PI WEBUI config response");
+  });
+
+  it("serves malformed file naming as unset, preserves raw JSON, then explicitly clears it", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "pi-webui-naming-route-"));
+    let fileApp: FastifyInstance | undefined;
+    try {
+      const path = join(directory, "config.json");
+      const env = { PI_WEBUI_CONFIG: path, PI_WEBUI_DATA_DIR: join(directory, "data") };
+      const rawNaming = { maxLength: "12", future: true };
+      writeFileSync(path, JSON.stringify({ port: 8808, future: { enabled: true }, sessionNaming: rawNaming }));
+      fileApp = Fastify({ logger: false });
+      registerLocalMachineConfigRoutes(fileApp, createFilePiWebUiConfigService({ env }));
+
+      const read = await fileApp.inject({ method: "GET", url: "/api/machines/local/config" });
+
+      expect(read.statusCode).toBe(200);
+      const readBody = read.json<PiWebUiConfigResponse>();
+      expect(readBody.config).not.toHaveProperty("sessionNaming");
+      expect(readBody.effectiveConfig).not.toHaveProperty("sessionNaming");
+      expect(readBody).not.toHaveProperty("sessionNamingError");
+
+      const unrelated = await fileApp.inject({
+        method: "PUT",
+        url: "/api/machines/local/config",
+        payload: { config: { spawnSessions: false } },
+      });
+
+      expect(unrelated.statusCode).toBe(200);
+      expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
+        port: 8808, future: { enabled: true }, sessionNaming: rawNaming, spawnSessions: false,
+      });
+
+      const cleared = await fileApp.inject({
+        method: "PUT",
+        url: "/api/machines/local/config",
+        payload: { config: { sessionNaming: {} } },
+      });
+
+      expect(cleared.statusCode).toBe(200);
+      expect(cleared.json<PiWebUiConfigResponse>().config.sessionNaming).toEqual({});
+      expect(cleared.json<PiWebUiConfigResponse>().effectiveConfig.sessionNaming).toEqual({});
+      expect(JSON.parse(readFileSync(path, "utf8"))).toEqual({
+        port: 8808, future: { enabled: true }, sessionNaming: {}, spawnSessions: false,
+      });
+      const reloaded = loadPiWebUiConfig({ env });
+      expect(reloaded.config.sessionNaming).toEqual({});
+      expect(reloaded.sessionNamingError).toBeUndefined();
+    } finally {
+      try {
+        await fileApp?.close();
+      } finally {
+        rmSync(directory, { recursive: true, force: true });
+      }
+    }
   });
 });
 

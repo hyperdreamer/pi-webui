@@ -1,19 +1,12 @@
 import { normalizeContext, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
+import { DEFAULT_SESSION_NAME_MAX_LENGTH, DEFAULT_SESSION_NAME_PROMPT } from "../../shared/sessionNaming.js";
 
 const SESSION_NAME_TIMEOUT_MS = 10_000;
 const SESSION_NAME_MAX_INPUT_CHARS = 4_000;
-export const DEFAULT_SESSION_NAME_MAX_LENGTH = 60;
 const FALLBACK_SESSION_NAME_MAX_WORDS = 6;
 const RELAY_HANDOFF_FIRST_LINE = /^Relay\s+"([^"\n]+)"\s+leg\s+(\d+)\s+begins now\.?\s*(?:\n|$)/;
 
-/**
- * Default title instruction. It names the request's own language so a
- * non-English workspace gets titles it can scan in the words it wrote, while an
- * English workspace keeps English titles.
- */
-export const DEFAULT_SESSION_NAME_PROMPT =
-  "Generate a concise title for a coding-agent chat session. Write the title in the language of the request.";
 /**
  * Appended to every instruction, including a configured one: titles are stored
  * and displayed verbatim, so the model is asked to return a single bare title.

@@ -4,8 +4,9 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_UPLOADS_FOLDER, agentDirEnvSource, agentSessionDirEnvKeys, effectiveAgentConfig, effectivePiWebUiConfig, examplePiWebUiConfig, hasAgentDirEnvOverride, hasAgentSessionDirEnvOverride, loadPiWebUiConfig, maxUploadBytes, parseAllowedOriginsConfig, parseSpeechInputConfig, parseUtilityModelsConfig, replacePiWebUiModelTiers, replacePiWebUiUtilityModels, savePiWebUiConfig, spawnSessionsEnabled, subsessionsEnabled, type PiWebUiConfig, type PiWebUiConfigFileOperations, type SavePiWebUiConfigOptions } from "./config.js";
+import { DEFAULT_MAX_UPLOAD_BYTES, DEFAULT_UPLOADS_FOLDER, agentDirEnvSource, agentSessionDirEnvKeys, effectiveAgentConfig, effectivePiWebUiConfig, examplePiWebUiConfig, hasAgentDirEnvOverride, hasAgentSessionDirEnvOverride, loadPiWebUiConfig, maxUploadBytes, parseAllowedOriginsConfig, parseSessionNamingConfig, parseSpeechInputConfig, parseUtilityModelsConfig, replacePiWebUiModelTiers, replacePiWebUiUtilityModels, savePiWebUiConfig, spawnSessionsEnabled, subsessionsEnabled, type PiWebUiConfig, type PiWebUiConfigFileOperations, type SavePiWebUiConfigOptions } from "./config.js";
 import { UTILITY_MODEL_SESSION_ONLY } from "./shared/apiTypes.js";
+import { SESSION_NAMING_MAX_LENGTH_LIMIT, SESSION_NAMING_PROMPT_MAX_LENGTH } from "./shared/sessionNaming.js";
 import type { UtilityModelSettings, UtilityModelSettingsResponse, UtilityModelSettingsUpdate } from "./shared/apiTypes.js";
 import type { ModelTierLadder } from "./server/sessions/modelTierRegistry.js";
 
@@ -193,6 +194,73 @@ describe("PI WEBUI config persistence", () => {
 
     expect(saved.config.sessionNaming).toEqual(sessionNaming);
     expect(loadPiWebUiConfig(testOptions()).config.sessionNaming).toEqual(sessionNaming);
+  });
+
+  it.each([
+    {}, { prompt: "Use Chinese" }, { maxLength: 1 }, { maxLength: 60 },
+    { maxLength: SESSION_NAMING_MAX_LENGTH_LIMIT },
+    { prompt: "  Use Chinese  ", maxLength: 12 },
+    { prompt: "x".repeat(SESSION_NAMING_PROMPT_MAX_LENGTH), maxLength: 120 },
+    { prompt: "𠮷".repeat(1000) },
+  ])("round-trips naming overrides %j", (input) => {
+    const expected = parseSessionNamingConfig(input, configPath);
+    savePiWebUiConfig({ port: 9000, sessionNaming: input }, testOptions());
+    const loaded = loadPiWebUiConfig(testOptions());
+    expect(loaded.config).toMatchObject({ port: 9000, sessionNaming: expected });
+    expect(loaded.sessionNamingError).toBeUndefined();
+  });
+
+  it.each([
+    null, [], "x", 1, true, { future: true }, { prompt: null },
+    { prompt: 1 }, { prompt: true }, { prompt: [] }, { prompt: {} },
+    { prompt: "" }, { prompt: " \n " }, { prompt: "x".repeat(2001) },
+    { prompt: "𠮷".repeat(1001) }, { maxLength: null }, { maxLength: "12" },
+    { maxLength: true }, { maxLength: [] }, { maxLength: {} },
+    { maxLength: 0 }, { maxLength: -1 }, { maxLength: 1.5 },
+    { maxLength: 121 }, { maxLength: NaN }, { maxLength: Infinity },
+    { maxLength: -Infinity },
+  ].map((value, index) => ({ value, index })))("rejects explicit invalid naming case $index before writing", async ({ value }) => {
+    savePiWebUiConfig({ port: 8808 }, testOptions());
+    const before = await readFile(configPath, "utf8");
+    expect(() => parseSessionNamingConfig(value, configPath))
+      .toThrow(`: ${configPath}`);
+    const config: PiWebUiConfig = {};
+    Object.assign(config, { sessionNaming: value });
+    expect(() => savePiWebUiConfig(config, testOptions())).toThrow("sessionNaming");
+    expect(await readFile(configPath, "utf8")).toBe(before);
+  });
+
+  it("omits undefined naming members in a fresh parsed object", () => {
+    const input = { prompt: undefined, maxLength: undefined };
+    const parsed = parseSessionNamingConfig(input, configPath);
+
+    expect(parsed).toEqual({});
+    expect(parsed).not.toBe(input);
+    expect(parseSessionNamingConfig(input, configPath)).not.toBe(parsed);
+  });
+
+  it("rejects unknown naming keys before validating members", () => {
+    expect(() => parseSessionNamingConfig({ future: true, prompt: 1 }, configPath))
+      .toThrow(`PI WEBUI config sessionNaming contains unknown key "future": ${configPath}`);
+  });
+
+  it("clears malformed naming while preserving unrelated file values", async () => {
+    const raw = { maxLength: "12", future: true };
+    await writeFile(configPath, JSON.stringify({ port: 8808, future: { enabled: true }, sessionNaming: raw }));
+    const malformed = loadPiWebUiConfig(testOptions());
+    expect(malformed.config).not.toHaveProperty("sessionNaming");
+    expect(malformed.sessionNamingError).toContain("sessionNaming");
+    savePiWebUiConfig({ ...malformed.config, port: 9000 }, testOptions());
+    expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual({
+      port: 9000, future: { enabled: true }, sessionNaming: raw,
+    });
+    savePiWebUiConfig({ ...loadPiWebUiConfig(testOptions()).config, sessionNaming: {} }, testOptions());
+    expect(JSON.parse(await readFile(configPath, "utf8"))).toEqual({
+      port: 9000, future: { enabled: true }, sessionNaming: {},
+    });
+    const loaded = loadPiWebUiConfig(testOptions());
+    expect(loaded.config.sessionNaming).toEqual({});
+    expect(loaded.sessionNamingError).toBeUndefined();
   });
 
   it.each([

@@ -1,6 +1,6 @@
 # PI WEBUI configuration reference
 
-PI WEBUI configuration covers the machine-local and project-local settings you usually need: the web/API bind address, trusted development-host settings, UI preferences, plugin enablement, file-explorer path access, manual upload defaults, upload limits, Pi-compatible agent profiles and companion CLIs, and session-daemon tools.
+PI WEBUI configuration covers the machine-local and project-local settings you usually need: the web/API bind address, trusted development-host settings, UI preferences, plugin enablement, file-explorer path access, manual upload defaults, upload limits, Pi-compatible agent profiles and companion CLIs, session-daemon tools, and automatic session naming.
 
 This file is the markdown reference for agents and package consumers. The website page is <https://pi-webui.dev/config>.
 
@@ -11,7 +11,7 @@ PI WEBUI uses two config files:
 - **Global PI WEBUI config:** `$PI_WEBUI_CONFIG`, or `$XDG_CONFIG_HOME/pi-webui/config.json`, or `~/.config/pi-webui/config.json`.
 - **Project-local PI WEBUI config:** `<project>/.pi-webui/config.json` for commit-able project settings.
 
-Each PI WEBUI machine has its own config. When using Fleet/machine federation, Settings uses the selected machine for config that affects work running there: the Pi-compatible agent profile and companion CLI, session daemon tools, model tier routing ladder, utility model routing, PI WEBUI plugin enablement, external path access, and upload defaults. Gateway/browser-only settings stay local to the gateway: keyboard shortcuts, speech input (dictation), remote machine registry/tokens, and gateway host/port/allowed-hosts. Remote servers that do not advertise selected-machine settings support report those settings as unavailable instead of silently falling back to the gateway.
+Each PI WEBUI machine has its own config. When using Fleet/machine federation, Settings uses the selected machine for config that affects work running there: the Pi-compatible agent profile and companion CLI, session daemon tools, model tier routing ladder, utility model routing, automatic session naming, PI WEBUI plugin enablement, external path access, and upload defaults. Gateway/browser-only settings stay local to the gateway: keyboard shortcuts, speech input (dictation), remote machine registry/tokens, and gateway host/port/allowed-hosts. Remote servers that do not advertise selected-machine settings support report those settings as unavailable instead of silently falling back to the gateway.
 
 Pi package settings are separate from PI WEBUI config. They live in Pi's package-manager settings on the target machine and are managed by Pi (`pi install`, `pi remove`, `pi update`) or **Settings → Pi packages**. In a federated setup, **Settings → Pi packages** targets the currently selected machine. The PI WEBUI `plugins` config key only enables or disables discovered PI WEBUI browser plugins on the machine whose config you are editing; it does not install, remove, or update Pi packages.
 
@@ -68,7 +68,7 @@ Process restarts depend on the key:
 - `agent.command` / `agent.dir` / `spawnSessions` / `subsessions`: restart the session daemon on that machine.
 - `modelTiers`: saved settings apply immediately in **Settings → Model tiers**; validates all six ladder rows atomically.
 - `utilityModels`: saved settings apply immediately in **Settings → Utility models**; existing sessions use updated values on their next utility operation.
-- `sessionNaming`: config-file managed (no Settings card yet), so the shared write coordinator is not involved; stop both services before editing the file, then start them again. The value then applies to the next automatic title; see [Session naming](#session-naming) for the exact trigger.
+- `sessionNaming` changes saved in **Settings → Session daemon** apply to automatic title attempts started after saving without restarting the session daemon. An attempt already in flight retains its captured settings, and existing names stay unchanged. See [Session naming](#session-naming) for defaults and remote support.
 - `tts`: saved voice/rate settings apply to the next utterance; no service restart required.
 - `speechInput`: saved provider, language, transcript-polishing preference, and cloud settings apply to the next dictation run; no service restart required for saves. The already-committed transcript-polishing route and session-daemon service changes require one manual `pi-webui-sessiond.service` restart when this feature is installed or updated because both services adopt the shared config-mutation coordinator.
 - `pathAccess`: applies on the next request; existing file views may need a browser refresh.
@@ -166,7 +166,7 @@ Plugins may own separate project files, such as `.pi-webui/tasks.json` for the b
 
 ## Configuration matrix
 
-Rows with JSON key `—` are runtime-only environment variables, not config-file keys. `Global` means machine-global. In Settings, selected-machine-safe global keys (`pathAccess`, `uploads`, `maxUploadBytes`, `agent`, `spawnSessions`, `subsessions`, `modelTiers`, `utilityModels`, and `plugins`) are edited for the selected machine. The machine-global `allowedOrigins` key is config/API-managed for the selected machine rather than exposed in Settings, while gateway host/port/allowedHosts stay gateway-owned; keyboard shortcuts and machine registry/tokens stay local.
+Rows with JSON key `—` are runtime-only environment variables, not config-file keys. `Global` means machine-global. In Settings, selected-machine-safe global keys (`pathAccess`, `uploads`, `maxUploadBytes`, `agent`, `spawnSessions`, `subsessions`, `modelTiers`, `utilityModels`, `sessionNaming`, and `plugins`) are edited for the selected machine. The machine-global `allowedOrigins` key is config/API-managed for the selected machine rather than exposed in Settings, while gateway host/port/allowedHosts stay gateway-owned; keyboard shortcuts and machine registry/tokens stay local.
 
 | Config | JSON key | Env var | Scope | Project-local behavior | Applies / restart |
 | --- | --- | --- | --- | --- | --- |
@@ -187,7 +187,7 @@ Rows with JSON key `—` are runtime-only environment variables, not config-file
 | Web/API to session daemon URL | `sessiond.url` | `PI_WEBUI_SESSIOND_URL` | Global/web/API | Not supported locally | Restart web/API |
 | Model tier routing ladder | `modelTiers` | — | Global | Not supported locally | Saved settings apply immediately on save; requires remote peer capability `settings.modelTiers` |
 | Utility model routing | `utilityModels` | — | Global | Not supported locally | Saved settings apply immediately on the next utility operation; requires remote peer capability `settings.utilityModels` |
-| Automatic session naming | `sessionNaming.prompt`, `sessionNaming.maxLength` | — | Global | Not supported locally | Manual config-file edit with both services stopped; applies to the next automatic title |
+| Automatic session naming | `sessionNaming.prompt`, `sessionNaming.maxLength` | — | Global | Not supported locally | Settings → Session daemon saves apply to automatic title attempts started after saving, with no daemon restart. Remote editing requires `settings.selectedMachine` and `settings.sessionNaming`. |
 | Local gateway text to speech | `tts` | — | Global | Not supported locally | Next utterance after settings save; no service restart |
 | Speech input (dictation) | `speechInput` | — | Global (gateway) | Not supported locally | Next dictation run after settings save; installing/updating this feature requires one manual session-daemon restart |
 | Plugin enablement/settings and global tasks | `plugins.<id>.enabled`, `plugins.<id>.settings`, `plugins.workspace-tasks.settings.globalTasks` | — | Global | Plugin-owned global settings; Project task catalogs remain in each selected workspace's `.pi-webui/tasks.json` | Reload browser tab / Tasks panel |
@@ -375,17 +375,28 @@ Custom providers can carry optional **TPM** (tokens per minute) and **RPM** (req
 
 ### Session naming
 
-PI WEBUI names a session automatically from its first prompt, using the `lightweight` utility model described in [Utility models](#utility-models). `sessionNaming` changes the instruction and the length limit for that one-off naming call.
+Use the **Automatic session naming** card in **Settings → Session daemon** to configure the selected machine's automatic titles. PI WEBUI names an eligible unnamed session from its first prompt using the `lightweight` utility model described in [Utility models](#utility-models). Existing names stay unchanged.
 
-It is machine-global, stored in `$PI_WEBUI_CONFIG` or `~/.config/pi-webui/config.json`, and edited only in that file: there is no Settings card and no config API, so the shared write coordinator is not involved. Manual config-file edits while either service is running are unsupported; stop both services, edit the file, then start them again.
+`sessionNaming` is machine-global and stored in `$PI_WEBUI_CONFIG` or `~/.config/pi-webui/config.json` on the selected machine. Settings reads and writes that machine through the selected-machine config API and shared write coordinator. Remote editing requires both `settings.selectedMachine` and `settings.sessionNaming`. An older or unverified remote shows selected-machine settings as unavailable for naming. Existing supported profile and session-tool controls keep their own availability rules. There is no naming environment override or project-local naming setting.
 
-- `sessionNaming.prompt` replaces the built-in instruction (at most 2,000 characters). PI WEBUI still appends its “return only the title, with no quotes or punctuation” instruction and normalizes, validates, and shortens the result. A custom prompt can request a language, separator, or prefix such as `修复｜登录超时`, but title-only formatting is not strictly enforced: prose can still be accepted, reduced to its first line, and capped.
-- `sessionNaming.maxLength` caps the stored title at 1–120 Unicode code points. The default is 60. It applies to model-generated titles and to the plain-text fallback; shortening stops at a whitespace boundary when one exists and never splits a surrogate pair.
-- Relay handoff names (`Relay <name> leg N`) are deterministic and ignore `maxLength`. PI WEBUI truncates the relay name by Unicode code point to preserve the complete `leg N` suffix within the fixed 60-code-point title budget. If the prefix and complete suffix leave no room for a relay name, the message is not treated as a deterministic relay handoff.
-- The built-in instruction requests the title in the language of the request, so a Chinese prompt normally gets a Chinese title. Titles are still whatever the utility model returns after validation, so neither the default nor a custom prompt guarantees a specific language; set `prompt` to pin one when it matters.
-- The fallback used when the utility model is unavailable or rejects its answer follows the same limit. For text without spaces it is cut at the first CJK clause mark (`。，、；：！？…`); a script with no such mark keeps its leading token and is shortened by `maxLength`.
-- Effect timing: the value applies to the next automatic title, which happens for a session that is still unnamed and has no messages when it submits its first prompt. A naming attempt already in flight keeps the settings it started with, and sessions that already have a name are never renamed. Rename an existing session with the `n <name>` command.
-- Installing or updating the code that reads this key still requires the usual service restart for the release. Afterwards the key is read on each automatic title, so further edits need no extra restart beyond the file-edit rule above. A malformed `sessionNaming` subtree is reported in the session daemon log and ignored while the rest of the config keeps working; an explicit config write with an invalid value is rejected.
+- **Title instruction** is an optional multiline field. A saved `sessionNaming.prompt` is trimmed, must be nonempty when present in an API payload, and may contain at most 2,000 UTF-16 code units after trimming. Leave the field empty to use the built-in instruction shown below.
+- **Maximum title length** is optional. A saved `sessionNaming.maxLength` must be a numeric integer from 1 through 120 Unicode code points. Leave the field empty to use the default of 60. The cap applies to generated titles and the plain-text fallback, preserves surrogate pairs, and prefers a whitespace boundary when one exists.
+- Empty fields display defaults as placeholders. An untouched save on an unset card sends `{ "sessionNaming": {} }`. Merely displaying the built-in instruction and `60` does not persist them as explicit overrides.
+- Each naming save replaces the complete `sessionNaming` object. Clearing only Title instruction retains the length entered in the other field. Clearing only Maximum title length retains the instruction. Clearing both restores built-in behavior. Direct API callers must send every override they want retained because there is no nested merge.
+- The instruction is a request to the title model. A requested language, separator, prefix, punctuation style, or output format is not guaranteed. PI WEBUI appends `Return only the title, with no quotes or punctuation wrapper.` and retains the existing normalization and title validation.
+- Automatic title attempts started after saving use the saved settings without restarting the session daemon. An attempt already in flight retains the settings captured when it began, including across model fallback candidates. Sessions that already have a name are never renamed. Use the existing `n <name>` command to rename one manually.
+- Automatic naming still requires an unnamed session with no messages, an idle and noncompacting runtime, and a resolved model. Existing active-session, archive, and tree-navigation protections remain in effect.
+- Relay handoff names (`Relay <name> leg N`) remain deterministic and ignore the configured cap. They preserve the complete `leg N` suffix within a fixed 60-code-point budget. When prefix and suffix leave no room for a relay name, normal naming applies.
+- If title models are unavailable or reject their answers, the plain-text fallback keeps the same captured cap. For unspaced text it stops at the first CJK clause mark (`。，、；：！？…`). Without such a mark it keeps the leading token and shortens it to the cap.
+- A malformed persisted `sessionNaming` subtree is omitted from parsed config and appears unset in Settings. It may be logged once by the daemon. An unrelated settings save preserves the raw malformed value. An explicit naming save, including `{ "sessionNaming": {} }`, replaces it. Invalid explicit API values are rejected. The generic response supplies no malformed-data warning to the card.
+
+The built-in title instruction is the following text.
+
+```text
+Generate a concise title for a coding-agent chat session. Write the title in the language of the request.
+```
+
+For example, the following complete override requests concise Chinese titles with a 12-code-point cap.
 
 ```json
 {
@@ -395,6 +406,8 @@ It is machine-global, stored in `$PI_WEBUI_CONFIG` or `~/.config/pi-webui/config
   }
 }
 ```
+
+Ordinary naming saves need no restart. Installing or updating code loaded by the session daemon, including the shared naming constants in this feature, still requires one manual daemon restart. In the split development setup, run `systemctl --user restart pi-webui-sessiond.service` after installing the code. Web/API/UI changes use the existing `pi-webui-ui-dev.service` autoreload or restart path. The separate general rule for manual global-file edits and the listener's file-edit/restart guidance still apply.
 
 ### Model tiers
 

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import type { ActiveAgentProfileDescriptor, PiWebUiConfigResponse, PiWebUiConfigValues, PiWebUiSessiondListenerDescriptor } from "../../api";
 import { agentProfileConfigPatchFromDraft } from "./settingsConfigDraft";
+import { sessionNamingConfigPatchFromDraft } from "./settingsSessionNaming";
 import { activationState, agentDirFieldOverridden, agentProfileActivationState, coherenceWarning, coherenceWarningMessage, mergeSelectedMachineSessiondConfig, spawnSessionsConfigPatch, subsessionsConfigPatch } from "./settingsSessiondConfig";
 
 describe("session daemon settings config helpers", () => {
@@ -94,6 +95,27 @@ describe("session daemon settings config helpers", () => {
         sessiondUrl: false,
       },
     });
+  });
+
+  it.each([{ prompt: "Use Chinese", maxLength: 12 }, {}])("merges local naming %j without dropping gateway fields", (sessionNaming) => {
+    const gateway = configResponse({ host: "127.0.0.1", shortcuts: { "core:view.chat": "mod+1" }, sessionNaming: { prompt: "Old" } });
+    const selected = configResponse({ sessionNaming });
+    const merged = mergeSelectedMachineSessiondConfig(gateway, selected);
+    expect(merged.config).toEqual({ host: "127.0.0.1", shortcuts: { "core:view.chat": "mod+1" }, sessionNaming });
+    expect(merged.effectiveConfig).toEqual(merged.config);
+  });
+
+  it("keeps all daemon draft builders out of listener configuration", () => {
+    const patches = [
+      spawnSessionsConfigPatch(false),
+      subsessionsConfigPatch(true),
+      agentProfileConfigPatchFromDraft({ command: "pi", dir: "/srv/pi" }),
+      sessionNamingConfigPatchFromDraft({ prompt: "Use Chinese", maxLength: "12" }),
+    ];
+    for (const patch of patches) {
+      expect(patch).not.toHaveProperty("sessiond");
+      expect(patch).not.toHaveProperty("sessiondListener");
+    }
   });
 
   it("merges the selected machine listener subtree and override flag", () => {

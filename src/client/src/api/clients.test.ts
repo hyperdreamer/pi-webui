@@ -366,6 +366,28 @@ describe("project pin API", () => {
 });
 
 describe("settings config and plugin APIs", () => {
+  it.each(["local", "remote /?"])("reads saves and clears naming for %s under a nested base", async (machineId) => {
+    vi.stubEnv("BASE_URL", "./");
+    vi.stubGlobal("document", { baseURI: "https://pi.example.test/nested/pi-webui/" });
+    const configured = { sessionNaming: { prompt: "Use Chinese", maxLength: 12 } };
+    const clear = { sessionNaming: {} };
+    const fetchMock = stubSequenceFetch([
+      jsonResponse(piWebUiConfigResponse(configured)),
+      jsonResponse(piWebUiConfigResponse(configured)),
+      jsonResponse(piWebUiConfigResponse(clear)),
+    ]);
+
+    await expect(configApi.config(machineId)).resolves.toMatchObject({ config: configured, effectiveConfig: configured });
+    await expect(configApi.saveConfig(configured, machineId)).resolves.toMatchObject({ config: configured });
+    await expect(configApi.saveConfig(clear, machineId)).resolves.toMatchObject({ config: clear, effectiveConfig: clear });
+
+    const url = `https://pi.example.test/nested/pi-webui/api/machines/${encodeURIComponent(machineId)}/config`;
+    expect(fetchMock.mock.calls.map((call) => call[0])).toEqual([url, url, url]);
+    expect(fetchCall(fetchMock, 1)[1]?.method).toBe("PUT");
+    expect(JSON.parse(requestBody(fetchCall(fetchMock, 1)[1]))).toEqual({ config: configured });
+    expect(JSON.parse(requestBody(fetchCall(fetchMock, 2)[1]))).toEqual({ config: clear });
+  });
+
   it("preserves gateway config and plugin routes by default", async () => {
     const fetchMock = stubSequenceFetch([
       jsonResponse(piWebUiConfigResponse({ host: "127.0.0.1" })),

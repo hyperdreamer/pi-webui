@@ -2145,6 +2145,61 @@ describe("machine parser", () => {
   );
 });
 
+function namingResponse(projection: "config" | "effectiveConfig", value: unknown) {
+  return {
+    path: "/tmp/config.json",
+    exists: true,
+    config: {},
+    effectiveConfig: {},
+    [projection]: value === undefined ? {} : { sessionNaming: value },
+    envOverrides: { host: false, port: false, allowedHosts: false, spawnSessions: false, subsessions: false },
+  };
+}
+
+describe.each(["config", "effectiveConfig"] as const)("naming browser response %s", (projection) => {
+  it.each([
+    { value: undefined, expected: undefined },
+    { value: {}, expected: {} },
+    { value: { prompt: "Use Chinese" }, expected: { prompt: "Use Chinese" } },
+    { value: { prompt: " Use Chinese ", maxLength: 12 }, expected: { prompt: "Use Chinese", maxLength: 12 } },
+    ...[1, 60, 120].map((maxLength) => ({ value: { maxLength }, expected: { maxLength } })),
+    { value: { prompt: "x".repeat(2000) }, expected: { prompt: "x".repeat(2000) } },
+    { value: { prompt: ` \n${"x".repeat(2000)} \t` }, expected: { prompt: "x".repeat(2000) } },
+    { value: { prompt: "𠮷".repeat(1000) }, expected: { prompt: "𠮷".repeat(1000) } },
+    { value: { prompt: undefined, maxLength: undefined }, expected: {} },
+  ])("accepts naming $value without inserting defaults", ({ value, expected }) => {
+    const parsed = parsePiWebUiConfigResponse(namingResponse(projection, value));
+    expect(parsed[projection].sessionNaming).toEqual(expected);
+    if (expected === undefined) expect(parsed[projection]).not.toHaveProperty("sessionNaming");
+  });
+
+  const rejected = [
+    ...[null, [], "x", true, 1, [{}]].map((value) => ({ value, error: "Invalid PI WEBUI sessionNaming field" })),
+    { value: { future: true }, error: "Invalid PI WEBUI sessionNaming field: future" },
+    { value: { prompt: "Use Chinese", maxLength: 12, future: true }, error: "Invalid PI WEBUI sessionNaming field: future" },
+    ...[null, 1, true, [], {}, "", " \n ", "x".repeat(2001), "𠮷".repeat(1001)].map((prompt) => ({ value: { prompt }, error: "Invalid PI WEBUI sessionNaming prompt field" })),
+    ...[null, "12", true, {}, [], 1.5, 0, -1, 121, NaN, Infinity, -Infinity].map((maxLength) => ({ value: { maxLength }, error: "Invalid PI WEBUI sessionNaming maxLength field" })),
+  ];
+  it.each(rejected.map((testCase, index) => ({ ...testCase, index })))("rejects malformed naming case $index", ({ value, error }) => {
+    expect(() => parsePiWebUiConfigResponse(namingResponse(projection, value))).toThrow(error);
+  });
+
+  it("keeps unrelated fields forward-compatible and redacts speech input", () => {
+    const response = namingResponse(projection, { prompt: "Use Chinese", maxLength: 12 });
+    const parsed = parsePiWebUiConfigResponse({
+      ...response,
+      future: true,
+      [projection]: {
+        sessionNaming: { prompt: "Use Chinese", maxLength: 12 },
+        future: true,
+        speechInput: { provider: "cloud", cloud: { apiKey: "sk-malicious" } },
+      },
+    });
+
+    expect(parsed[projection]).toEqual({ sessionNaming: { prompt: "Use Chinese", maxLength: 12 } });
+  });
+});
+
 describe("PI WEBUI config allowedOrigins parser", () => {
   const originsResponse = (config: unknown, effectiveConfig: unknown = config) => ({
     path: "/tmp/config.json",

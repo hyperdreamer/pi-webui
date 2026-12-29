@@ -1,9 +1,28 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TemplateResult } from "lit";
 import { PI_WEBUI_CAPABILITIES } from "../../../shared/capabilities";
-import { configApi, pluginsApi, type PiWebUiConfigResponse, type PiWebUiPluginsResponse } from "../api";
+import { configApi, pluginsApi, type MachineRuntime, type PiWebUiConfigResponse, type PiWebUiPluginsResponse } from "../api";
 import { SettingsDialog } from "./SettingsDialog";
 import { callDialogPromise, callDialogUpdated, configResponse, deferred, getDialogProperty, pluginInfo, pluginsResponse, remoteMachine, runtimeWithPackageManagement as runtimeWithoutSelectedMachineSettings, secondRemoteMachine, setDialogProperty, stubWindowTimers } from "./SettingsDialog.testSupport";
+
+const routeCapability = PI_WEBUI_CAPABILITIES.selectedMachineSettings;
+const namingCapability = PI_WEBUI_CAPABILITIES.sessionNamingSettings;
+const namingSavedMessage = "Automatic session naming saved. Automatic title attempts started after saving use these settings without restarting the session daemon. Existing names stay unchanged. An attempt already in flight retains the settings captured when it began.";
+const namingUnavailable = "Selected-machine settings are not available on Lab Mac. Update and restart PI WEBUI on that machine, then try again.";
+
+function namingRuntime(capabilities: NonNullable<MachineRuntime["capabilities"]> = [routeCapability, namingCapability]): MachineRuntime {
+  return { machineId: remoteMachine.id, ok: true, checkedAt: "now", capabilities };
+}
+
+const unavailableNamingRuntimes: (MachineRuntime | undefined)[] = [
+  undefined,
+  namingRuntime([routeCapability]),
+  namingRuntime([namingCapability]),
+  namingRuntime([]),
+  { ...namingRuntime(), ok: false },
+  { machineId: remoteMachine.id, ok: true, checkedAt: "now" },
+  { ...namingRuntime(), machineId: secondRemoteMachine.id },
+];
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -141,6 +160,8 @@ describe("settings-dialog session daemon machine targeting", () => {
     expect(getDialogProperty(dialog, "saving")).toBe(true);
 
     dialog.machine = secondRemoteMachine;
+    callDialogUpdated(dialog, new Map([["machine", remoteMachine]]));
+    expect(getDialogProperty(dialog, "saving")).toBe(true);
     save.resolve(configResponse({ subsessions: true }));
     await savePromise;
 
@@ -196,6 +217,369 @@ describe("settings-dialog session daemon machine targeting", () => {
 
     expect(getDialogProperty(dialog, "sessiondError")).toBe("Failed to load session-daemon config from Lab Mac (remote machine): Could not reach Lab Mac for selected-machine settings. Check the machine connection and try again.");
     expect(getDialogProperty(dialog, "sessiondLoading")).toBe(false);
+  });
+
+  it.each(unavailableNamingRuntimes.map((runtime, index) => ({ runtime, index })))("blocks direct naming saves for runtime case $index", async ({ runtime }) => {
+    const save = vi.spyOn(configApi, "saveConfig");
+    const dialog = new SettingsDialog();
+    dialog.machine = remoteMachine;
+    dialog.machineRuntime = runtime;
+    for (const patch of [
+      { sessionNaming: { prompt: "Use Chinese", maxLength: 12 } },
+      { sessionNaming: {} },
+      { sessionNaming: {}, spawnSessions: false },
+    ]) {
+      setDialogProperty(dialog, "savedMessage", namingSavedMessage);
+      await callDialogPromise(dialog, "saveSessiondConfig", patch);
+      expect(save).not.toHaveBeenCalled();
+      expect(getDialogProperty(dialog, "sessiondError")).toBe(namingUnavailable);
+      expect(getDialogProperty(dialog, "savedMessage")).toBe("");
+      expect(getDialogProperty(dialog, "saving")).toBe(false);
+    }
+  });
+
+  it.each([{}, { prompt: "Use Chinese", maxLength: 12 }])("saves supported remote naming and clears through the remote id %j", async (sessionNaming) => {
+    stubWindowTimers();
+    const saved = configResponse({ sessionNaming });
+    const save = vi.spyOn(configApi, "saveConfig").mockResolvedValue(saved);
+    const dialog = new SettingsDialog();
+    dialog.machine = remoteMachine;
+    dialog.machineRuntime = namingRuntime();
+    const gateway = configResponse({ host: "127.0.0.1" });
+    setDialogProperty(dialog, "configResponse", gateway);
+    await callDialogPromise(dialog, "saveSessiondConfig", { sessionNaming });
+    expect(save).toHaveBeenCalledExactlyOnceWith({ sessionNaming }, remoteMachine.id);
+    expect(getDialogProperty(dialog, "sessiondConfigResponse")).toBe(saved);
+    expect(getDialogProperty(dialog, "sessiondConfigTargetId")).toBe(remoteMachine.id);
+    expect(getDialogProperty(dialog, "configResponse")).toBe(gateway);
+    expect(getDialogProperty(dialog, "savedMessage")).toBe(namingSavedMessage);
+  });
+
+  it("uses local naming without runtime and keeps unrelated remote saves usable", async () => {
+    stubWindowTimers();
+    const saved = configResponse({ sessionNaming: {} });
+    const save = vi.spyOn(configApi, "saveConfig").mockResolvedValue(saved);
+    const local = new SettingsDialog();
+    setDialogProperty(local, "configResponse", configResponse({ host: "127.0.0.1" }));
+    await callDialogPromise(local, "saveSessiondConfig", { sessionNaming: {} });
+    expect(save).toHaveBeenLastCalledWith({ sessionNaming: {} }, "local");
+    expect(getDialogProperty(local, "configResponse")).toMatchObject({ config: { host: "127.0.0.1", sessionNaming: {} } });
+    const remote = new SettingsDialog();
+    remote.machine = remoteMachine;
+    remote.machineRuntime = namingRuntime([routeCapability, PI_WEBUI_CAPABILITIES.agentProfileConfig]);
+    for (const patch of [{ spawnSessions: false }, { subsessions: true }, { agent: { command: "pi", dir: "/srv/pi" } }]) {
+      await callDialogPromise(remote, "saveSessiondConfig", patch);
+      expect(save).toHaveBeenLastCalledWith(patch, remoteMachine.id);
+      expect(getDialogProperty(remote, "savedMessage")).toBe("Config saved.");
+    }
+  });
+
+  it("rechecks the latest naming capability after preparing the panel", async () => {
+    const save = vi.spyOn(configApi, "saveConfig");
+    const dialog = new SettingsDialog();
+    dialog.section = "sessiond";
+    dialog.machine = remoteMachine;
+    dialog.machineRuntime = namingRuntime();
+    expect(templateValueAfterMarker(renderActiveSection(dialog), ".namingSupport=")).toEqual({ state: "supported" });
+    dialog.machineRuntime = namingRuntime([routeCapability]);
+    await callDialogPromise(dialog, "saveSessiondConfig", { sessionNaming: {} });
+    expect(save).not.toHaveBeenCalled();
+    expect(getDialogProperty(dialog, "sessiondError")).toBe(namingUnavailable);
+  });
+
+  it("binds local target, support, and the response owned by the loaded target", async () => {
+    const saved = configResponse({ sessionNaming: { prompt: "Local" } });
+    const load = vi.spyOn(configApi, "config").mockResolvedValue(saved);
+    const dialog = new SettingsDialog();
+    dialog.section = "sessiond";
+    await callDialogPromise(dialog, "loadSessiondConfigForTarget");
+    expect(load).toHaveBeenCalledExactlyOnceWith("local");
+    expect(getDialogProperty(dialog, "sessiondConfigResponse")).toBe(saved);
+    expect(getDialogProperty(dialog, "sessiondConfigTargetId")).toBe("local");
+    expect(templateValueAfterMarker(renderActiveSection(dialog), ".targetId=")).toBe("local");
+    expect(templateValueAfterMarker(renderActiveSection(dialog), ".namingSupport=")).toEqual({ state: "supported" });
+    expect(templateValueAfterMarker(renderActiveSection(dialog), ".configResponse=")).toBe(saved);
+  });
+
+  it("binds supported remote naming to the selected id and hides it before target reset", async () => {
+    const saved = configResponse({ sessionNaming: { prompt: "Remote" } });
+    const load = vi.spyOn(configApi, "config").mockResolvedValue(saved);
+    const dialog = new SettingsDialog();
+    dialog.section = "sessiond";
+    dialog.machine = remoteMachine;
+    dialog.machineRuntime = namingRuntime();
+    await callDialogPromise(dialog, "loadSessiondConfigForTarget");
+    expect(load).toHaveBeenCalledExactlyOnceWith(remoteMachine.id);
+    expect(getDialogProperty(dialog, "sessiondConfigResponse")).toBe(saved);
+    expect(getDialogProperty(dialog, "sessiondConfigTargetId")).toBe(remoteMachine.id);
+    expect(templateValueAfterMarker(renderActiveSection(dialog), ".targetId=")).toBe(remoteMachine.id);
+    expect(templateValueAfterMarker(renderActiveSection(dialog), ".namingSupport=")).toEqual({ state: "supported" });
+    expect(templateValueAfterMarker(renderActiveSection(dialog), ".configResponse=")).toBe(saved);
+    dialog.machine = secondRemoteMachine;
+    expect(templateValueAfterMarker(renderActiveSection(dialog), ".targetId=")).toBe(secondRemoteMachine.id);
+    expect(templateValueAfterMarker(renderActiveSection(dialog), ".configResponse=")).toBeUndefined();
+    callDialogUpdated(dialog, new Map([["machine", remoteMachine]]));
+  });
+
+  it("keeps one shared GET for route-only remotes while naming remains unavailable", async () => {
+    const saved = configResponse({ sessionNaming: { prompt: "Incidental response" } });
+    const load = vi.spyOn(configApi, "config").mockResolvedValue(saved);
+    const dialog = new SettingsDialog();
+    dialog.section = "sessiond";
+    dialog.machine = remoteMachine;
+    dialog.machineRuntime = namingRuntime([routeCapability]);
+    await callDialogPromise(dialog, "loadSessiondConfigForTarget");
+    expect(load).toHaveBeenCalledExactlyOnceWith(remoteMachine.id);
+    expect(getDialogProperty(dialog, "sessiondConfigResponse")).toBe(saved);
+    expect(templateValueAfterMarker(renderActiveSection(dialog), ".namingSupport=")).toMatchObject({ state: "unsupported", message: namingUnavailable });
+    expect(templateValueAfterMarker(renderActiveSection(dialog), ".configResponse=")).toBe(saved);
+  });
+
+  it("recomputes naming support without reloading the shared config", async () => {
+    const saved = configResponse({ sessionNaming: { prompt: "Use Chinese" } });
+    const load = vi.spyOn(configApi, "config").mockResolvedValue(saved);
+    const dialog = new SettingsDialog();
+    dialog.section = "sessiond";
+    dialog.machine = remoteMachine;
+    dialog.machineRuntime = namingRuntime([routeCapability]);
+    await callDialogPromise(dialog, "loadSessiondConfigForTarget");
+    expect(templateValueAfterMarker(renderActiveSection(dialog), ".namingSupport=")).toMatchObject({ state: "unsupported", message: namingUnavailable });
+    expect(templateValueAfterMarker(renderActiveSection(dialog), ".configResponse=")).toBe(saved);
+    const oldRuntime = dialog.machineRuntime;
+    dialog.machineRuntime = namingRuntime();
+    callDialogUpdated(dialog, new Map([["machineRuntime", oldRuntime]]));
+    expect(templateValueAfterMarker(renderActiveSection(dialog), ".namingSupport=")).toEqual({ state: "supported" });
+    expect(load).toHaveBeenCalledOnce();
+    dialog.machine = secondRemoteMachine;
+    expect(templateValueAfterMarker(renderActiveSection(dialog), ".targetId=")).toBe(secondRemoteMachine.id);
+    expect(templateValueAfterMarker(renderActiveSection(dialog), ".configResponse=")).toBeUndefined();
+  });
+
+  it.each(["success", "failure"] as const)("suppresses an earlier A visit save %s and retains busy ownership", async (outcome) => {
+    stubWindowTimers();
+    const pending = deferred<PiWebUiConfigResponse>();
+    const save = vi.spyOn(configApi, "saveConfig").mockReturnValue(pending.promise);
+    const dialog = new SettingsDialog();
+    dialog.machine = remoteMachine;
+    dialog.machineRuntime = namingRuntime();
+    const saving = callDialogPromise(dialog, "saveSessiondConfig", { sessionNaming: {} });
+    dialog.machine = secondRemoteMachine;
+    callDialogUpdated(dialog, new Map([["machine", remoteMachine]]));
+    expect(getDialogProperty(dialog, "saving")).toBe(true);
+    dialog.machine = remoteMachine;
+    callDialogUpdated(dialog, new Map([["machine", secondRemoteMachine]]));
+    const current = configResponse({ sessionNaming: { prompt: "New visit" } });
+    setDialogProperty(dialog, "sessiondConfigResponse", current);
+    setDialogProperty(dialog, "sessiondConfigTargetId", remoteMachine.id);
+    await callDialogPromise(dialog, "saveSessiondConfig", { sessionNaming: { prompt: "Second save" } });
+    expect(save).toHaveBeenCalledOnce();
+    expect(getDialogProperty(dialog, "saving")).toBe(true);
+    if (outcome === "success") pending.resolve(configResponse({ sessionNaming: {} }));
+    else pending.reject(new Error("Remote machine timeout"));
+    await saving;
+    expect(getDialogProperty(dialog, "sessiondConfigResponse")).toBe(current);
+    expect(getDialogProperty(dialog, "sessiondError")).toBe("");
+    expect(getDialogProperty(dialog, "savedMessage")).toBe("");
+    expect(getDialogProperty(dialog, "saving")).toBe(false);
+  });
+
+  it.each(["before", "during"] as const)("retires a GET started %s a successful naming save", async (when) => {
+    stubWindowTimers();
+    const read = deferred<PiWebUiConfigResponse>();
+    const write = deferred<PiWebUiConfigResponse>();
+    vi.spyOn(configApi, "config").mockReturnValue(read.promise);
+    vi.spyOn(configApi, "saveConfig").mockReturnValue(write.promise);
+    const dialog = new SettingsDialog();
+    dialog.machine = remoteMachine;
+    dialog.machineRuntime = namingRuntime();
+    let loading: Promise<void> | undefined;
+    if (when === "before") loading = callDialogPromise(dialog, "loadSessiondConfigForTarget");
+    const saving = callDialogPromise(dialog, "saveSessiondConfig", { sessionNaming: { maxLength: 20 } });
+    expect(getDialogProperty(dialog, "sessiondLoading")).toBe(false);
+    if (when === "during") loading = callDialogPromise(dialog, "loadSessiondConfigForTarget");
+    const committed = configResponse({ sessionNaming: { maxLength: 20 } });
+    write.resolve(committed);
+    await saving;
+    read.resolve(configResponse({ sessionNaming: { maxLength: 12 } }));
+    await loading;
+    expect(getDialogProperty(dialog, "sessiondConfigResponse")).toBe(committed);
+    expect(getDialogProperty(dialog, "sessiondLoading")).toBe(false);
+    expect(getDialogProperty(dialog, "savedMessage")).toBe(namingSavedMessage);
+  });
+
+  it.each(["success", "failure"] as const)("retires a pre-save GET that settles with %s while a naming save is pending", async (outcome) => {
+    stubWindowTimers();
+    const read = deferred<PiWebUiConfigResponse>();
+    const write = deferred<PiWebUiConfigResponse>();
+    vi.spyOn(configApi, "config").mockReturnValue(read.promise);
+    vi.spyOn(configApi, "saveConfig").mockReturnValue(write.promise);
+    const dialog = new SettingsDialog();
+    dialog.machine = remoteMachine;
+    dialog.machineRuntime = namingRuntime();
+    const current = configResponse({ sessionNaming: { maxLength: 12 } });
+    const committed = configResponse({ sessionNaming: { maxLength: 20 } });
+    setDialogProperty(dialog, "sessiondConfigResponse", current);
+    setDialogProperty(dialog, "sessiondConfigTargetId", remoteMachine.id);
+
+    const loading = callDialogPromise(dialog, "loadSessiondConfigForTarget");
+    const saving = callDialogPromise(dialog, "saveSessiondConfig", { sessionNaming: { maxLength: 20 } });
+
+    try {
+      expect(getDialogProperty(dialog, "sessiondLoading")).toBe(false);
+      expect(getDialogProperty(dialog, "saving")).toBe(true);
+      if (outcome === "success") read.resolve(configResponse({ sessionNaming: { maxLength: 8 } }));
+      else read.reject(new Error("Remote machine unavailable"));
+      await loading;
+
+      expect(getDialogProperty(dialog, "sessiondConfigResponse")).toBe(current);
+      expect(getDialogProperty(dialog, "sessiondError")).toBe("");
+      expect(getDialogProperty(dialog, "savedMessage")).toBe("");
+      expect(getDialogProperty(dialog, "sessiondLoading")).toBe(false);
+      expect(getDialogProperty(dialog, "saving")).toBe(true);
+
+      write.resolve(committed);
+      await saving;
+
+      expect(getDialogProperty(dialog, "sessiondConfigResponse")).toBe(committed);
+      expect(getDialogProperty(dialog, "sessiondError")).toBe("");
+      expect(getDialogProperty(dialog, "savedMessage")).toBe(namingSavedMessage);
+      expect(getDialogProperty(dialog, "sessiondLoading")).toBe(false);
+      expect(getDialogProperty(dialog, "saving")).toBe(false);
+    } finally {
+      read.resolve(configResponse({ sessionNaming: { maxLength: 8 } }));
+      write.resolve(committed);
+      await Promise.all([loading, saving]);
+    }
+  });
+
+  it("clears a reload error when a pending naming save succeeds", async () => {
+    stubWindowTimers();
+    const read = deferred<PiWebUiConfigResponse>();
+    const write = deferred<PiWebUiConfigResponse>();
+    vi.spyOn(configApi, "config").mockReturnValue(read.promise);
+    vi.spyOn(configApi, "saveConfig").mockReturnValue(write.promise);
+    const dialog = new SettingsDialog();
+    dialog.machine = remoteMachine;
+    dialog.machineRuntime = namingRuntime();
+    const current = configResponse({ sessionNaming: { maxLength: 12 } });
+    const committed = configResponse({ sessionNaming: { maxLength: 20 } });
+    setDialogProperty(dialog, "sessiondConfigResponse", current);
+    setDialogProperty(dialog, "sessiondConfigTargetId", remoteMachine.id);
+
+    const saving = callDialogPromise(dialog, "saveSessiondConfig", { sessionNaming: { maxLength: 20 } });
+    const reloading = callDialogPromise(dialog, "reloadSessiondState");
+
+    try {
+      expect(getDialogProperty(dialog, "saving")).toBe(true);
+      expect(getDialogProperty(dialog, "sessiondLoading")).toBe(true);
+      read.reject(new Error("Remote machine unavailable"));
+      await reloading;
+
+      expect(getDialogProperty(dialog, "sessiondConfigResponse")).toBe(current);
+      expect(getDialogProperty(dialog, "sessiondError")).toBe("Failed to load session-daemon config from Lab Mac (remote machine): Could not reach Lab Mac for selected-machine settings. Check the machine connection and try again.");
+      expect(getDialogProperty(dialog, "savedMessage")).toBe("");
+      expect(getDialogProperty(dialog, "sessiondLoading")).toBe(false);
+      expect(getDialogProperty(dialog, "saving")).toBe(true);
+
+      write.resolve(committed);
+      await saving;
+
+      expect(getDialogProperty(dialog, "sessiondConfigResponse")).toBe(committed);
+      expect(getDialogProperty(dialog, "sessiondConfigTargetId")).toBe(remoteMachine.id);
+      expect(getDialogProperty(dialog, "sessiondError")).toBe("");
+      expect(getDialogProperty(dialog, "savedMessage")).toBe(namingSavedMessage);
+      expect(getDialogProperty(dialog, "sessiondLoading")).toBe(false);
+      expect(getDialogProperty(dialog, "saving")).toBe(false);
+    } finally {
+      read.resolve(current);
+      write.resolve(committed);
+      await Promise.all([reloading, saving]);
+    }
+  });
+
+  it.each(["success", "failure"] as const)("suppresses an earlier A visit load %s", async (outcome) => {
+    const pending = deferred<PiWebUiConfigResponse>();
+    vi.spyOn(configApi, "config").mockReturnValue(pending.promise);
+    const dialog = new SettingsDialog();
+    dialog.machine = remoteMachine;
+    dialog.machineRuntime = namingRuntime();
+    const loading = callDialogPromise(dialog, "loadSessiondConfigForTarget");
+    dialog.machine = secondRemoteMachine;
+    callDialogUpdated(dialog, new Map([["machine", remoteMachine]]));
+    dialog.machine = remoteMachine;
+    callDialogUpdated(dialog, new Map([["machine", secondRemoteMachine]]));
+    const current = configResponse({ sessionNaming: { prompt: "Current visit" } });
+    setDialogProperty(dialog, "sessiondConfigResponse", current);
+    setDialogProperty(dialog, "sessiondConfigTargetId", remoteMachine.id);
+    setDialogProperty(dialog, "savedMessage", namingSavedMessage);
+    if (outcome === "success") pending.resolve(configResponse({ sessionNaming: {} }));
+    else pending.reject(new Error("Remote machine unavailable"));
+    await loading;
+    expect(getDialogProperty(dialog, "sessiondConfigResponse")).toBe(current);
+    expect(getDialogProperty(dialog, "sessiondLoading")).toBe(false);
+    expect(getDialogProperty(dialog, "sessiondError")).toBe("");
+    expect(getDialogProperty(dialog, "savedMessage")).toBe(namingSavedMessage);
+  });
+
+  it.each([
+    {
+      source: "Remote machine timeout",
+      friendly: "Timed out while contacting Lab Mac for selected-machine settings. The operation may still be running remotely; reload before retrying.",
+    },
+    {
+      source: "Remote machine unavailable",
+      friendly: "Could not reach Lab Mac for selected-machine settings. Check the machine connection and try again.",
+    },
+    {
+      source: "PI WEBUI selected-machine config sessionNaming.maxLength must be an integer between 1 and 120: request",
+      friendly: "PI WEBUI selected-machine config sessionNaming.maxLength must be an integer between 1 and 120: request",
+    },
+  ])("keeps target-qualified save failure $source without success or retry", async ({ source, friendly }) => {
+    stubWindowTimers();
+    const save = vi.spyOn(configApi, "saveConfig").mockRejectedValue(new Error(source));
+    const dialog = new SettingsDialog();
+    dialog.machine = remoteMachine;
+    dialog.machineRuntime = namingRuntime();
+    setDialogProperty(dialog, "savedMessage", namingSavedMessage);
+    await callDialogPromise(dialog, "saveSessiondConfig", { sessionNaming: { maxLength: 12 } });
+    expect(save).toHaveBeenCalledOnce();
+    expect(getDialogProperty(dialog, "sessiondError")).toBe(`Failed to save session-daemon config on Lab Mac (remote machine): ${friendly}`);
+    expect(getDialogProperty(dialog, "savedMessage")).toBe("");
+    expect(getDialogProperty(dialog, "saving")).toBe(false);
+  });
+
+  it("expires the custom naming notice and preserves a newer different notice", async () => {
+    const callbacks: (() => void)[] = [];
+    const clearTimeout = vi.fn();
+    const setTimeout = vi.fn((callback: () => void) => { callbacks.push(callback); return callbacks.length; });
+    vi.stubGlobal("window", { setTimeout, clearTimeout });
+    vi.spyOn(configApi, "saveConfig").mockResolvedValue(configResponse({ sessionNaming: {} }));
+    const dialog = new SettingsDialog();
+    await callDialogPromise(dialog, "saveSessiondConfig", { sessionNaming: {} });
+    expect(getDialogProperty(dialog, "savedMessage")).toBe(namingSavedMessage);
+    expect(setTimeout).toHaveBeenLastCalledWith(expect.any(Function), 3000);
+    callbacks[0]?.();
+    expect(getDialogProperty(dialog, "savedMessage")).toBe("");
+    await callDialogPromise(dialog, "saveSessiondConfig", { sessionNaming: {} });
+    setDialogProperty(dialog, "savedMessage", "Newer notice");
+    callbacks[0]?.();
+    expect(getDialogProperty(dialog, "savedMessage")).toBe("Newer notice");
+    dialog.disconnectedCallback();
+    expect(getDialogProperty(dialog, "savedMessageTimer")).toBeUndefined();
+  });
+
+  it("clears an earlier notice without scheduling success when naming is blocked", async () => {
+    const setTimeout = vi.fn(() => 1);
+    vi.stubGlobal("window", { setTimeout, clearTimeout: vi.fn() });
+    const save = vi.spyOn(configApi, "saveConfig");
+    const dialog = new SettingsDialog();
+    dialog.machine = remoteMachine;
+    dialog.machineRuntime = namingRuntime([routeCapability]);
+    setDialogProperty(dialog, "savedMessage", namingSavedMessage);
+    await callDialogPromise(dialog, "saveSessiondConfig", { sessionNaming: {} });
+    expect(save).not.toHaveBeenCalled();
+    expect(setTimeout).not.toHaveBeenCalled();
+    expect(getDialogProperty(dialog, "savedMessage")).toBe("");
   });
 
   it("binds the daemon listener descriptor into the session daemon panel", () => {

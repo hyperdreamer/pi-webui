@@ -6,6 +6,7 @@ import { MODEL_TIERS, UTILITY_MODEL_SESSION_ONLY, type ModelTier, type ModelTier
 import { isPiCompanionCommand, usesPiCodingAgentStateCompatibility } from "./shared/activeAgentProfile.js";
 import { normalizeBrowserOrigin } from "./shared/browserOrigins.js";
 import { isPiWebUiPluginId, piWebUiPluginIdPattern } from "./shared/pluginIds.js";
+import { SESSION_NAMING_MAX_LENGTH_LIMIT, SESSION_NAMING_PROMPT_MAX_LENGTH } from "./shared/sessionNaming.js";
 import { isKnownThinkingLevel } from "./shared/thinkingLevels.js";
 
 export { isPiCompanionCommand };
@@ -519,13 +520,6 @@ function parsePiWebUiConfig(value: Record<string, unknown>, path: string, option
 const SESSIOND_CONFIG_KEYS = new Set(["host", "port", "url"]);
 
 const SESSION_NAMING_CONFIG_KEYS = new Set(["prompt", "maxLength"]);
-/**
- * Upper bound for `sessionNaming.maxLength`. The default is 60 code points;
- * the extra headroom lets a workspace opt into longer names without letting a
- * typo turn an automatic title into an unbounded string.
- */
-const SESSION_NAMING_MAX_LENGTH_LIMIT = 120;
-const SESSION_NAMING_PROMPT_MAX_LENGTH = 2_000;
 
 export function parseSessionNamingConfig(value: unknown, path: string): PiWebUiSessionNamingConfig {
   if (!isRecord(value)) throw new Error(`PI WEBUI config sessionNaming must be an object: ${path}`);
