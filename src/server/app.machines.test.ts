@@ -94,7 +94,7 @@ describe("buildApp machine routes", () => {
         packageName: "@hyperdreamer/pi-webui",
         generatedAt: "2026-05-25T00:00:00.000Z",
         components: {
-          web: { component: "web", label: "Remote Web", runtimeVersion: "1.0.0", available: true, capabilities: [PI_WEBUI_CAPABILITIES.sessionsDeleteArchived, PI_WEBUI_CAPABILITIES.piPackagesManage, PI_WEBUI_CAPABILITIES.agentProfileConfig, "future.capability"] },
+          web: { component: "web", label: "Remote Web", runtimeVersion: "1.0.0", available: true, capabilities: [PI_WEBUI_CAPABILITIES.sessionsDeleteArchived, PI_WEBUI_CAPABILITIES.piPackagesManage, PI_WEBUI_CAPABILITIES.agentProfileConfig, PI_WEBUI_CAPABILITIES.sessionNamingSettings, "future.capability"] },
           sessiond: {
             component: "sessiond",
             label: "Remote Sessiond",
@@ -110,7 +110,7 @@ describe("buildApp machine routes", () => {
             },
           },
         },
-        capabilities: [PI_WEBUI_CAPABILITIES.sessionsDeleteArchived, PI_WEBUI_CAPABILITIES.piPackagesManage, PI_WEBUI_CAPABILITIES.agentProfileConfig, "future.capability"],
+        capabilities: [PI_WEBUI_CAPABILITIES.sessionsDeleteArchived, PI_WEBUI_CAPABILITIES.piPackagesManage, PI_WEBUI_CAPABILITIES.agentProfileConfig, PI_WEBUI_CAPABILITIES.sessionNamingSettings, "future.capability"],
       },
     }));
     appTestContext.remoteClient = fakeRemoteClient({ requestJson });
@@ -123,8 +123,13 @@ describe("buildApp machine routes", () => {
     expect(runtime.json()).toMatchObject({
       machineId: remote.id,
       ok: true,
-      capabilities: [PI_WEBUI_CAPABILITIES.sessionsDeleteArchived, PI_WEBUI_CAPABILITIES.piPackagesManage, PI_WEBUI_CAPABILITIES.agentProfileConfig],
-      components: { sessiond: { activeAgentProfile: { command: "remote-agent", dir: "/srv/remote-agent" } } },
+      capabilities: [PI_WEBUI_CAPABILITIES.sessionsDeleteArchived, PI_WEBUI_CAPABILITIES.piPackagesManage, PI_WEBUI_CAPABILITIES.agentProfileConfig, PI_WEBUI_CAPABILITIES.sessionNamingSettings],
+      components: {
+        sessiond: {
+          capabilities: [PI_WEBUI_CAPABILITIES.sessionsDeleteArchived],
+          activeAgentProfile: { command: "remote-agent", dir: "/srv/remote-agent" },
+        },
+      },
     });
     expect(requestJson).toHaveBeenCalledTimes(2);
     expect(requestJson).toHaveBeenCalledWith("GET", "/api/pi-webui/runtime", undefined, { timeoutMs: 3000 });
@@ -133,10 +138,12 @@ describe("buildApp machine routes", () => {
   it("filters remote selected-machine config reads to machine-safe keys", async () => {
     const addResponse = await appTestContext.app.inject({ method: "POST", url: "/api/machines", payload: { name: "Remote", baseUrl: "https://remote.example.test/" } });
     const remote = addResponse.json<{ id: string }>();
+    const selectedConfig: PiWebUiConfigValues = { ...fullPiWebUiConfig(), sessionNaming: { prompt: "Use Chinese", maxLength: 20 } };
+    const expectedSelectedConfig: PiWebUiConfigValues = { ...selectedMachinePiWebUiConfig(), sessionNaming: { prompt: "Use Chinese", maxLength: 20 } };
     const requestJson = vi.fn<MachineClient["requestJson"]>(() => Promise.resolve({
       statusCode: 200,
       headers: { "content-type": "application/json", "set-cookie": "secret=1" },
-      body: piWebUiConfigResponse(fullPiWebUiConfig()),
+      body: piWebUiConfigResponse(selectedConfig),
     }));
     appTestContext.remoteClient = fakeRemoteClient({ requestJson });
 
@@ -144,12 +151,38 @@ describe("buildApp machine routes", () => {
 
     expect(response.statusCode).toBe(200);
     expect(response.headers["set-cookie"]).toBeUndefined();
-    expect(response.json<PiWebUiConfigResponse>()).toEqual({
+    const selectedResponse = response.json<PiWebUiConfigResponse>();
+    expect(selectedResponse.config.sessionNaming).toEqual({ prompt: "Use Chinese", maxLength: 20 });
+    expect(selectedResponse.config).not.toHaveProperty("host");
+    expect(selectedResponse.config).not.toHaveProperty("port");
+    expect(selectedResponse.config).not.toHaveProperty("shortcuts");
+    expect(selectedResponse).toEqual({
       ...piWebUiConfigResponse(fullPiWebUiConfig()),
-      config: selectedMachinePiWebUiConfig(),
-      effectiveConfig: selectedMachinePiWebUiConfig(),
+      config: expectedSelectedConfig,
+      effectiveConfig: expectedSelectedConfig,
     });
     expect(requestJson).toHaveBeenCalledWith("GET", "/api/machines/local/config", undefined, REPLY_OWNED_SIGNAL);
+  });
+
+  it.each([{}, { prompt: "Use Chinese" }, { maxLength: 12 }, { prompt: "Use Chinese", maxLength: 12 }])("routes naming to the selected remote without writing gateway config %j", async (sessionNaming) => {
+    const add = await appTestContext.app.inject({ method: "POST", url: "/api/machines", payload: { name: "Remote", baseUrl: "https://remote.example.test/" } });
+    const remote = add.json<{ id: string }>();
+    const before = await appTestContext.app.inject({ method: "GET", url: "/api/config" });
+    const requestJson = vi.fn<MachineClient["requestJson"]>(() => Promise.resolve({
+      statusCode: 200,
+      headers: {},
+      body: piWebUiConfigResponse({ sessionNaming }),
+    }));
+    appTestContext.remoteClient = fakeRemoteClient({ requestJson });
+
+    const response = await appTestContext.app.inject({ method: "PUT", url: `/api/machines/${remote.id}/config`, payload: { config: { sessionNaming } } });
+
+    expect(response.statusCode).toBe(200);
+    expect(requestJson).toHaveBeenCalledExactlyOnceWith("PUT", "/api/machines/local/config", { config: { sessionNaming } });
+    expect(response.json<PiWebUiConfigResponse>().config.sessionNaming).toEqual(sessionNaming);
+    expect(response.json<PiWebUiConfigResponse>().effectiveConfig.sessionNaming).toEqual(sessionNaming);
+    const after = await appTestContext.app.inject({ method: "GET", url: "/api/config" });
+    expect(after.json()).toEqual(before.json());
   });
 
   it("forwards only the validated remote selected-machine patch to the target local config route", async () => {

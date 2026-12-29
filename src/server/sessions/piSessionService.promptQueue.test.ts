@@ -13,6 +13,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it, vi } from "vitest";
 import { createDefaultRuntimeFactory, PiSessionService, type PiAgentSession } from "./piSessionService.js";
+import { createFilePiWebUiConfigService } from "../configRoutes.js";
 import { CapturingSessionEventHub, createTestModelRuntime, fakeAgentSessionServices, fakeRuntime, runtimeCreator, seedCredential, sessionGateway, sessionRecord, sessionRef, TEST_MODEL_ID, TEST_MODEL_PROVIDER, testModel, testModelRuntime, type RuntimeCreator } from "./piSessionService.testSupport.js";
 import type { ResolvedUtilityModel } from "./utilityModelResolver.js";
 
@@ -482,6 +483,95 @@ describe("PiSessionService prompt, queue, and auth warnings", () => {
       content: "用简体中文命名，不超过 8 个汉字。\nReturn only the title, with no quotes or punctuation wrapper.",
     });
     await service.dispose();
+  });
+
+  it.each(["generated", "fallback"] as const)("reloads naming on one live service and captures earlier settings for %s", async (outcome) => {
+    const directory = await mkdtemp(join(tmpdir(), "pi-webui-live-naming-"));
+    let service: PiSessionService | undefined;
+    let finishPending: (() => void) | undefined;
+    try {
+      const path = join(directory, "config.json");
+      const data = join(directory, "data");
+      vi.stubEnv("PI_WEBUI_CONFIG", path);
+      vi.stubEnv("PI_WEBUI_DATA_DIR", data);
+      const env = { PI_WEBUI_CONFIG: path, PI_WEBUI_DATA_DIR: data };
+      const config = createFilePiWebUiConfigService({ env });
+      const oldPrompt = "Use the original instruction";
+      const newPrompt = "Use the later instruction";
+      await writeFile(path, JSON.stringify({ sessionNaming: { prompt: oldPrompt, maxLength: 8 } }));
+      const active = testModel();
+      const lightweight = { ...active, id: "utility-live-naming" };
+      const pending = createAssistantMessageEventStream();
+      let ended = false;
+      finishPending = () => {
+        if (ended) return;
+        const message = titleAssistantMessage(lightweight.id, { stopReason: "error", errorMessage: "test cleanup" });
+        pending.push({ type: "error", reason: "error", error: message });
+        pending.end(message);
+        ended = true;
+      };
+      const firstStream = vi.fn<StreamFn>()
+        .mockImplementationOnce(() => pending)
+        .mockImplementation((model) => outcome === "generated"
+          ? completedTitleStream(model.id, "甲乙丙丁戊己庚辛壬癸子丑")
+          : failedTitleStream(model.id));
+      const secondStream = vi.fn<StreamFn>((model) => completedTitleStream(model.id, "甲乙丙丁戊己庚辛壬癸子丑"));
+      const alreadyNamed = fakeRuntime("already-named", { sessionName: "Stored title" });
+      const first = fakeRuntime("old-naming", { model: active, agent: { streamFunction: firstStream } });
+      const second = fakeRuntime("new-naming", { model: active, agent: { streamFunction: secondStream } });
+      const runtimes = [first.runtime, second.runtime, alreadyNamed.runtime];
+      const createAgentRuntime: RuntimeCreator = async () => {
+        await Promise.resolve();
+        const runtime = runtimes.shift();
+        if (runtime === undefined) throw new Error("Unexpected runtime creation");
+        return runtime;
+      };
+      service = new PiSessionService(new CapturingSessionEventHub(), {
+        agentDir: TEST_AGENT_DIR,
+        modelRuntime: testModelRuntime,
+        utilityModelResolver: utilityResolverFor([utilityCandidate(lightweight, "low")]),
+        createAgentRuntime,
+        sessionManager: sessionGateway([sessionRecord("old-naming"), sessionRecord("new-naming"), sessionRecord("already-named")]),
+        heartbeatIntervalMs: 60_000,
+      });
+      await service.prompt(sessionRef("old-naming"), "甲乙丙丁戊己庚辛壬癸子丑");
+      await vi.waitFor(() => { expect(firstStream).toHaveBeenCalledOnce(); });
+      expect(first.session.sessionName).toBeUndefined();
+      expect(firstStream.mock.calls[0]?.[1].messages[0]).toMatchObject({
+        content: `${oldPrompt}\nReturn only the title, with no quotes or punctuation wrapper.`,
+      });
+      await config.update((current) => ({ ...current, sessionNaming: { prompt: newPrompt, maxLength: 4 } }));
+      await service.prompt(sessionRef("new-naming"), "甲乙丙丁戊己庚辛壬癸子丑");
+      await vi.waitFor(() => { expect(second.session.sessionName).toBe("甲乙丙丁"); });
+      expect(secondStream.mock.calls[0]?.[1].messages[0]).toMatchObject({
+        content: `${newPrompt}\nReturn only the title, with no quotes or punctuation wrapper.`,
+      });
+      const failure = titleAssistantMessage(lightweight.id, { stopReason: "error", errorMessage: "try the active model" });
+      pending.push({ type: "error", reason: "error", error: failure });
+      pending.end(failure);
+      ended = true;
+      await vi.waitFor(() => { expect(first.session.sessionName).toBe("甲乙丙丁戊己庚辛"); });
+      expect(firstStream).toHaveBeenCalledTimes(2);
+      for (const [, context] of firstStream.mock.calls) {
+        expect(context.messages[0]).toMatchObject({
+          content: `${oldPrompt}\nReturn only the title, with no quotes or punctuation wrapper.`,
+        });
+      }
+      expect(firstStream.mock.calls.map(([model]) => model.id)).toEqual([lightweight.id, active.id]);
+      await service.prompt(sessionRef("already-named"), "Do not rename this session");
+      expect(alreadyNamed.session.sessionName).toBe("Stored title");
+      expect(first.session.sessionName).toBe("甲乙丙丁戊己庚辛");
+      expect(second.session.sessionName).toBe("甲乙丙丁");
+    } finally {
+      try {
+        finishPending?.();
+        await flushPendingMicrotasks();
+        await service?.dispose();
+      } finally {
+        vi.unstubAllEnvs();
+        await rm(directory, { recursive: true, force: true });
+      }
+    }
   });
 
   it("uses the narrowed active-model snapshot for first-prompt title fallback", async () => {
