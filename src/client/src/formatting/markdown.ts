@@ -1,6 +1,6 @@
 import { marked } from "marked";
 import {
-  escapeHtml,
+  escapeMarkdownHtmlToken,
   hasLatexDelimiterMarker,
   hasPotentialLatexMath,
   renderLatexMarkdown,
@@ -9,7 +9,7 @@ import {
 import { isMathJaxReady, renderLatexWithMathJax } from "./mathRenderer";
 
 const renderer = new marked.Renderer();
-renderer.html = ({ text }) => escapeHtml(text);
+renderer.html = ({ text }) => escapeMarkdownHtmlToken(text);
 
 const MAX_MARKDOWN_CACHE_ENTRIES = 1_600;
 /**

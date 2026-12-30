@@ -58,6 +58,11 @@ export function escapeHtml(text: string): string {
     .replaceAll(">", "&gt;");
 }
 
+/** Remove Markdown HTML comments, then safely display any remaining raw HTML. */
+export function escapeMarkdownHtmlToken(text: string): string {
+  return escapeHtml(text.replace(/<!--[\s\S]*?-->/gu, ""));
+}
+
 /** Escape text for an HTML attribute value: the core escapes plus double quotes. */
 export function escapeHtmlAttribute(text: string): string {
   return escapeHtml(text).replaceAll('"', "&quot;");
@@ -85,7 +90,7 @@ export function renderLatexMarkdown(source: string, renderMath: LatexRenderToStr
     outputAdmissionClosed: false,
   };
   const renderer = new Renderer();
-  renderer.html = ({ text }) => escapeHtml(text);
+  renderer.html = ({ text }) => escapeMarkdownHtmlToken(text);
 
   const parser = new Marked({
     async: false,

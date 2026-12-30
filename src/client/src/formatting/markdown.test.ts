@@ -109,6 +109,70 @@ describe("toSafeMarkdownHtml", () => {
     expect(html).toContain("<strong>bold</strong>");
   });
 
+  it.each([
+    ["SDD prompt metadata", "<!-- sdd-prompt:v1 role=plan-fixer -->"],
+    ["SDD transition audit marker", "<!-- sdd-transition: revision=7 phase=TASK_REVIEW_RUNNING -->"],
+    ["PM span marker", "<!-- span:G11a:end -->"],
+  ])("omits the %s comment from rendered transcript HTML", (_label, comment) => {
+    const html = toSafeMarkdownHtml(comment, { cache: false });
+
+    expect(html.trim()).toBe("");
+    expect(html).not.toContain("<!--");
+  });
+
+  it("omits inline and multiline comments while preserving surrounding prose", () => {
+    const inline = document.createElement("template");
+    inline.innerHTML = toSafeMarkdownHtml(
+      "before <!-- inline metadata --> middle <!-- sdd-prompt:v1 role=plan-fixer --> after",
+      { cache: false },
+    );
+    const multiline = document.createElement("template");
+    multiline.innerHTML = toSafeMarkdownHtml("before <!-- multiline\nmetadata\nmarker --> after", { cache: false });
+
+    expect(inline.content.textContent.trim()).toBe("before  middle  after");
+    expect(multiline.content.textContent.trim()).toBe("before  after");
+  });
+
+  it("keeps HTML-looking text inside fenced and inline code visible", () => {
+    const promptMarker = "<!-- sdd-prompt:v1 role=plan-fixer -->";
+    const transitionMarker = "<!-- sdd-transition: revision=7 -->";
+    const source = `\`\`\`html\n${promptMarker}\n<div>sample</div>\n\`\`\`\n\n\`${transitionMarker}\``;
+    const template = document.createElement("template");
+    template.innerHTML = toSafeMarkdownHtml(source, { cache: false });
+
+    expect(template.content.querySelector("pre code")?.textContent).toBe(`${promptMarker}\n<div>sample</div>\n`);
+    expect(template.content.querySelector("p code")?.textContent).toBe(transitionMarker);
+  });
+
+  it("escapes visible raw HTML even when a comment shares the HTML token", () => {
+    const html = toSafeMarkdownHtml("<span>visible</span><!-- sdd-prompt:v1 role=plan-fixer -->", { cache: false });
+    const template = document.createElement("template");
+    template.innerHTML = html;
+
+    expect(html).toContain("&lt;span&gt;visible&lt;/span&gt;");
+    expect(html).not.toContain("sdd-prompt");
+    expect(template.content.querySelector("span")).toBeNull();
+    expect(template.content.textContent.trim()).toBe("<span>visible</span>");
+  });
+
+  it("omits comments in the LaTeX-aware Markdown rendering path", () => {
+    setDefaultRenderMathForTesting((tex) => `<span class="mjx-container">${tex}</span>`);
+    try {
+      const html = toSafeMarkdownHtml(
+        "before <!-- sdd-transition: revision=7 --> after <span>raw</span> $x$",
+        { cache: false },
+      );
+
+      expect(html).not.toContain("sdd-transition");
+      expect(html).not.toContain("<!--");
+      expect(html).toContain("before  after");
+      expect(html).toContain("&lt;span&gt;raw&lt;/span&gt;");
+      expect(html).toContain("class=\"mjx-container\"");
+    } finally {
+      setDefaultRenderMathForTesting(undefined);
+    }
+  });
+
   it("removes javascript links during sanitization", () => {
     const html = toSafeMarkdownHtml("[unsafe](javascript:alert(1))", { cache: false });
 
