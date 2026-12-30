@@ -41,6 +41,10 @@ export class FormattedText extends LitElement {
   @property({ attribute: false })
   resolveFileLink?: (rawTarget: string) => string | undefined;
 
+  /** The owning chat provides its shared image viewer. Linked images keep navigation. */
+  @property({ attribute: false })
+  onImageOpen?: (src: string, alt: string) => void;
+
   private readonly originalFileLinks = new WeakMap<Element, { attribute: "href" | "src"; original: string }>();
 
   /** Set when a cold-start retry re-render must bypass the literal-fallback cache entry. */
@@ -84,6 +88,7 @@ export class FormattedText extends LitElement {
   override updated(): void {
     this.enhanceCodeBlocks();
     this.enhanceFileLinks();
+    this.enhanceImages();
     // CHTML draws every glyph through CSS, and document-head rules cannot
     // reach a shadow root: deliver the stylesheet into the root that just
     // rendered so MathJax output is actually visible. Idempotent per root.
@@ -113,6 +118,25 @@ export class FormattedText extends LitElement {
     });
   }
 
+  private enhanceImages(): void {
+    if (this.onImageOpen === undefined) {
+      this.renderRoot.querySelectorAll(".image-zoom-button").forEach((button) => {
+        button.replaceWith(...button.childNodes);
+      });
+      return;
+    }
+    this.renderRoot.querySelectorAll("img").forEach((image) => {
+      if (image.closest("a, button") !== null) return;
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "image-zoom-button";
+      button.title = "Enlarge image";
+      button.setAttribute("aria-label", `Enlarge ${image.alt || "image"}`);
+      image.before(button);
+      button.append(image);
+    });
+  }
+
   private enhanceCodeBlocks(): void {
     this.renderRoot.querySelectorAll("pre").forEach((element) => {
       if (!(element instanceof HTMLPreElement) || element.parentElement?.classList.contains("code-block-wrapper") === true) return;
@@ -136,6 +160,12 @@ export class FormattedText extends LitElement {
 
   private readonly onFormattedClick = (event: MouseEvent): void => {
     if (!(event.target instanceof Element)) return;
+    const imageButton = event.target.closest(".image-zoom-button");
+    if (imageButton !== null) {
+      const image = imageButton.querySelector("img");
+      if (image !== null) this.onImageOpen?.(image.currentSrc || image.src, image.alt);
+      return;
+    }
     const button = event.target.closest(".code-copy-button");
     if (!(button instanceof HTMLButtonElement)) return;
     const wrapper = button.closest(".code-block-wrapper");

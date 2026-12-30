@@ -163,7 +163,8 @@ describe("FormattedText image sizing", () => {
     if (imageRule === undefined) return;
     expect(imageRule).toMatch(/display:\s*block\s*;/u);
     expect(imageRule).toMatch(/max-width:\s*100%\s*;/u);
-    expect(imageRule).toMatch(/max-height:\s*320px\s*;/u);
+    expect(imageRule).toMatch(/max-height:\s*min\(70dvh,\s*70cqh\)\s*;/u);
+    expect(imageRule).toMatch(/width:\s*auto\s*;/u);
     expect(imageRule).toMatch(/height:\s*auto\s*;/u);
   });
 });

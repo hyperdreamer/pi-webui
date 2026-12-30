@@ -517,7 +517,7 @@ export const listStyles = css`
 
 export const chatStyles = css`
   :host { --pi-skill: light-dark(#0969da, #58a6ff); --pi-skill-border: light-dark(#0969da, #1f6feb); --pi-skill-surface: light-dark(#ddf4ff, #0d2847); position: relative; z-index: 0; display: flex; flex-direction: column; min-height: 0; overflow: hidden; color: var(--pi-text); font: 14px system-ui, sans-serif; }
-  .chat-wrap { position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden; }
+  .chat-wrap { position: relative; flex: 1 1 auto; min-height: 0; overflow: hidden; container-type: size; }
   .top-notices { box-sizing: border-box; flex: 0 0 auto; max-height: 40%; min-height: 0; display: flex; flex-direction: column; overflow: hidden; border-bottom: 1px solid var(--pi-border); background: var(--pi-bg-overlay); }
   .session-warnings { flex: 0 1 auto; display: grid; gap: 8px; max-height: 50%; min-height: 0; overflow-y: auto; box-sizing: border-box; padding: 10px 16px; border-bottom: 1px solid var(--pi-border-muted); }
   .session-warnings:only-child { flex: 1 1 auto; max-height: 100%; border-bottom: 0; }
@@ -588,15 +588,19 @@ export const chatStyles = css`
   .event-group-window-control { display: flex; justify-content: flex-start; padding: 10px 12px 0; }
   .event-group-expand { border: 1px solid var(--pi-border); border-radius: 6px; background: var(--pi-surface); color: var(--pi-text-secondary); padding: 4px 8px; font: 12px system-ui, sans-serif; cursor: pointer; }
   .event-group-expand:hover, .event-group-expand:focus { border-color: var(--pi-accent); color: var(--pi-text-bright); }
-  .chat-image { display: block; max-width: 100%; max-height: 320px; margin: 8px 0 0; border: 1px solid var(--pi-border-muted); border-radius: 8px; object-fit: contain; cursor: zoom-in; }
+  .chat-image { display: block; max-width: 100%; max-height: 70vh; max-height: min(70dvh, 70cqh); width: auto; height: auto; box-sizing: border-box; margin: 8px 0 0; border: 1px solid var(--pi-border-muted); border-radius: 8px; object-fit: contain; cursor: zoom-in; }
   .chat-image:focus-visible { outline: 2px solid var(--pi-accent, var(--pi-success-border)); outline-offset: 2px; }
-  dialog.image-zoom { position: fixed; inset: 0; margin: auto; max-width: calc(96vw - env(safe-area-inset-left) - env(safe-area-inset-right)); max-height: calc(96vh - env(safe-area-inset-top) - env(safe-area-inset-bottom)); width: fit-content; height: fit-content; padding: 0; border: none; background: transparent; overflow: visible; }
-  dialog.image-zoom[open] { display: flex; }
+  dialog.image-zoom { position: fixed; inset: 0; margin: auto; max-width: calc(96vw - env(safe-area-inset-left) - env(safe-area-inset-right)); max-height: calc(96vh - env(safe-area-inset-top) - env(safe-area-inset-bottom)); max-height: calc(96dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom)); width: fit-content; height: fit-content; min-width: min(160px, 96vw); padding: 0; border: none; border-radius: 8px; background: var(--pi-surface); color: var(--pi-text); overflow: hidden; }
+  dialog.image-zoom[open] { display: flex; flex-direction: column; }
   dialog.image-zoom::backdrop { background: rgba(0, 0, 0, 0.8); }
-  .image-zoom-full { display: block; max-width: 100%; max-height: 100%; width: auto; height: auto; border-radius: 8px; object-fit: contain; cursor: zoom-out; }
-  .image-zoom-close { position: absolute; top: max(8px, env(safe-area-inset-top)); right: max(8px, env(safe-area-inset-right)); display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0; font: 16px/1 system-ui, sans-serif; color: var(--pi-muted); background: color-mix(in srgb, var(--pi-surface) 88%, transparent); border: 1px solid var(--pi-border); border-radius: 6px; cursor: pointer; }
-  .image-zoom-close:hover, .image-zoom-close:focus-visible { color: var(--pi-text-bright); border-color: var(--pi-accent); }
-  .image-zoom-close:focus-visible { outline: 1px solid var(--pi-border); outline-offset: 2px; }
+  .image-zoom-toolbar { flex: 0 0 44px; display: flex; justify-content: flex-end; align-items: center; gap: 8px; box-sizing: border-box; padding: 8px; }
+  .image-zoom-viewport { min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+  .image-zoom-full { display: block; max-width: calc(96vw - env(safe-area-inset-left) - env(safe-area-inset-right)); max-height: calc(96vh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 44px); max-height: calc(96dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - 44px); width: auto; height: auto; object-fit: contain; }
+  .image-zoom-full.actual-size { max-width: none; max-height: none; }
+  .image-zoom-size, .image-zoom-close { flex: 0 0 auto; display: inline-grid; place-items: center; height: 28px; padding: 0 8px; font: 13px/1 system-ui, sans-serif; color: var(--pi-text); background: var(--pi-surface); border: 1px solid var(--pi-border); border-radius: 6px; cursor: pointer; }
+  .image-zoom-close { width: 28px; padding: 0; font-size: 16px; }
+  .image-zoom-size:hover, .image-zoom-size:focus-visible, .image-zoom-close:hover, .image-zoom-close:focus-visible { color: var(--pi-text-bright); border-color: var(--pi-accent); }
+  .image-zoom-size:focus-visible, .image-zoom-close:focus-visible { outline: 1px solid var(--pi-border); outline-offset: 2px; }
   .group-msg { max-width: 100%; min-width: 0; box-sizing: border-box; padding: 10px 0; border-top: 1px solid var(--pi-border-muted); color: var(--pi-text); overflow: visible; }
   .group-msg.tool { color: var(--pi-warning); }
   .group-msg.tool-execution-shell { color: var(--pi-text); }
@@ -815,7 +819,9 @@ export const chatStyles = css`
 export const formattedTextStyles = css`
   :host { display: block; }
   .formatted { white-space: normal; overflow-wrap: anywhere; line-height: 1.45; text-align: start; unicode-bidi: plaintext; }
-  .formatted img { display: block; max-width: 100%; max-height: 320px; height: auto; object-fit: contain; }
+  .formatted img { display: block; max-width: 100%; max-height: 70vh; max-height: min(70dvh, 70cqh); width: auto; height: auto; box-sizing: border-box; object-fit: contain; }
+  .image-zoom-button { display: block; width: fit-content; max-width: 100%; margin: 0; border: 0; padding: 0; background: transparent; color: inherit; cursor: zoom-in; }
+  .image-zoom-button:focus-visible { outline: 2px solid var(--pi-accent, var(--pi-success-border)); outline-offset: 2px; }
   p, ul, ol, pre, blockquote, table, .code-block-wrapper { margin: 0 0 10px; }
   :is(p, ul, ol, pre, blockquote, table, .code-block-wrapper):last-child { margin-bottom: 0; }
   ul, ol { padding-left: 22px; }

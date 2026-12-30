@@ -406,6 +406,7 @@ export class ChatView extends LitElement {
   @query("dialog.image-zoom") private imageZoomDialog?: HTMLDialogElement;
   @state() private pinnedToBottom = true;
   @state() private zoomedImage: { src: string; alt: string } | undefined = undefined;
+  @state() private imageZoomActualSize = false;
   @state() private expandedMetaKey: string | undefined;
   @state() private copiedMessageKey: string | undefined;
   @state() private forkingEntryId: string | undefined;
@@ -456,10 +457,18 @@ export class ChatView extends LitElement {
     if (this.pinnedToBottom) this.scrollToBottom();
   };
   private readonly openImageZoom = (src: string, alt: string): void => {
+    this.imageZoomActualSize = false;
     this.zoomedImage = { src, alt };
+  };
+  private readonly toggleImageZoomSize = (): void => {
+    this.imageZoomActualSize = !this.imageZoomActualSize;
   };
   private readonly closeImageZoom = (): void => {
     if (this.zoomedImage !== undefined) this.zoomedImage = undefined;
+  };
+  private readonly onImageZoomClose = (): void => {
+    // Native close events are queued and can arrive after another image opens.
+    if (this.imageZoomDialog?.open !== true) this.closeImageZoom();
   };
   private readonly onImageZoomDialogClick = (event: MouseEvent): void => {
     if (event.target === this.imageZoomDialog) this.closeImageZoom();
@@ -594,6 +603,7 @@ export class ChatView extends LitElement {
   }
 
   private prepareSessionUiState(): void {
+    this.closeImageZoom();
     this.disclosures.syncSession(this.sessionId);
     this.renderedGroupStart = undefined;
     this.expandedLiveEventGroups = new Set();
@@ -813,10 +823,15 @@ export class ChatView extends LitElement {
 
   private renderImageZoom() {
     return html`
-      <dialog class="image-zoom" @click=${this.onImageZoomDialogClick} @close=${this.closeImageZoom} @cancel=${this.closeImageZoom}>
+      <dialog class="image-zoom" aria-label="Image viewer" @click=${this.onImageZoomDialogClick} @close=${this.onImageZoomClose} @cancel=${this.closeImageZoom}>
         ${this.zoomedImage === undefined ? null : html`
-          <button type="button" class="image-zoom-close" aria-label="Close image" @click=${this.closeImageZoom}>×</button>
-          <img class="image-zoom-full" src=${this.zoomedImage.src} alt=${this.zoomedImage.alt} />
+          <div class="image-zoom-toolbar">
+            <button type="button" class="image-zoom-size" aria-label=${this.imageZoomActualSize ? "Fit image to window" : "Show actual image size"} @click=${this.toggleImageZoomSize}>${this.imageZoomActualSize ? "Fit to window" : "Actual size"}</button>
+            <button type="button" class="image-zoom-close" aria-label="Close image" @click=${this.closeImageZoom}>×</button>
+          </div>
+          <div class="image-zoom-viewport">
+            <img class=${this.imageZoomActualSize ? "image-zoom-full actual-size" : "image-zoom-full"} src=${this.zoomedImage.src} alt=${this.zoomedImage.alt} />
+          </div>
         `}
       </dialog>
     `;
@@ -960,7 +975,7 @@ export class ChatView extends LitElement {
                 </svg>
               </button>
             </div>
-            <formatted-text .text=${message.text} .resolveFileLink=${this.resolveFileLink}></formatted-text>
+            <formatted-text .text=${message.text} .resolveFileLink=${this.resolveFileLink} .onImageOpen=${this.openImageZoom}></formatted-text>
           </div>
         `)}
       </aside>
@@ -1306,13 +1321,13 @@ export class ChatView extends LitElement {
 
   private renderPart(part: ChatPart, message?: ChatLine, live = false) {
     if (part.type === "text" && message?.role === "bash") return html`<pre class="part shell-output">${part.text}</pre>`;
-    if (part.type === "text") return html`<formatted-text class="part" .text=${part.text} .live=${live} .resolveFileLink=${this.resolveFileLink}></formatted-text>`;
-    if (part.type === "thinking") return html`<details class="part"><summary>thinking</summary><formatted-text .text=${part.text} .live=${live} .resolveFileLink=${this.resolveFileLink}></formatted-text></details>`;
+    if (part.type === "text") return html`<formatted-text class="part" .text=${part.text} .live=${live} .resolveFileLink=${this.resolveFileLink} .onImageOpen=${this.openImageZoom}></formatted-text>`;
+    if (part.type === "thinking") return html`<details class="part"><summary>thinking</summary><formatted-text .text=${part.text} .live=${live} .resolveFileLink=${this.resolveFileLink} .onImageOpen=${this.openImageZoom}></formatted-text></details>`;
     if (part.type === "skillInvocation") return html`
       <details class="part skill-invocation">
         <summary><b>[skill]</b> ${part.name}</summary>
         <small>${part.location}</small>
-        <formatted-text .text=${part.content} .live=${live} .resolveFileLink=${this.resolveFileLink}></formatted-text>
+        <formatted-text .text=${part.content} .live=${live} .resolveFileLink=${this.resolveFileLink} .onImageOpen=${this.openImageZoom}></formatted-text>
       </details>
     `;
     if (part.type === "skillRead") return html`
@@ -1330,7 +1345,7 @@ export class ChatView extends LitElement {
     if (part.type === "toolResult") return html`
       <details class="part" ?open=${part.isError}>
         <summary>${part.isError ? "✖" : "✓"} ${part.toolName} result</summary>
-        <formatted-text .text=${part.text} .live=${live} .resolveFileLink=${this.resolveFileLink}></formatted-text>
+        <formatted-text .text=${part.text} .live=${live} .resolveFileLink=${this.resolveFileLink} .onImageOpen=${this.openImageZoom}></formatted-text>
       </details>
     `;
     return null;
