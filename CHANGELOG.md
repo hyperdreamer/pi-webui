@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.36.2
+
+### Minor Changes
+
+- 8dcb126: Resize chat image previews automatically with the available chat pane while preserving their aspect ratio and natural size. Open Markdown and attached images in a shared viewer with keyboard support, Actual size and Fit to window controls, and reliable dismissal when switching images or sessions.
+
+### Patch Changes
+
+- Update minimatch and its compatible dependencies to resolve GHSA-p9q2-3w37-w9wr.
+- b9484a0: Hide internal HTML comments in rendered chat Markdown while keeping raw HTML escaped and code examples visible.
+
 ## 1.36.1
 
 ### Patch Changes
