@@ -10,6 +10,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ExactModelSelection } from "../../shared/apiTypes.js";
+import { TierResolutionError } from "./modelTierRegistry.js";
 import {
   PiSessionService,
   type PiSessionLogger,
@@ -39,6 +40,8 @@ const NEW_SELECTION: ExactModelSelection = {
 interface IntegrationHarnessOptions {
   /** Record every constructed runtime by session id (for Pi's replacement methods). */
   captureRuntimes?: boolean;
+  /** Current model and thinking level returned for the Standard tier. */
+  tierTarget?: ExactModelSelection;
 }
 
 interface IntegrationHarness {
@@ -138,8 +141,16 @@ async function createIntegrationHarness(
     logger,
     utilityModelResolver,
     modelTierRegistry: {
-      resolve: () => {
-        throw new Error("tier resolution is not exercised");
+      resolve: (tier) => {
+        const target = options.tierTarget;
+        if (target === undefined) {
+          throw new TierResolutionError("tier resolution is not exercised");
+        }
+        const model = modelRuntime.getModel(target.model.provider, target.model.id);
+        if (model === undefined) {
+          throw new TierResolutionError(`test tier target is unavailable: ${target.model.provider}/${target.model.id}`);
+        }
+        return { tier, model, thinkingLevel: target.thinkingLevel };
       },
       validate: () => ({ valid: true }),
     },
@@ -267,6 +278,55 @@ describe("session runtime restore integration", () => {
       provider: NEW_SELECTION.model.provider,
       modelId: NEW_SELECTION.model.id,
     });
+  });
+
+  it("re-resolves the active Tiered mapping on reopen", async () => {
+    const harness = await createIntegrationHarness({ tierTarget: NEW_SELECTION });
+    const { ref, path } = await startPlusSession(harness, OLD_SELECTION);
+    const manager = openSdkManager(harness, path);
+    manager.appendCustomEntry(
+      SESSION_MODEL_POLICY_CUSTOM_TYPE,
+      serializeSessionModelPolicy({
+        mode: "tiered",
+        exact: OLD_SELECTION,
+        tier: "standard",
+      }),
+    );
+
+    await harness.service.stop(ref);
+    await harness.service.status(ref);
+
+    const status = await harness.service.status(ref);
+    expect(status.modelPolicy?.resolved).toEqual(NEW_SELECTION);
+    expect(status.model).toMatchObject(NEW_SELECTION.model);
+  });
+
+  it("blocks reopen when the current Tiered mapping is unavailable", async () => {
+    const harness = await createIntegrationHarness({
+      tierTarget: {
+        model: { provider: "ghost", id: "missing" },
+        thinkingLevel: "medium",
+      },
+    });
+    const { ref, path } = await startPlusSession(harness, OLD_SELECTION);
+    openSdkManager(harness, path).appendCustomEntry(
+      SESSION_MODEL_POLICY_CUSTOM_TYPE,
+      serializeSessionModelPolicy({
+        mode: "tiered",
+        exact: OLD_SELECTION,
+        tier: "standard",
+      }),
+    );
+
+    await harness.service.stop(ref);
+    await harness.service.status(ref);
+
+    const status = await harness.service.status(ref);
+    expect(status.modelPolicy?.blockedReason).toContain(
+      "test tier target is unavailable: ghost/missing",
+    );
+    await expect(harness.service.prompt(ref, "must not reach pi"))
+      .rejects.toThrow(/MODEL_POLICY_BLOCKED/u);
   });
 
   it("opens blocked when the newest recorded model cannot be bound and repairs when credentials return", async () => {

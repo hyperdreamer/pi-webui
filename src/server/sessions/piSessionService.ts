@@ -226,6 +226,7 @@ import {
   inspectSessionRuntimeSelection,
   planSessionRuntimeRestore,
   type SessionRuntimeBlockCause,
+  type SessionRuntimeSelectionInspection,
 } from "./sessionRuntimeRestore.js";
 import {
   inspectSessionCreationRootEligibility,
@@ -7014,9 +7015,10 @@ export class PiSessionService implements SessionRouteService {
   }
 
   /**
-   * Restore the session-level recorded model selection into a fresh runtime.
-   * Runs after `createServices` has registered extension providers/models and
-   * before `createFromServices`, so a virtual or extension model is resolvable.
+   * Restore the session's recorded Exact selection or re-resolve its active
+   * Tiered policy into a fresh runtime. Runs after `createServices` has
+   * registered extension providers/models and before `createFromServices`, so
+   * a virtual or extension model is resolvable.
    */
   private async prepareSessionRuntimeRestore(input: {
     sessionId: string;
@@ -7034,10 +7036,23 @@ export class PiSessionService implements SessionRouteService {
 
     const entries =
       input.sessionManager.getEntries?.() ?? input.sessionManager.getBranch();
-    const selection = inspectSessionRuntimeSelection(entries);
-    if (selection.kind === "none") return {};
-
+    const recordedSelection = inspectSessionRuntimeSelection(entries);
     const persistedPolicy = readPersistedSessionModelPolicy(entries);
+    let selection: SessionRuntimeSelectionInspection = recordedSelection;
+    if (
+      persistedPolicy.kind === "persisted" &&
+      persistedPolicy.policy.mode === "tiered"
+    ) {
+      selection =
+        persistedPolicy.policy.tier === undefined
+          ? { kind: "invalid", reason: "tiered policy is missing a canonical tier" }
+          : await this.resolveTieredSessionRuntimeSelection(
+              input.sessionId,
+              input.modelRuntime,
+              persistedPolicy.policy.tier,
+            );
+    }
+    if (selection.kind === "none") return {};
 
     let boundModel: AgentModel | undefined;
     let resolvedModel:
@@ -7094,6 +7109,38 @@ export class PiSessionService implements SessionRouteService {
       model: boundModel,
       ...(thinkingLevel === undefined ? {} : { thinkingLevel }),
     };
+  }
+
+  private async resolveTieredSessionRuntimeSelection(
+    sessionId: string,
+    modelRuntime: ModelRuntime,
+    tier: ModelTier,
+  ): Promise<SessionRuntimeSelectionInspection> {
+    try {
+      await modelRuntime.refresh({ allowNetwork: false });
+    } catch (error: unknown) {
+      const message = error instanceof Error ? error.message : String(error);
+      this.logger.info(
+        { sessionId, tier, error: message },
+        "session runtime restore tier refresh failed"
+      );
+      return {
+        kind: "invalid",
+        reason: `tier ${tier} could not be resolved: ${message}`,
+      };
+    }
+
+    try {
+      const resolved = this.modelTierRegistry.resolve(tier);
+      return {
+        kind: "selection",
+        model: { provider: resolved.model.provider, id: resolved.model.id },
+        thinkingLevel: resolved.thinkingLevel,
+      };
+    } catch (error: unknown) {
+      if (!(error instanceof TierResolutionError)) throw error;
+      return { kind: "invalid", reason: error.message };
+    }
   }
 
   /**
@@ -7634,9 +7681,9 @@ export class PiSessionService implements SessionRouteService {
   }
 
   /**
-   * Refuse to reach a provider while the authoritative policy is unusable. This
-   * covers a malformed newest entry and an unproven restoration; it deliberately
-   * does no tier remapping.
+   * Refuse to reach a provider while the authoritative policy is unusable. The
+   * runtime restore and explicit policy-update paths resolve active tiers before
+   * this guard runs.
    */
   private assertPromptModelPolicyAllowed(session: PiAgentSession): void {
     const inspection = this.inspectAndCacheSessionModelPolicy(session);
