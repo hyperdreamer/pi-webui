@@ -23,7 +23,7 @@ import {
 import type { SelectedMachineSettingsSupport } from "./settingsMachineTarget";
 
 const TIER_META: Record<ModelTier, { label: string; step: string }> = {
-  economy: { label: "Economy", step: "1" },
+  economy: { label: "Economical", step: "1" },
   fast: { label: "Fast", step: "↓" },
   standard: { label: "Standard", step: "↓" },
   advanced: { label: "Advanced", step: "↓" },

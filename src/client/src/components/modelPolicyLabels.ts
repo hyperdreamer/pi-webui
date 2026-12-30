@@ -2,7 +2,7 @@ import { type ExactModelSelection, type ModelTier, type TierModelRef } from "../
 import { KNOWN_THINKING_LEVELS } from "../../../shared/thinkingLevels";
 
 export const TIER_LABELS: Record<ModelTier, string> = {
-  economy: "Economy",
+  economy: "Economical",
   fast: "Fast",
   standard: "Standard",
   advanced: "Advanced",

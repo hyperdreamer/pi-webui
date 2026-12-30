@@ -68,6 +68,7 @@ describe("SessionTierMenu", () => {
     expect(items).toHaveLength(6);
     expect(items.map((item) => item.getAttribute("data-tier"))).toEqual([...MODEL_TIERS]);
     expect(items[2]?.getAttribute("aria-checked")).toBe("true");
+    expect(items[0]?.textContent).toContain("Economical");
     expect(items[0]?.textContent).toContain("openai/gpt-default · medium");
   });
 

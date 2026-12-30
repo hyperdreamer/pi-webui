@@ -44,14 +44,14 @@ function validResponse(): ModelTierSettingsResponse {
 }
 
 describe("SettingsModelTiersPanel", () => {
-  it("renders six ordered rows with labels Economy through Frontier and step indicators", () => {
+  it("renders six ordered rows with labels Economical through Frontier and step indicators", () => {
     const panel = new SettingsModelTiersPanel();
     panel.response = validResponse();
     callWillUpdate(panel);
 
     const rendered = templateText(panel.render());
     expect(rendered).toContain("Model tiers");
-    expect(rendered).toContain("Economy");
+    expect(rendered).toContain("Economical");
     expect(rendered).toContain("Fast");
     expect(rendered).toContain("Standard");
     expect(rendered).toContain("Advanced");
@@ -86,7 +86,7 @@ describe("SettingsModelTiersPanel", () => {
       largeModel,
     ]);
     expect(templateValuesAfterMarker(template, ".accessibleLabel=")).toEqual([
-      "Economy tier model",
+      "Economical tier model",
       "Fast tier model",
       "Standard tier model",
       "Advanced tier model",
