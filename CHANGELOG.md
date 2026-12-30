@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.37.0
+
+### Minor Changes
+
+- 1ea255b: Upgrade the supported Pi core and coding agent dependencies to the 1.12.0 release (`^1.12.0` and `>=1.12.0 <2`).
+
+### Patch Changes
+
+- 229a63c: Use the clearer “Economical” label for the lowest model tier in Settings.
+
 ## 1.36.2
 
 ### Minor Changes
