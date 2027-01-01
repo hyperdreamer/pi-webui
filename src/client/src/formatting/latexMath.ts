@@ -104,6 +104,9 @@ export function renderLatexMarkdown(source: string, renderMath: LatexRenderToStr
       createRendererExtension("latex-block-literal", context, renderMath),
     ],
     hooks: {
+      preprocess(markdown) {
+        return separateDisplayBlocks(markdown);
+      },
       processAllTokens(tokens) {
         return processAllTokens(tokens);
       },
@@ -165,6 +168,47 @@ function displayStart(this: TokenizerThis, source: string): number | undefined {
     if (parseDisplayBlock(source.slice(offset)) !== undefined) return offset;
   }
   return undefined;
+}
+
+function separateDisplayBlocks(source: string): string {
+  const insertions: number[] = [];
+  let fence: { character: "`" | "~"; length: number } | undefined;
+  let offset = 0;
+  while (offset < source.length) {
+    const lineEnd = source.indexOf("\n", offset);
+    const line = source.slice(offset, lineEnd < 0 ? source.length : lineEnd);
+    const fenceMarker = /^ {0,3}(`{3,}|~{3,})/u.exec(line)?.[1];
+    if (fence !== undefined) {
+      if (fenceMarker?.startsWith(fence.character) === true && fenceMarker.length >= fence.length) fence = undefined;
+    } else if (fenceMarker !== undefined) {
+      fence = fenceMarker.startsWith("`") ? { character: "`", length: fenceMarker.length } : { character: "~", length: fenceMarker.length };
+    } else if (parseDisplayLine(line) !== undefined) {
+      const block = parseDisplayBlock(source.slice(offset));
+      if (block !== undefined) {
+        const previousLineEnd = offset - 1;
+        const previousLineStart = source.lastIndexOf("\n", previousLineEnd - 1) + 1;
+        if (offset === 0 || source.slice(previousLineStart, previousLineEnd).trim() === "") {
+          offset += block.raw.length;
+          continue;
+        }
+        insertions.push(offset);
+        offset += block.raw.length;
+        continue;
+      }
+    }
+    if (lineEnd < 0) break;
+    offset = lineEnd + 1;
+  }
+  if (insertions.length === 0) return source;
+
+  const parts: string[] = [];
+  let cursor = 0;
+  for (const insertion of insertions) {
+    parts.push(source.slice(cursor, insertion), "\n");
+    cursor = insertion;
+  }
+  parts.push(source.slice(cursor));
+  return parts.join("");
 }
 
 function displayTokenizer(this: TokenizerThis, source: string, tokens: Token[] | TokensList): Tokens.Generic | undefined {

@@ -59,6 +59,57 @@ describe("renderLatexMarkdown", () => {
     expect(adapter.calls.map(({ tex }) => tex)).toEqual(["x^2", "x + y"]);
   });
 
+  it.each([
+    ["$$", "$$"],
+    ["\\[", "\\]"],
+  ] as const)("lets a %s display block win over setext heading parsing", (opener, closer) => {
+    const adapter = recordingAdapter();
+    const source = [
+      "The curl is",
+      opener,
+      "\\nabla\\times\\mathbf F",
+      "=",
+      "x",
+      closer,
+      "after the equation.",
+    ].join("\n");
+
+    const html = renderLatexMarkdown(source, adapter.render);
+
+    expect(adapter.calls).toEqual([{
+      tex: "\\nabla\\times\\mathbf F\n=\nx",
+      options: { displayMode: true },
+    }]);
+    expect(html).toContain('class="math-display"');
+    expect(html).not.toContain("<h1>");
+    expect(html).toContain("The curl is");
+    expect(html).toContain("after the equation.");
+  });
+
+  it("renders inline and display delimiter families in one response", () => {
+    const adapter = recordingAdapter();
+    const source = [
+      "Inline \\(x\\) and $y$.",
+      "Display:",
+      "$$",
+      "z",
+      "=",
+      "w",
+      "$$",
+    ].join("\n");
+
+    const html = renderLatexMarkdown(source, adapter.render);
+
+    expect(adapter.calls).toEqual([
+      { tex: "x", options: { displayMode: false } },
+      { tex: "y", options: { displayMode: false } },
+      { tex: "z\n=\nw", options: { displayMode: true } },
+    ]);
+    expect(html).toContain('class="math-inline"');
+    expect(html).toContain('class="math-display"');
+    expect(html).not.toContain("<h1>");
+  });
+
   it("does not discover an embedded or escaped display delimiter from a sliced start hook", () => {
     const adapter = recordingAdapter();
     const escapedDisplay = String.raw`\\[x\\]`;
