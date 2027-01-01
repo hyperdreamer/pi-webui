@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.38.0
+
+### Minor Changes
+
+- 09b7341: Add a Wrap lines toggle beside Copy in code and text blocks. Plain-text blocks start wrapped, and language-tagged code starts unwrapped. Each block keeps its wrapping choice as a response streams, and copying preserves the original text and line breaks.
+
+### Patch Changes
+
+- 9afc963: Render display LaTeX blocks correctly when they follow prose containing Markdown setext-heading patterns.
+- 19a4c24: Re-resolve the active model tier when a stopped Tiered session is reopened so ladder changes take effect on the next resume.
+
 ## 1.37.0
 
 ### Minor Changes
