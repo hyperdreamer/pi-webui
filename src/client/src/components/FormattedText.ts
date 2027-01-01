@@ -46,6 +46,8 @@ export class FormattedText extends LitElement {
   onImageOpen?: (src: string, alt: string) => void;
 
   private readonly originalFileLinks = new WeakMap<Element, { attribute: "href" | "src"; original: string }>();
+  private readonly codeBlockWrapChoices = new Map<number, boolean>();
+  private previousCodeBlockText = "";
 
   /** Set when a cold-start retry re-render must bypass the literal-fallback cache entry. */
   private retryMathRender = false;
@@ -53,6 +55,10 @@ export class FormattedText extends LitElement {
   private mathRetryScheduled = false;
 
   override render() {
+    // Streaming replaces the Markdown DOM. Retain block choices across appended
+    // text, but release them when this component receives replacement content.
+    if (!this.text.startsWith(this.previousCodeBlockText)) this.codeBlockWrapChoices.clear();
+    this.previousCodeBlockText = this.text;
     // A large live tail renders as plain text: Lit updates the single text node
     // in place instead of reparsing and rebuilding the whole subtree per delta.
     if (shouldRenderLivePlainText(this)) return html`<div class="formatted plain" dir="auto">${this.text}</div>`;
@@ -138,12 +144,35 @@ export class FormattedText extends LitElement {
   }
 
   private enhanceCodeBlocks(): void {
-    this.renderRoot.querySelectorAll("pre").forEach((element) => {
+    this.renderRoot.querySelectorAll("pre").forEach((element, index) => {
       if (!(element instanceof HTMLPreElement) || element.parentElement?.classList.contains("code-block-wrapper") === true) return;
       const code = element.querySelector("code");
       if (!(code instanceof HTMLElement)) return;
+      const language = [...code.classList].find((name) => name.startsWith("language-"))?.slice("language-".length) ?? "text";
+      const wrap = this.codeBlockWrapChoices.get(index) ?? ["text", "txt", "plain", "plaintext"].includes(language.toLowerCase());
       const wrapper = document.createElement("div");
       wrapper.className = "code-block-wrapper";
+      wrapper.dataset["codeBlockIndex"] = String(index);
+      const toolbar = document.createElement("div");
+      toolbar.className = "code-block-toolbar";
+      const languageLabel = document.createElement("span");
+      languageLabel.className = "code-block-language";
+      languageLabel.textContent = language;
+      languageLabel.title = language;
+      const actions = document.createElement("div");
+      actions.className = "code-block-actions";
+      const wrapButton = document.createElement("button");
+      wrapButton.type = "button";
+      wrapButton.className = "code-wrap-button";
+      wrapButton.setAttribute("aria-label", "Wrap lines");
+      const indicator = document.createElement("span");
+      indicator.className = "code-wrap-switch";
+      indicator.setAttribute("aria-hidden", "true");
+      const wrapState = document.createElement("span");
+      wrapState.className = "code-wrap-state";
+      wrapState.setAttribute("aria-hidden", "true");
+      wrapButton.append("Wrap lines", indicator, wrapState);
+      this.setCodeBlockWrap(wrapper, wrapButton, wrap);
       const button = document.createElement("button");
       button.type = "button";
       button.className = "code-copy-button";
@@ -153,9 +182,19 @@ export class FormattedText extends LitElement {
       icon.setAttribute("aria-hidden", "true");
       icon.textContent = "⧉";
       button.append(icon);
+      actions.append(wrapButton, button);
+      toolbar.append(languageLabel, actions);
       element.before(wrapper);
-      wrapper.append(element, button);
+      wrapper.append(toolbar, element);
     });
+  }
+
+  private setCodeBlockWrap(wrapper: HTMLElement, button: HTMLButtonElement, enabled: boolean): void {
+    wrapper.dataset["wrap"] = String(enabled);
+    button.setAttribute("aria-pressed", String(enabled));
+    button.title = enabled ? "Disable line wrapping" : "Enable line wrapping";
+    const state = button.querySelector(".code-wrap-state");
+    if (state !== null) state.textContent = enabled ? "On" : "Off";
   }
 
   private readonly onFormattedClick = (event: MouseEvent): void => {
@@ -166,10 +205,16 @@ export class FormattedText extends LitElement {
       if (image !== null) this.onImageOpen?.(image.currentSrc || image.src, image.alt);
       return;
     }
-    const button = event.target.closest(".code-copy-button");
+    const button = event.target.closest(".code-copy-button, .code-wrap-button");
     if (!(button instanceof HTMLButtonElement)) return;
     const wrapper = button.closest(".code-block-wrapper");
     if (!(wrapper instanceof HTMLElement)) return;
+    if (button.classList.contains("code-wrap-button")) {
+      const enabled = wrapper.dataset["wrap"] !== "true";
+      this.codeBlockWrapChoices.set(Number(wrapper.dataset["codeBlockIndex"]), enabled);
+      this.setCodeBlockWrap(wrapper, button, enabled);
+      return;
+    }
     const code = wrapper.querySelector("pre code");
     if (!(code instanceof HTMLElement)) return;
     void this.copyCode(code.textContent, button);

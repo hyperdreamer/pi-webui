@@ -827,12 +827,25 @@ export const formattedTextStyles = css`
   ul, ol { padding-left: 22px; }
   li + li { margin-top: 3px; }
   code { border: 1px solid var(--pi-border); border-radius: 4px; background: var(--pi-bg); padding: 1px 4px; font: 13px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; direction: ltr; text-align: left; unicode-bidi: isolate; }
-  .code-block-wrapper { position: relative; }
-  .code-block-wrapper pre { margin: 0; padding-right: 40px; }
+  .code-block-wrapper { min-width: 0; border: 1px solid var(--pi-border); border-radius: 8px; background: var(--pi-bg); overflow: hidden; }
+  .code-block-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; padding: 6px 8px 6px 10px; border-bottom: 1px solid var(--pi-border); background: var(--pi-surface); direction: ltr; }
+  .code-block-language { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--pi-muted); font: 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+  .code-block-actions { display: flex; align-items: center; flex-shrink: 0; gap: 6px; }
+  .code-block-wrapper pre { margin: 0; border: 0; border-radius: 0; white-space: pre; overflow-wrap: normal; }
+  .code-block-wrapper[data-wrap="true"] pre { white-space: pre-wrap; overflow-wrap: anywhere; }
   pre { border: 1px solid var(--pi-border); border-radius: 8px; background: var(--pi-bg); padding: 10px; overflow-x: auto; overflow-y: hidden; direction: ltr; text-align: left; unicode-bidi: isolate; }
-  pre code { border: 0; padding: 0; background: transparent; }
-  .code-copy-button { position: absolute; top: 6px; right: 6px; z-index: 1; display: inline-grid; place-items: center; width: 24px; height: 24px; border: 1px solid var(--pi-border); border-radius: 6px; background: var(--pi-surface); color: var(--pi-muted); padding: 0; font: 14px system-ui, sans-serif; line-height: 1; cursor: pointer; }
-  .code-copy-button:hover, .code-copy-button:focus { color: var(--pi-text); border-color: var(--pi-accent); }
+  pre code { border: 0; padding: 0; background: transparent; white-space: inherit; overflow-wrap: inherit; }
+  .code-copy-button, .code-wrap-button { display: inline-flex; align-items: center; justify-content: center; min-height: 28px; border: 1px solid var(--pi-border); border-radius: 6px; background: var(--pi-bg); color: var(--pi-muted); cursor: pointer; }
+  .code-copy-button { width: 28px; padding: 0; font: 14px system-ui, sans-serif; line-height: 1; }
+  .code-wrap-button { gap: 7px; padding: 0 8px; font: 11px system-ui, sans-serif; white-space: nowrap; }
+  .code-copy-button:hover, .code-wrap-button:hover { color: var(--pi-text); border-color: var(--pi-accent); }
+  .code-copy-button:focus-visible, .code-wrap-button:focus-visible { outline: 2px solid var(--pi-accent); outline-offset: 1px; }
+  .code-wrap-button[aria-pressed="true"] { color: var(--pi-text); border-color: var(--pi-accent); background: var(--pi-selection-bg); }
+  .code-wrap-switch { position: relative; flex-shrink: 0; width: 24px; height: 14px; border-radius: 7px; background: var(--pi-muted); }
+  .code-wrap-switch::after { content: ""; position: absolute; top: 2px; left: 2px; width: 10px; height: 10px; border-radius: 50%; background: var(--pi-bg); }
+  .code-wrap-button[aria-pressed="true"] .code-wrap-switch { background: var(--pi-accent); }
+  .code-wrap-button[aria-pressed="true"] .code-wrap-switch::after { left: 12px; }
+  .code-wrap-state { min-width: 16px; }
   blockquote { border-left: 3px solid var(--pi-border); padding-left: 10px; color: var(--pi-muted); }
   a { color: var(--pi-accent); }
   h1, h2, h3, h4 { margin: 14px 0 8px; line-height: 1.2; }
