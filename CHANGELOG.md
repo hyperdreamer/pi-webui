@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.39.0
+
+### Minor Changes
+
+- 31308f8: Add minimap controls to jump to the beginning or end of a session. Jumping to the beginning loads earlier history when needed.
+
 ## 1.38.0
 
 ### Minor Changes
