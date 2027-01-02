@@ -134,4 +134,120 @@ describe("ChatView scroll cost", () => {
 
     expect(minimapOf(view).scrollRatio).toBeCloseTo(0.5, 2);
   });
+
+  it("jumps to the first loaded message when the transcript render window is long", async () => {
+    const { view } = await mountScrollableChatView(40);
+    const chat = view.shadowRoot?.querySelector<HTMLElement>(".chat");
+    const minimap = minimapOf(view);
+    const startButton = minimap.shadowRoot?.querySelector<HTMLButtonElement>(
+      'button[aria-label="Jump to session beginning"]',
+    );
+    if (chat === null || chat === undefined) throw new Error("Expected a .chat scroller");
+    expect(startButton).not.toBeNull();
+
+    const renderedIndexes = () => Array.from(
+      view.shadowRoot?.querySelectorAll<HTMLElement>("article.msg") ?? [],
+      (article) => Number(article.dataset["index"]),
+    );
+    let scrollTop = 5000;
+    Object.defineProperties(chat, {
+      scrollHeight: { configurable: true, get: () => renderedIndexes().length * 1000 },
+      clientHeight: { configurable: true, get: () => 800 },
+      scrollTop: { configurable: true, get: () => scrollTop, set: (value: number) => { scrollTop = value; } },
+    });
+
+    startButton?.click();
+    chat.dispatchEvent(new Event("scroll"));
+    await new Promise((resolve) => { requestAnimationFrame(() => { resolve(undefined); }); });
+    await view.updateComplete;
+
+    expect(renderedIndexes()[0]).toBe(0);
+    expect(scrollTop).toBe(0);
+  });
+
+  it("continues the beginning jump through earlier history pages", async () => {
+    const { view } = await mountScrollableChatView(10);
+    view.messageStart = 20;
+    view.messageEnd = 30;
+    view.messageTotal = 30;
+    view.hasMore = true;
+    await view.updateComplete;
+
+    const chat = view.shadowRoot?.querySelector<HTMLElement>(".chat");
+    const startButton = minimapOf(view).shadowRoot?.querySelector<HTMLButtonElement>(
+      'button[aria-label="Jump to session beginning"]',
+    );
+    if (chat === null || chat === undefined) throw new Error("Expected a .chat scroller");
+    expect(startButton).not.toBeNull();
+
+    let loadMoreCalls = 0;
+    view.onLoadMore = async () => {
+      loadMoreCalls += 1;
+      view.loadingMore = true;
+      await view.updateComplete;
+      const nextStart = loadMoreCalls === 1 ? 10 : 0;
+      view.messages = [...transcript(10), ...view.messages];
+      view.messageStart = nextStart;
+      view.messageEnd = 30;
+      view.messageTotal = 30;
+      view.hasMore = nextStart > 0;
+      view.loadingMore = false;
+      await view.updateComplete;
+    };
+
+    let scrollTop = 5000;
+    const renderedIndexes = () => Array.from(
+      view.shadowRoot?.querySelectorAll<HTMLElement>("article.msg") ?? [],
+      (article) => Number(article.dataset["index"]),
+    );
+    Object.defineProperties(chat, {
+      scrollHeight: { configurable: true, get: () => renderedIndexes().length * 1000 },
+      clientHeight: { configurable: true, get: () => 800 },
+      scrollTop: { configurable: true, get: () => scrollTop, set: (value: number) => { scrollTop = value; } },
+      getBoundingClientRect: { configurable: true, value: () => new DOMRect(0, 0, 800, 800) },
+    });
+    for (const marker of view.shadowRoot?.querySelectorAll<HTMLElement>(".scroll-marker") ?? []) {
+      Object.defineProperty(marker, "getBoundingClientRect", {
+        configurable: true,
+        value: () => {
+          const markerId = marker.dataset["markerId"] ?? "";
+          const index = Number(markerId.slice(2));
+          const top = (index - view.messageStart) * 1000 + 26 - scrollTop;
+          return new DOMRect(0, top, 1, 1);
+        },
+      });
+    }
+
+    startButton?.click();
+    chat.dispatchEvent(new Event("scroll"));
+    for (let attempt = 0; attempt < 12 && view.messageStart > 0; attempt += 1) {
+      await flushFrames();
+      await view.updateComplete;
+    }
+
+    expect(loadMoreCalls).toBe(2);
+    expect(view.messageStart).toBe(0);
+    expect(scrollTop).toBe(0);
+  });
+
+  it("jumps to both transcript endpoints from the minimap controls", async () => {
+    const { view } = await mountScrollableChatView();
+    const chat = view.shadowRoot?.querySelector<HTMLElement>(".chat");
+    const minimap = minimapOf(view);
+    const startButton = minimap.shadowRoot?.querySelector<HTMLButtonElement>(
+      'button[aria-label="Jump to session beginning"]',
+    );
+    const endButton = minimap.shadowRoot?.querySelector<HTMLButtonElement>(
+      'button[aria-label="Jump to session end"]',
+    );
+
+    expect(chat).not.toBeNull();
+    expect(startButton).not.toBeNull();
+    expect(endButton).not.toBeNull();
+
+    startButton?.click();
+    expect(chat?.scrollTop).toBe(0);
+    endButton?.click();
+    expect(chat?.scrollTop).toBe(19_200);
+  });
 });

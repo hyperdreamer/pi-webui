@@ -90,11 +90,11 @@ export class ChatMinimap extends LitElement {
     return scrollToMinimapTopRatio(this.scrollRatio, this.viewportRatio);
   }
 
-  private _dispatchScroll(viewportTopRatio: number): void {
+  private _dispatchScroll(viewportTopRatio: number, jumpToBeginning = false): void {
     const clamped = clampRatio(viewportTopRatio);
     this.dispatchEvent(
       new CustomEvent("minimap-scroll-to", {
-        detail: { ratio: clamped },
+        detail: { ratio: clamped, ...(jumpToBeginning ? { jumpToBeginning: true } : {}) },
         bubbles: true,
         composed: true,
       }),
@@ -127,7 +127,34 @@ export class ChatMinimap extends LitElement {
 
     const rail = this._renderRail();
     const tooltips = this._renderTooltips();
-    return html`${rail}${tooltips}`;
+    return html`
+      ${this._renderEndpointButton("start")}
+      ${rail}
+      ${this._renderEndpointButton("end")}
+      ${tooltips}
+    `;
+  }
+
+  private _renderEndpointButton(endpoint: "start" | "end") {
+    const atStart = endpoint === "start";
+    const label = atStart ? "Jump to session beginning" : "Jump to session end";
+    const points = atStart
+      ? "M7 1 1 8h12z M7 10 1 17h12z"
+      : "M1 1h12l-6 7z M1 10h12l-6 7z";
+
+    return html`
+      <button
+        class=${`jump-button ${endpoint}`}
+        type="button"
+        aria-label=${label}
+        title=${label}
+        @click=${() => { this._dispatchScroll(atStart ? 0 : 1, atStart); }}
+      >
+        <svg viewBox="0 0 14 18" aria-hidden="true" focusable="false">
+          <path d=${points}></path>
+        </svg>
+      </button>
+    `;
   }
 
   private _renderRail() {
@@ -176,12 +203,15 @@ export class ChatMinimap extends LitElement {
   private _renderMarker(marker: MinimapMarker, index: number) {
     const isNearest = this._hovered && this._nearestIndex === index;
     const isUser = marker.role === "user";
-    const dotTop = marker.topRatio * 100;
+    const markerRatio = clampRatio(marker.topRatio);
+    const markerInsetPx = isUser ? 6 : 5;
+    const dotTopPercent = markerRatio * 100;
+    const dotTopInsetPx = markerInsetPx * 2 * markerRatio;
 
     return html`
       <div
         class="marker-container"
-        style=${`top:${dotTop.toFixed(2)}%`}
+        style=${`top:calc(${String(markerInsetPx)}px + ${dotTopPercent.toFixed(2)}% - ${dotTopInsetPx.toFixed(2)}px)`}
         data-marker-index=${index}
         data-marker-role=${marker.role}
       >
@@ -206,7 +236,7 @@ export class ChatMinimap extends LitElement {
       return html`
         <div
           class=${`tooltip ${marker.role}${isNearest ? " nearest" : ""}`}
-          style=${`top:${String(top)}px`}
+          style=${`top:calc(var(--minimap-control-height) + ${String(top)}px)`}
         >
           <div class="tooltip-text">${marker.preview}</div>
         </div>
@@ -216,37 +246,74 @@ export class ChatMinimap extends LitElement {
 
   static override styles = css`
     :host {
+      --minimap-control-height: min(28px, 50%);
       display: none;
       position: absolute;
       right: 0;
       top: 0;
       bottom: 0;
       width: 36px;
+      box-sizing: border-box;
       z-index: 30;
       overflow: visible;
+      border-left: 1px solid var(--pi-border-muted);
+      background: var(--pi-surface);
     }
 
     @media (min-width: 761px) {
       :host {
-        display: block;
+        display: grid;
+        grid-template-rows:
+          minmax(0, var(--minimap-control-height))
+          minmax(0, 1fr)
+          minmax(0, var(--minimap-control-height));
       }
     }
 
     .rail {
+      grid-row: 2;
       position: relative;
       width: 100%;
-      height: 100%;
+      min-height: 0;
       cursor: pointer;
       user-select: none;
       -webkit-user-select: none;
       touch-action: none;
-      border-left: 1px solid var(--pi-border-muted);
-      background: var(--pi-surface);
-      overflow: visible;
+      background: transparent;
+      overflow: hidden;
     }
     .rail:focus-visible {
       outline: 2px solid var(--pi-accent);
       outline-offset: -2px;
+    }
+
+    .jump-button {
+      position: relative;
+      z-index: 3;
+      display: grid;
+      place-items: center;
+      width: 100%;
+      min-height: 0;
+      padding: 0;
+      border: 0;
+      border-radius: 0;
+      background: transparent;
+      color: color-mix(in srgb, var(--pi-text) 68%, transparent);
+      cursor: pointer;
+    }
+    .jump-button.start { grid-row: 1; }
+    .jump-button.end { grid-row: 3; }
+    .jump-button:hover { color: var(--pi-text); }
+    .jump-button:focus-visible {
+      outline: 2px solid var(--pi-accent);
+      outline-offset: -2px;
+      border-radius: 4px;
+    }
+    .jump-button svg {
+      display: block;
+      width: 14px;
+      height: 18px;
+      fill: currentColor;
     }
 
     .center-line {

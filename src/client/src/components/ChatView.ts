@@ -59,6 +59,13 @@ function clampNumber(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
 }
 
+function isExplicitMinimapStartJump(detail: unknown): boolean {
+  return typeof detail === "object"
+    && detail !== null
+    && "jumpToBeginning" in detail
+    && detail.jumpToBeginning === true;
+}
+
 export interface QueuedMessageSection {
   source: "client" | "server";
   kind?: "steer" | "followUp";
@@ -400,7 +407,7 @@ export class ChatView extends LitElement {
   @property({ attribute: false }) onClearServerQueue?: () => void;
   @property({ attribute: false }) onDismissWarning?: (dismissId: string) => void;
   @property({ type: Boolean }) warningsVisible = true;
-  @property({ attribute: false }) onLoadMore?: () => void;
+  @property({ attribute: false }) onLoadMore?: () => void | Promise<void>;
   @query(".chat") private chat?: HTMLDivElement;
   @query("chat-minimap") private _minimap?: ChatMinimap;
   @query("dialog.image-zoom") private imageZoomDialog?: HTMLDialogElement;
@@ -435,6 +442,9 @@ export class ChatView extends LitElement {
   @state() private renderedGroupStart: number | undefined;
   @state() private expandedLiveEventGroups: ReadonlySet<string> = new Set();
   @state() private loadMoreRequested = false;
+  private pendingLoadMorePromise: Promise<void> | undefined;
+  private jumpToBeginningActive = false;
+  private jumpToBeginningGeneration = 0;
   @state() private sessionInfoOpen = false;
   @state() private _minimapMarkers: MinimapMarker[] = [];
   /**
@@ -573,6 +583,7 @@ export class ChatView extends LitElement {
   }
 
   override disconnectedCallback(): void {
+    this.cancelJumpToBeginning();
     this.removePopoverOutsideListener();
     this.saveScrollPosition();
     this.scrollController.dispose();
@@ -603,6 +614,9 @@ export class ChatView extends LitElement {
   }
 
   private prepareSessionUiState(): void {
+    this.cancelJumpToBeginning();
+    this.loadMoreRequested = false;
+    this.pendingLoadMorePromise = undefined;
     this.closeImageZoom();
     this.disclosures.syncSession(this.sessionId);
     this.renderedGroupStart = undefined;
@@ -644,7 +658,7 @@ export class ChatView extends LitElement {
   }
 
   protected override update(changed: Map<string, unknown>): void {
-    const prependAnchor = !this.pinnedToBottom && this.isPrependingMessages(changed) ? this.capturePrependScrollAnchor() : undefined;
+    const prependAnchor = !this.jumpToBeginningActive && !this.pinnedToBottom && this.isPrependingMessages(changed) ? this.capturePrependScrollAnchor() : undefined;
     super.update(changed);
     if (prependAnchor !== undefined) this.restorePrependScrollAnchor(prependAnchor);
   }
@@ -1044,7 +1058,7 @@ export class ChatView extends LitElement {
     `;
     if (this.hasMore) return html`
       <div class="history-boundary">
-        <button type="button" class="history-load-button" ?disabled=${this.loadMoreRequested} @click=${() => { this.requestLoadMore(); }}>Load earlier messages</button>
+        <button type="button" class="history-load-button" ?disabled=${this.loadMoreRequested} @click=${() => { void this.requestLoadMore(); }}>Load earlier messages</button>
         <span>Scroll up to load earlier messages</span>
         ${range}
       </div>
@@ -1358,6 +1372,7 @@ export class ChatView extends LitElement {
   }
 
   private onScroll() {
+    if (this.jumpToBeginningActive && (this.chat?.scrollTop ?? 0) > 0) this.cancelJumpToBeginning();
     this.requestLoadMoreIfNeeded();
     this.updatePinnedToBottomFromScroll();
     // Scroll events can outpace frames, so the rail update is coalesced into one
@@ -1427,9 +1442,10 @@ export class ChatView extends LitElement {
   }
 
   private requestLoadMoreIfNeeded(): void {
-    if (this.loadMoreCheckFrame !== undefined) return;
+    if (this.jumpToBeginningActive || this.loadMoreCheckFrame !== undefined) return;
     this.loadMoreCheckFrame = requestAnimationFrame(() => {
       this.loadMoreCheckFrame = undefined;
+      if (this.jumpToBeginningActive) return;
       const hasHiddenLoadedGroups = this.hasHiddenLoadedGroups();
       if (this.suppressLoadMoreRequests && !hasHiddenLoadedGroups) return;
       const chat = this.chat;
@@ -1447,7 +1463,7 @@ export class ChatView extends LitElement {
 
   private requestEarlierContent(): void {
     if (this.expandRenderedWindow()) return;
-    this.requestLoadMore();
+    void this.requestLoadMore();
   }
 
   private expandRenderedWindow(): boolean {
@@ -1463,11 +1479,70 @@ export class ChatView extends LitElement {
     return hasEarlierRenderedGroups(this.groupedMessages(), this.renderedGroupStart);
   }
 
-  private requestLoadMore(): void {
-    if (this.loadMoreRequested) return;
-    if (!this.hasMore || this.loadingMore || this.onLoadMore === undefined) return;
+  private requestLoadMore(): Promise<void> | undefined {
+    if (this.loadMoreRequested || this.loadingMore) return this.pendingLoadMorePromise;
+    const onLoadMore = this.onLoadMore;
+    if (!this.hasMore || onLoadMore === undefined) return undefined;
     this.loadMoreRequested = true;
-    this.onLoadMore();
+    const request = Promise.resolve(onLoadMore());
+    this.pendingLoadMorePromise = request;
+    const clearPending = () => {
+      if (this.pendingLoadMorePromise === request) this.pendingLoadMorePromise = undefined;
+    };
+    void request.then(clearPending, clearPending);
+    return request;
+  }
+
+  private async jumpToSessionBeginning(): Promise<void> {
+    const chat = this.chat;
+    if (chat === undefined || this.jumpToBeginningActive) return;
+
+    this.jumpToBeginningActive = true;
+    const generation = ++this.jumpToBeginningGeneration;
+    this.pinnedToBottom = false;
+    chat.scrollTop = 0;
+
+    try {
+      while (generation === this.jumpToBeginningGeneration) {
+        if (!this.hasMore || this.onLoadMore === undefined) break;
+
+        const previousStart = this.messageStart;
+        const request = this.requestLoadMore();
+        if (request === undefined) break;
+        try {
+          await request;
+        } catch {
+          break;
+        }
+        await this.updateComplete;
+        if (generation !== this.jumpToBeginningGeneration) return;
+        if (!this.loadingMore) this.loadMoreRequested = false;
+        if (this.messageStart >= previousStart) break;
+        const currentChat = this.chat;
+        if (currentChat === undefined) return;
+        currentChat.scrollTop = 0;
+      }
+
+      if (generation !== this.jumpToBeginningGeneration) return;
+      const groups = this.groupedMessages();
+      const beginning = earlierRenderedGroupStart(groups, this.renderedGroupStart, groups.length);
+      if (beginning !== undefined) this.renderedGroupStart = beginning;
+      await this.updateComplete;
+    } finally {
+      if (generation === this.jumpToBeginningGeneration) {
+        this.jumpToBeginningActive = false;
+        if (!this.loadingMore) this.loadMoreRequested = false;
+        const currentChat = this.chat;
+        if (currentChat !== undefined) currentChat.scrollTop = 0;
+        this.pinnedToBottom = false;
+      }
+    }
+  }
+
+  private cancelJumpToBeginning(): void {
+    if (!this.jumpToBeginningActive) return;
+    this.jumpToBeginningActive = false;
+    this.jumpToBeginningGeneration += 1;
   }
 
   private isNearBottom(): boolean {
@@ -1552,7 +1627,7 @@ export class ChatView extends LitElement {
     this.syncScrollMetrics();
     if (this.expandRenderedWindow()) return;
     if (!this.hasMore) return;
-    this.requestLoadMore();
+    void this.requestLoadMore();
   }
 
   private shouldFallbackToBottomForMissingAnchor(position: ChatAnchorScrollPosition): boolean {
@@ -1827,6 +1902,11 @@ export class ChatView extends LitElement {
   private _onMinimapScrollTo(e: CustomEvent): void {
     const ratio = extractMinimapScrollRatio(e.detail);
     if (ratio === undefined) return;
+    if (isExplicitMinimapStartJump(e.detail)) {
+      void this.jumpToSessionBeginning();
+      return;
+    }
+    this.cancelJumpToBeginning();
     const chat = this.chat;
     if (!chat) return;
     const scrollable = chat.scrollHeight - chat.clientHeight;
